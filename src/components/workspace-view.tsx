@@ -1129,7 +1129,7 @@ export function Teams({ overview }: { overview: Overview }) {
           title="Team directory"
           action={
             <span className={styles.panelMeta}>
-              {activeTeams.length} active · {overview.policy.teams} limit
+              {canManage ? `${overview.teams.length} of ${overview.policy.teams} team slots used` : `${activeTeams.length} active`}
             </span>
           }
         >
