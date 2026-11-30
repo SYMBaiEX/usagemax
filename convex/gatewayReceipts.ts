@@ -37,7 +37,7 @@ export async function gatewayReceiptExportPage(
     .paginate({
       ...paginationOpts,
       numItems: Math.min(paginationOpts.numItems, 100),
-      maximumRowsRead: Math.min(paginationOpts.maximumRowsRead ?? 100, 100),
+      maximumRowsRead: Math.min(paginationOpts.maximumRowsRead ?? 200, 200),
       maximumBytesRead: Math.min(paginationOpts.maximumBytesRead ?? 2_000_000, 2_000_000),
     });
   return {

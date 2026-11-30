@@ -61,7 +61,8 @@ test("legacy fallback detects 4001 and never supplies a false cutoff", async () 
   await expect(t.query(api.public.dailyModels, { handle: "public" })).rejects.toThrow("PUBLIC_DETAIL_LIMIT");
 });
 
-test.each(["model", "source", "device"] as const)("legacy %s cap fails explicitly; pagination retrieves every safe row", async kind => {
+// Each case inserts and pages through 10,001 documents in the Convex emulator.
+test.each(["model", "source", "device"] as const)("legacy %s cap fails explicitly; pagination retrieves every safe row", { timeout: 45_000 }, async kind => {
   const { t, add, ids } = await fixture();
   await add(10001, kind);
   if (kind === "model") await expect(t.query(api.public.dailyModels, { handle: "public" })).rejects.toThrow("PUBLIC_DETAIL_LIMIT");
