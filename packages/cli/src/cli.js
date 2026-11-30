@@ -11,8 +11,9 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { prepareArchiveRecovery } from "./archives.js";
-import { buildSessionPlan, buildSnapshotPlan, normalizeLinkCode, scanPolicy, sourceSummary, validHttpsUrl } from "./core.js";
+import { buildSessionPlan, buildSnapshotPlan, normalizeLinkCode, reportDateArgs, scanPolicy, sourceSummary, validHttpsUrl } from "./core.js";
 import { ccusageDailyArgs } from "./ccusage.js";
+import { readDevinUsage } from "./devin-local.js";
 import { stableInstallationId } from "./installation.js";
 import { PRICING_ROUTES_VERSION, providerPricingRoutes, restorePricingModelNames } from "./pricing-routes.js";
 import { createProgress } from "./progress.js";
@@ -21,7 +22,7 @@ import { cursorUsage, devinUsage, providerUsageUpload, syncProviderUsage, windsu
 import { intervalMinutes, manageService, runScheduledSync } from "./service.js";
 import { collectorCanWrite, collectorStatusView, requestCollectorStatus, requestSnapshot, requestTelemetrySmokeTest } from "./transport.js";
 import { resumeUpload, restartExpiredUpload, withConfigLock } from "./resume.js";
-import { CCUSAGE_VERSION, ccusageEnvironment, ccusageHome, discoverProviderArchives, discoverWslWindowsHomeStatus, LARGE_JSONL_WARNING_BYTES, SOURCE_INVENTORY_VERSION, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
+import { CCUSAGE_VERSION, ccusageEnvironment, ccusageHome, devinDatabases, discoverProviderArchives, discoverWslWindowsHomeStatus, LARGE_JSONL_WARNING_BYTES, SOURCE_INVENTORY_VERSION, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
 import { checkForUpdate, packageManagerFor, runLatest, updateCommandWillRun, updateGlobal, updateRequest } from "./updates.js";
 import { buildSnapshotUploadRequests } from "./upload.js";
 
@@ -224,9 +225,11 @@ function ccusageCliPath() {
   return join(dirname(require.resolve("ccusage/package.json")), "src", "cli.js");
 }
 
-async function ccusageJson(config, { full = false, offlinePricing = false, env } = {}) {
-  const args = [ccusageCliPath(), ...ccusageDailyArgs(config, { full, offlinePricing })];
-  const pricing = providerPricingRoutes(env || await ccusageEnvironment());
+async function localUsageReport(config, { full = false, offlinePricing = false, env } = {}) {
+  const now = Date.now();
+  const args = [ccusageCliPath(), ...ccusageDailyArgs(config, { full, offlinePricing, now })];
+  const sourceEnv = env || await ccusageEnvironment();
+  const pricing = providerPricingRoutes(sourceEnv);
   // Reconcile yesterday once after the UTC date changes. All other incremental
   // scans parse only today; a metadata fingerprint avoids invoking ccusage when
   // no supported local source changed at all.
@@ -252,7 +255,18 @@ async function ccusageJson(config, { full = false, offlinePricing = false, env }
   }
   const parserWarningCount = String(stderr || "").split(/\r?\n/)
     .filter((line) => /\b(?:warn(?:ing)?|error|failed|skipped)\b/i.test(line)).length;
-  return { report: restorePricingModelNames(report, pricing.restore), parserWarningCount };
+  report = restorePricingModelNames(report, pricing.restore);
+  if (!Array.isArray(report?.daily)) throw new Error("ccusage returned an unsupported daily report.");
+  try {
+    const [, since, , through] = reportDateArgs(config, { full: full || config?.devinBackfillPending, now });
+    const devin = await readDevinUsage(devinDatabases({ env: sourceEnv }), { since, through });
+    report.daily.push(...devin.daily);
+    if (devin.session.length) report.session = [...(Array.isArray(report.session) ? report.session : []), ...devin.session];
+  } catch {
+    process.stderr.write("Devin history could not be read. Check the local sessions.db and use Node 22.13+, Bun, or sqlite3.\n");
+    return { report, parserWarningCount, devinReadFailed: true };
+  }
+  return { report, parserWarningCount, devinReadFailed: false };
 }
 
 function reportDays(report) {
@@ -261,7 +275,8 @@ function reportDays(report) {
     : [])].sort();
 }
 
-function syncCoverageReason(inventoryComplete) {
+function syncCoverageReason(inventoryComplete, devinReadFailed = false) {
+  if (devinReadFailed) return "The Devin database could not be read. Its retained history will be retried on the next scan.";
   return inventoryComplete
     ? "The local file inventory was readable, but ccusage returns aggregate reports without a per-file/day parse manifest. Lower or omitted counters remain protected."
     : "The local file inventory had read errors or reached its file limit, and ccusage does not certify per-file/day parsing. Lower or omitted counters remain protected.";
@@ -492,9 +507,9 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     progress.succeed("No local changes; upload skipped.");
     return result;
   }
-  progress.update(`Parsing ${full ? "retained history" : "changed history"} with ccusage…`);
+  progress.update(`Parsing ${full ? "retained" : "changed"} local usage history…`);
   const parseStarted = Date.now();
-  const { report, parserWarningCount } = await ccusageJson(config, { env: recovery.env, full, offlinePricing });
+  const { report, parserWarningCount, devinReadFailed } = await localUsageReport(config, { env: recovery.env, full, offlinePricing });
   timingsMs.parseMs = Date.now() - parseStarted;
   // ccusage v20 exposes aggregates, not proof that every discovered file was
   // parsed. Inventory success alone cannot authorize destructive corrections.
@@ -519,8 +534,8 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
   const days = reportDays(report);
   const sourcesWithoutUsageRows = inventory.sources.filter((source) => !sources.includes(source));
   timingsMs.planningMs = Date.now() - planningStarted;
-  const coverageStatus = !full || !inventoryComplete ? "partial" : parserCoverageCertified ? "complete" : "unverified";
-  const coverageReason = syncCoverageReason(inventoryComplete);
+  const coverageStatus = !full || !inventoryComplete || devinReadFailed ? "partial" : parserCoverageCertified ? "complete" : "unverified";
+  const coverageReason = syncCoverageReason(inventoryComplete, devinReadFailed);
   const result = {
     accepted: null,
     changedRows: partitions.reduce((sum, partition) => sum + partition.rows.filter((row) => JSON.stringify(row.previous) !== JSON.stringify(row.current)).length, 0),
@@ -596,9 +611,10 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     checkpoint: {
       snapshots: nextSnapshots, snapshotProtocolVersion: 2,
       lastSyncAt: syncedAt, lastReconciledDay: today, lastSyncComplete: authoritative,
-      lastScanSucceeded: true, lastCoverage: result.coverage, lastCoverageStatus: coverageStatus, lastPricingVersion: pricingVersion,
+      lastScanSucceeded: !devinReadFailed, lastCoverage: result.coverage, lastCoverageStatus: coverageStatus, lastPricingVersion: pricingVersion,
       lastCoverageReason: coverageReason,
       sourceInventoryVersion: SOURCE_INVENTORY_VERSION,
+      devinBackfillPending: devinReadFailed,
       knownSources: [...new Set([...knownSources, ...inventory.sources, ...sources])].sort(),
       sourceFingerprint: inventoryStable ? inventory.fingerprint : null,
       ...(full ? { lastFullSyncAt: syncedAt } : {}),
@@ -839,16 +855,17 @@ async function doctor(args = []) {
       mode: args.includes("--deep") ? "deep" : "metadata-only",
     };
     if (args.includes("--deep")) {
-      progress.update("Parsing retained history with ccusage…");
-      const { report, parserWarningCount } = await ccusageJson(config, { env, full: true, offlinePricing: true });
+      progress.update("Parsing retained local usage history…");
+      const { report, parserWarningCount, devinReadFailed } = await localUsageReport(config, { env, full: true, offlinePricing: true });
       result.parsedSources = sourceSummary(report);
       result.sessions = buildSessionPlan(report, config?.deviceId || "unlinked").length;
       const days = reportDays(report);
       result.reportedRange = { from: days[0] ?? null, to: days.at(-1) ?? null };
       result.sourcesWithoutUsageRows = inventory.sources.filter((source) => !result.parsedSources.includes(source));
       result.parserCoverageCertified = false;
-      result.coverageStatus = inventory.complete && inventory.errors === 0 && !inventory.truncated ? "unverified" : "partial";
-      result.coverageReason = syncCoverageReason(result.coverageStatus === "unverified");
+      const inventoryComplete = inventory.complete && inventory.errors === 0 && !inventory.truncated;
+      result.coverageStatus = inventoryComplete && !devinReadFailed ? "unverified" : "partial";
+      result.coverageReason = syncCoverageReason(inventoryComplete, devinReadFailed);
       result.parserWarningCount = parserWarningCount;
     }
     progress.succeed("Coverage check complete.");

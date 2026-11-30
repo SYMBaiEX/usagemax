@@ -132,7 +132,7 @@ through ccusage when it parses a sync. Bundled rates are used as a fallback and
 can be selected with `usagemax sync --offline-pricing`. Unpriced usage still
 counts toward token totals.
 
-For Devin, Cursor, and Windsurf usage, use the [provider report commands](https://github.com/SYMBaiEX/usagemax/tree/main/packages/cli#provider-usage-reports). Add `--sync --account <label>` to send daily totals to the linked workspace. Provider credentials are sent only to the selected provider. For sources that lack a supported local history or API, send native or OTLP/HTTP telemetry or use a provider billing export.
+Devin CLI and Devin Local model usage is included in normal sync when it is recorded in the local Devin database. For Devin Cloud, Cursor team usage, and Windsurf analytics, use the [provider report commands](https://github.com/SYMBaiEX/usagemax/tree/main/packages/cli#provider-usage-reports). Add `--sync --account <label>` to send daily totals to the linked workspace. Provider credentials are sent only to the selected provider. For sources that lack a supported local history or API, send native or OTLP/HTTP telemetry or use a provider billing export.
 
 ## Privacy and resource use
 

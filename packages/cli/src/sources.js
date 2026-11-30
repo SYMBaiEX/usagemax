@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 export const CCUSAGE_VERSION = require("../package.json").dependencies.ccusage;
 // Reconcile retained history when the collector output contract or supported
 // source set changes, not just when an existing source path changes.
-export const SOURCE_INVENTORY_VERSION = 6;
+export const SOURCE_INVENTORY_VERSION = 7;
 export const LARGE_JSONL_WARNING_BYTES = 64 * 1024 * 1024;
 export const SUPPORTED_SOURCES = [
   "amp",
@@ -19,6 +19,7 @@ export const SUPPORTED_SOURCES = [
   "codebuff",
   "codex",
   "copilot",
+  "devin",
   "droid",
   "dsh",
   "gemini",
@@ -217,6 +218,16 @@ function defaultOpenCodeRoots(home, env, pathApi) {
   return [pathApi.join(dataHome, "opencode")];
 }
 
+export function devinDatabases({ env = process.env, home = ccusageHome(env), platform = process.platform, pathApi = path } = {}) {
+  const override = String(env.DEVIN_DATA_DIR ?? "").trim();
+  if (override) return [pathApi.resolve(expandTilde(override, home, pathApi), "sessions.db")];
+  const dataHome = String(env.XDG_DATA_HOME ?? "").trim() || pathApi.join(home, ".local", "share");
+  const local = pathApi.join(dataHome, "devin", "cli", "sessions.db");
+  if (platform !== "win32") return [local];
+  const roaming = String(env.APPDATA ?? "").trim() || pathApi.join(home, "AppData", "Roaming");
+  return [pathApi.join(roaming, "devin", "cli", "sessions.db"), local];
+}
+
 function defaultClineRoots(home, env, platform, pathApi) {
   const editorBase = platform === "darwin"
     ? pathApi.join(home, "Library", "Application Support")
@@ -265,6 +276,9 @@ export function sourceDefinitions({ env = process.env, home = ccusageHome(env), 
   }
   for (const root of envList(env, "ZCODE_HOME", [join(home, ".zcode")])) {
     definitions.push(...db("zcode", join(root, "cli", "db", "db.sqlite")));
+  }
+  for (const filename of devinDatabases({ env, home, platform, pathApi })) {
+    definitions.push(file("devin", filename), file("devin", `${filename}-wal`));
   }
   for (const root of envList(env, "AMP_DATA_DIR", [join(home, ".local", "share", "amp")])) {
     definitions.push(tree("amp", join(root, "threads"), "json"));

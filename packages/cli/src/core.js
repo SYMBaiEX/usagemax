@@ -43,6 +43,7 @@ function providerFor(model, source) {
   // so newly added catalog entries do not get collapsed into "opencode".
   if (source === "opencode" && parts.length > 1) return parts[0];
   const modelId = parts.at(-1) || name;
+  if (source === "devin" && /^swe-\d/.test(modelId)) return "cognition";
   if (modelId.includes("claude")) return "anthropic";
   if (/^(?:gpt(?:-|$)|o\d(?:[-._]|$)|codex(?:-|$))/.test(modelId) || modelId.includes("openai")) return "openai";
   if (modelId.includes("gemini")) return "google";

@@ -35,6 +35,7 @@
     "src/archives.js",
     "src/ccusage.js",
     "src/cli.js",
+    "src/devin-local.js",
     "src/provider-usage.js",
     "src/core.js",
     "src/installation.js",
