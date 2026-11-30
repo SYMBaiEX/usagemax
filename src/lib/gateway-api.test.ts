@@ -62,7 +62,7 @@ test("the TypeScript client publishes and reads hosted evals through the API fac
   vi.stubGlobal("fetch", send);
   const client = createGatewayClient({
     token: key,
-    fetchImpl: (input, init) => init?.method === "POST"
+    fetchImpl: async (input, init) => init?.method === "POST"
       ? POST(new Request(input, init))
       : GET(new Request(input, init)),
   });
@@ -73,4 +73,9 @@ test("the TypeScript client publishes and reads hosted evals through the API fac
     ["https://convex.example/v1/gateway/evals", "GET"],
   ]);
   expect(JSON.parse(new TextDecoder().decode(send.mock.calls[0][1]?.body as ArrayBuffer))).toEqual(run);
+  const invalid = await GET(new Request("https://usagemax.com/api/v1/gateway/evals?projectId=other", {
+    headers: { authorization: `Bearer ${key}` },
+  }));
+  expect(invalid.status).toBe(400);
+  expect(send).toHaveBeenCalledTimes(2);
 });
