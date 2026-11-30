@@ -20,6 +20,7 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
+import { dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trailingDayCutoff } from "../../convex/lib";
 import { AuthNavigation } from "./auth-navigation";
 import styles from "./workspace.module.css";
 
@@ -179,11 +180,11 @@ function Panel({
     if (id && window.location.hash === `#${id}`) section.current?.scrollIntoView();
   }, [id]);
   return (
-    <section className={styles.panel} id={id} ref={section}>
+    <section className={styles.panel} id={id} ref={section} aria-labelledby={id ? `${id}-heading` : undefined}>
       <div className={styles.sectionHeader}>
         <div className={styles.panelTitle}>
           {eyebrow && <span className={styles.panelEyebrow}>{eyebrow}</span>}
-          <h2>{title}</h2>
+          <h2 id={id ? `${id}-heading` : undefined} tabIndex={id ? -1 : undefined}>{title}</h2>
         </div>
         {action}
       </div>
@@ -224,16 +225,18 @@ function More({ status, load }: { status: string; load: (n: number) => void }) {
 function Table({
   headings,
   children,
+  label = "Scrollable data table",
 }: {
   headings: string[];
   children: ReactNode;
+  label?: string;
 }) {
   return (
     <div
       className={styles.scroll}
       tabIndex={0}
       role="region"
-      aria-label="Scrollable data table"
+      aria-label={label}
     >
       <table className={styles.table}>
         <thead>
@@ -798,21 +801,43 @@ const providerMeterColumns = [
   ["flexCredits", "Flex credits"], ["chargeMicros", "Reported charges"],
 ] as const;
 const meterNumber = new Intl.NumberFormat("en", { maximumFractionDigits: 6 });
+const smallCharge = new Intl.NumberFormat("en", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 6,
+});
+const firstSupportedDay = dayFromTimestamp(MIN_EVENT_TIME);
+const devinGuide = "https://docs.usagemax.com/supported-agents#devin-local-and-cli";
+const historyCostBasis = {
+  estimated: "Estimated",
+  reported: "Reported",
+  "api-equivalent": "API equivalent",
+  mixed: "Mixed",
+  unknown: "Unknown",
+};
+
+function historySource(source: string) {
+  return source === "devin" ? "Devin CLI / Local" : source;
+}
+
+function usageCharge(amount: number) {
+  return amount !== 0 && Math.abs(amount) < 10_000 ? smallCharge.format(amount / 1_000_000) : money(amount);
+}
 
 function ProviderUsage({ from, through, validRange, canExport }: { from: string; through: string; validRange: boolean; canExport: boolean }) {
   const rows = usePaginatedQuery(api.providerUsage.history, validRange ? { from, through } : "skip", { initialNumItems: 30 });
   const entries = rows.results.map(({ id, report, account, day, meters }) => {
     const [name, scope] = providerReportLabels[report];
     const values = providerMeterColumns.map(([key, label]) => ({
-      label, value: meters[key] === undefined ? undefined : key === "chargeMicros" ? money(meters[key]) : meterNumber.format(meters[key]),
+      label, value: meters[key] === undefined ? undefined : key === "chargeMicros" ? usageCharge(meters[key]) : meterNumber.format(meters[key]),
     }));
     return { id, name, scope, account, day, values };
   });
   const exportSearch = new URLSearchParams({ dataset: "provider-usage", from, through });
   return (
     <Panel title="Provider usage" id="provider-usage"
-      action={canExport && validRange ? <a href={`/api/workspace/export?${exportSearch}`}>Export provider usage ↗</a> : undefined}>
-      <p className={styles.hint}>Daily usage for the dates selected above. Devin session charges show on-demand spend.</p>
+      action={canExport && validRange ? <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export provider usage</a> : undefined}>
+      <p className={styles.hint}>These reports follow the dates selected in History. Devin Cloud session charges show on-demand spend. Find local SWE model usage in History after syncing your computer. <a href={devinGuide}>Devin CLI and Local setup</a></p>
       {!validRange ? <Empty>Choose a valid date range in History above.</Empty>
         : rows.status === "LoadingFirstPage" ? <LoadingState label="Loading provider usage…" />
           : entries.length === 0 ? (
@@ -821,8 +846,8 @@ function ProviderUsage({ from, through, validRange, canExport }: { from: string;
             </Empty>
           ) : (
             <>
-              <div className={styles.providerTable}>
-                <Table headings={["Date", "Provider / account", ...providerMeterColumns.map(([, label]) => label)]}>
+              <div className={styles.usageTable}>
+                <Table label="Provider usage by day" headings={["Date", "Provider / account", ...providerMeterColumns.map(([, label]) => label)]}>
                   {entries.map(({ id, name, scope, account, day, values }) => (
                     <tr key={id}>
                       <td>{day}</td>
@@ -832,10 +857,10 @@ function ProviderUsage({ from, through, validRange, canExport }: { from: string;
                   ))}
                 </Table>
               </div>
-              <ul className={styles.providerList} aria-label="Provider usage by day">
+              <ul className={styles.usageList} aria-label="Provider usage by day">
                 {entries.map(({ id, name, scope, account, day, values }) => (
                   <li key={id}>
-                    <div className={styles.providerListHeading}>
+                    <div className={styles.usageListHeading}>
                       <strong>{name} · {account}</strong>
                       <time dateTime={day}>{day}</time>
                     </div>
@@ -848,9 +873,9 @@ function ProviderUsage({ from, through, validRange, canExport }: { from: string;
                   </li>
                 ))}
               </ul>
-              <More status={rows.status} load={rows.loadMore} />
             </>
           )}
+      {validRange && <More status={rows.status} load={rows.loadMore} />}
     </Panel>
   );
 }
@@ -863,23 +888,20 @@ function UsageHistory({
   defaultRange: "7d" | "30d" | "90d" | "all";
 }) {
   const summary = useQuery(api.personal.summary, {});
-  const [start, setStart] = useState(() =>
-    defaultRange === "all"
-      ? "2020-01-01"
-      : new Date(
-          Date.now() -
-            ((defaultRange === "7d" ? 7 : defaultRange === "90d" ? 90 : 30) -
-              1) *
-              86400000,
-        )
-          .toISOString()
-          .slice(0, 10),
-  );
-  const [end, setEnd] = useState(() => new Date().toISOString().slice(0, 10));
+  const [{ initialStart, today }] = useState(() => {
+    const now = Date.now();
+    return {
+      initialStart: defaultRange === "all" ? firstSupportedDay : trailingDayCutoff(now, Number.parseInt(defaultRange, 10)),
+      today: dayFromTimestamp(now),
+    };
+  });
+  const [start, setStart] = useState(initialStart);
+  const [end, setEnd] = useState(today);
   const [modelInput, setModel] = useState("");
   const model = useDeferredValue(modelInput.trim());
   const [source, setSource] = useState("");
-  const validRange = Boolean(start && end && start <= end);
+  const validRange = isValidHistoricalDay(start) && isValidHistoricalDay(end) && start <= end && end <= today;
+  const updating = model !== modelInput.trim();
   const rows = usePaginatedQuery(
     api.personal.usage,
     validRange
@@ -897,28 +919,50 @@ function UsageHistory({
   const remove = useMutation(api.personal.removeView);
   const { run } = useContext(Operations);
   const stats = summary?.stats;
+  const sources = [...new Set([...(stats?.sources ?? []), source].filter(Boolean))];
+  const hasFilters = start !== initialStart || end !== today || Boolean(modelInput || source);
+  const entries = rows.results.map((row) => ({
+    ...row,
+    sourceLabel: historySource(row.source),
+    tokensLabel: meterNumber.format(row.totalTokens),
+    costLabel: row.costBasis === "unknown" || (!row.costBasis && row.costMicros === 0) ? "—" : usageCharge(row.costMicros),
+    basisLabel: row.costBasis ? historyCostBasis[row.costBasis] : "Unspecified",
+    requestsLabel: row.requests === 0 && row.totalTokens > 0 ? "—" : meterNumber.format(row.requests),
+  }));
   const exportSearch = new URLSearchParams({ dataset: "daily", from: start, through: end });
   if (model) exportSearch.set("model", model);
   if (source) exportSearch.set("source", source);
+
+  function resetFilters() {
+    setStart(initialStart);
+    setEnd(today);
+    setModel("");
+    setSource("");
+  }
+
   return (
     <>
       <Panel
         title="History"
-        eyebrow="REPORTING"
+        id="usage-history"
         action={
           <div className={styles.toolbar}>
-            <a href="#provider-usage">Provider usage</a>
-            {canExport && validRange && model === modelInput.trim() && (
-              <a href={`/api/workspace/export?${exportSearch}`}>Export filtered history ↗</a>
+            <a className={styles.usageAction} href="#provider-usage">Provider usage</a>
+            {canExport && validRange && !updating && (
+              <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export filtered history</a>
             )}
           </div>
         }
       >
-        <div className={styles.form}>
+        <div className={`${styles.form} ${styles.historyFilters}`}>
           <Field label="From (UTC)">
             <input
               type="date"
               value={start}
+              min={firstSupportedDay}
+              max={end || today}
+              aria-describedby={validRange ? undefined : "usage-range-error"}
+              aria-invalid={!validRange || undefined}
               onChange={(e) => setStart(e.target.value)}
             />
           </Field>
@@ -926,7 +970,10 @@ function UsageHistory({
             <input
               type="date"
               value={end}
-              min={start}
+              min={start || firstSupportedDay}
+              max={today}
+              aria-describedby={validRange ? undefined : "usage-range-error"}
+              aria-invalid={!validRange || undefined}
               onChange={(e) => setEnd(e.target.value)}
             />
           </Field>
@@ -934,7 +981,7 @@ function UsageHistory({
             <input
               list="usage-models"
               maxLength={200}
-              placeholder="All models or exact model ID"
+              placeholder="Exact model ID"
               value={modelInput}
               onChange={(e) => setModel(e.target.value)}
             />
@@ -945,51 +992,59 @@ function UsageHistory({
           <Field label="Source">
             <select value={source} onChange={(e) => setSource(e.target.value)}>
               <option value="">All sources</option>
-              {stats?.sources?.map((s) => (
-                <option key={s}>{s}</option>
+              {sources.map((s) => (
+                <option key={s} value={s}>{historySource(s)}</option>
               ))}
             </select>
           </Field>
+          <button className="button button-outline" type="button" onClick={resetFilters} disabled={!hasFilters}>
+            Reset filters
+          </button>
         </div>
         {summary?.moreModels && <p className={styles.hint}>Search the 100 most-used models or enter any exact model ID.</p>}
-        {!validRange ? <p className={styles.notice} role="alert">Choose a valid start and end date.</p> : (
-        <>
-        <Table
-          headings={[
-            "Date",
-            "Model / source",
-            "Tokens",
-            "Tracked cost",
-            "Basis",
-            "Requests",
-          ]}
-        >
-          {rows.results.map((row) => (
-            <tr key={row._id}>
-              <td>{row.day}</td>
-              <td>
-                {row.model}
-                <small>{row.source}</small>
-              </td>
-              <td>{numeric.format(row.totalTokens)}</td>
-              <td>{money(row.costMicros)}</td>
-              <td>{row.costBasis ?? "unknown"}</td>
-              <td>{row.requests}</td>
-            </tr>
-          ))}
-        </Table>
-        {rows.status === "LoadingFirstPage" ? (
-          <LoadingState label="Loading history…" />
+        {!validRange ? (
+          <p className={styles.notice} id="usage-range-error" role="alert">Choose dates from {firstSupportedDay} through {today}, with the start on or before the end.</p>
+        ) : updating || rows.status === "LoadingFirstPage" || (!entries.length && summary === undefined) ? (
+          <LoadingState label={updating ? "Updating filters…" : "Loading history…"} />
+        ) : entries.length ? (
+          <>
+            <div className={styles.usageTable}>
+              <Table label="Model usage by day" headings={["Date", "Model / source", "Tokens", "Tracked cost", "Basis", "Requests"]}>
+                {entries.map((row) => (
+                  <tr key={row._id}>
+                    <td><time dateTime={row.day}>{row.day}</time></td>
+                    <td className={styles.usageModel}>{row.model}<small>{row.sourceLabel}</small></td>
+                    <td>{row.tokensLabel}</td>
+                    <td>{row.costLabel}</td>
+                    <td>{row.basisLabel}</td>
+                    <td>{row.requestsLabel}</td>
+                  </tr>
+                ))}
+              </Table>
+            </div>
+            <ul className={styles.usageList} aria-label="Model usage by day">
+              {entries.map((row) => (
+                <li key={row._id}>
+                  <div className={styles.usageListHeading}>
+                    <strong>{row.model}</strong>
+                    <time dateTime={row.day}>{row.day}</time>
+                  </div>
+                  <small>{row.sourceLabel}</small>
+                  <dl>
+                    <div><dt>Tokens</dt><dd>{row.tokensLabel}</dd></div>
+                    <div><dt>Tracked cost</dt><dd>{row.costLabel === "—" ? "Unknown" : row.costLabel}{row.costLabel !== "—" && <small>{row.basisLabel}</small>}</dd></div>
+                    <div><dt>Requests</dt><dd>{row.requestsLabel === "—" ? "Unknown" : row.requestsLabel}</dd></div>
+                  </dl>
+                </li>
+              ))}
+            </ul>
+          </>
         ) : (
-          !rows.results.length && (
-            <Empty>
-              {stats?.firstDay ? <>No usage matches these filters. Try a wider date range or clear the model and source.</> : <>No usage has arrived yet. <Link href={connectComputerHref}>Link a computer</Link> or <Link href={connectTelemetryHref}>connect a telemetry source</Link>.</>}
-            </Empty>
-          )
+          <Empty>
+            {stats?.firstDay ? "No model usage matches these filters. Try a wider date range or reset the filters." : <>No model usage has arrived yet. <Link href={connectComputerHref}>Link a computer</Link> or <Link href={connectTelemetryHref}>connect a telemetry source</Link>.</>}
+          </Empty>
         )}
-        <More status={rows.status} load={rows.loadMore} />
-        </>
-        )}
+        {validRange && !updating && <More status={rows.status} load={rows.loadMore} />}
         <p className={styles.hint}>
           Daily buckets remain UTC for consistent accounting. Coverage starts{" "}
           {stats?.firstDay ?? "after your first upload"}.{" "}
@@ -1000,8 +1055,8 @@ function UsageHistory({
         </p>
       </Panel>
       <ProviderUsage from={start} through={end} validRange={validRange} canExport={canExport} />
-      <Panel title="Saved views" eyebrow="SHORTCUTS">
-        <div className={styles.toolbar}>
+      <Panel title="Saved views">
+        {views?.length ? <div className={styles.toolbar}>
           {views?.map((view) => (
             <span key={view._id}>
               <button
@@ -1011,6 +1066,7 @@ function UsageHistory({
                   setEnd(view.endDay);
                   setModel(view.model ?? "");
                   setSource(view.source ?? "");
+                  document.getElementById("usage-history-heading")?.focus();
                 }}
               >
                 {view.name}
@@ -1024,14 +1080,14 @@ function UsageHistory({
               </button>
             </span>
           ))}
-        </div>
+        </div> : null}
         <Form
           submit={(data) =>
             save({
               name: text(data, "name"),
               startDay: start,
               endDay: end,
-              model: model || undefined,
+              model: modelInput.trim() || undefined,
               source: source || undefined,
             })
           }
@@ -1039,7 +1095,7 @@ function UsageHistory({
           <Field label="Save these filters as">
             <input name="name" required maxLength={60} />
           </Field>
-          <Button disabled={!validRange || model !== modelInput.trim()}>Save view</Button>
+          <Button disabled={!validRange || updating}>Save view</Button>
         </Form>
       </Panel>
     </>
