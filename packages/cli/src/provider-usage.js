@@ -1,3 +1,5 @@
+import { postCollectorJson } from "./transport.js";
+
 const DAY_MS = 86_400_000;
 const DEVIN_DAY_OFFSET_MS = 8 * 3_600_000;
 const MAX_PAGES = 50;
@@ -266,16 +268,17 @@ export function providerUsageUpload(result, account, observedAt) {
 
 export async function syncProviderUsage(snapshotUrl, config, payload, fetchImpl = fetch) {
   const endpoint = new URL(snapshotUrl);
-  if (!endpoint.pathname.endsWith("/v2/usage/snapshots")) throw new Error("Relink this computer to get a valid UsageMax API endpoint.");
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname);
+  if ((endpoint.protocol !== "https:" && !(endpoint.protocol === "http:" && loopback))
+    || endpoint.username || endpoint.password || !endpoint.pathname.endsWith("/v2/usage/snapshots")) {
+    throw new Error("Relink this computer to get a valid UsageMax API endpoint.");
+  }
   endpoint.pathname = endpoint.pathname.replace(/\/snapshots$/, "/providers");
   endpoint.search = "";
+  endpoint.hash = "";
   let response;
   try {
-    response = await fetchImpl(endpoint, {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(30_000),
-      headers: { authorization: `Bearer ${config.token}`, "x-usagemax-device-id": config.deviceId, "content-type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    response = await postCollectorJson(endpoint, config, JSON.stringify(payload), { timeout: 30_000, fetchImpl });
   } catch {
     throw new Error("The provider report could not reach UsageMax. Run the same command again to retry.");
   }

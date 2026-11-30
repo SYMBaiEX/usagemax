@@ -159,6 +159,16 @@ export async function requestTelemetrySmokeTest(endpoint, config, {
   };
 }
 
+export function postCollectorJson(endpoint, config, body, { timeout, fetchImpl = fetch }) {
+  return fetchImpl(endpoint, {
+    method: "POST",
+    headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json", "x-usagemax-device-id": config.deviceId },
+    body,
+    redirect: "error",
+    signal: AbortSignal.timeout(timeout),
+  });
+}
+
 // Only snapshot operations have server receipts. Never automatically replay a
 // one-use link request or apply this policy to arbitrary POST operations.
 export async function requestSnapshot(endpoint, config, operation, payload, {
@@ -172,12 +182,7 @@ export async function requestSnapshot(endpoint, config, operation, payload, {
     let failure;
     let retryable = true;
     try {
-      response = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json", "x-usagemax-device-id": config.deviceId },
-        body,
-        signal: AbortSignal.timeout(timeout),
-      });
+      response = await postCollectorJson(endpoint, config, body, { timeout, fetchImpl });
       result = await response.json().catch(() => null);
       if (response.ok && result?.ok === true) return result;
       retryable = response.ok || response.status === 429 || response.status >= 500
