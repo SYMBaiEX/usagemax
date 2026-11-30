@@ -1,6 +1,7 @@
 import { convexTest } from "convex-test";
 import type { FunctionReturnType } from "convex/server";
 import { expect, test } from "vitest";
+import cliPackage from "../packages/cli/package.json";
 import { api } from "./_generated/api";
 import schema from "./schema";
 
@@ -10,7 +11,7 @@ test("collector release preflight advertises chunk protocol", async () => {
   const t = convexTest(schema, modules);
   expect(await t.query(api.public.collectorCapabilities, {})).toEqual({
     snapshotProtocol: 2, snapshotChunks: true, maxChunkRows: 100,
-    maxSessionsPerRequest: 250, maxPartitionsPerRequest: 20, recommendedCliVersion: "0.3.15",
+    maxSessionsPerRequest: 250, maxPartitionsPerRequest: 20, recommendedCliVersion: cliPackage.version,
   });
 });
 async function fixture(rollup = true) {

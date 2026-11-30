@@ -2,7 +2,7 @@ import { httpRouter } from "convex/server";
 import { WorkOS } from "@workos-inc/node";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
-import { MIN_EVENT_TIME, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
+import { MIN_EVENT_TIME, RECOMMENDED_CLI_VERSION, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
 import { isAutomaticDeviceName } from "./device_name";
 import type { telemetryEventValidator } from "./telemetry";
 import { verifyStripeSnapshotSignature } from "./billing";
@@ -12,7 +12,6 @@ import { isProviderUsageUpload, MAX_PROVIDER_UPLOAD_BYTES } from "./providerUsag
 
 type NormalizedEvent = typeof telemetryEventValidator.type;
 type JsonObject = Record<string, unknown>;
-const RECOMMENDED_CLI_VERSION = "0.3.15";
 const PUBLIC_SNAPSHOT_STATUS_ORIGIN = "https://usagemax.com";
 
 function snapshotStatusUrl(runId: string) {

@@ -2,6 +2,7 @@ import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import { query } from "./_generated/server";
 import type { QueryCtx } from "./_generated/server";
+import { RECOMMENDED_CLI_VERSION } from "./lib";
 
 type CostBasis = "reported" | "estimated" | "api-equivalent" | "mixed" | "unknown";
 
@@ -13,7 +14,7 @@ export const collectorCapabilities = query({
     maxChunkRows: 100,
     maxSessionsPerRequest: 250,
     maxPartitionsPerRequest: 20,
-    recommendedCliVersion: "0.3.15",
+    recommendedCliVersion: RECOMMENDED_CLI_VERSION,
   }),
 });
 

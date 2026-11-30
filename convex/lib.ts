@@ -1,5 +1,6 @@
 export const DAY_MS = 86_400_000;
 export const MIN_EVENT_TIME = Date.UTC(2024, 0, 1);
+export const RECOMMENDED_CLI_VERSION = "0.3.16";
 
 export function dayFromTimestamp(value: number) {
   return new Date(value).toISOString().slice(0, 10);

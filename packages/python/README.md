@@ -78,7 +78,7 @@ The [OpenAPI contract](https://usagemax.com/openapi.json) documents request and 
 Bump the version in `pyproject.toml`, merge the tested change into `main`, and dispatch the workflow with that exact version.
 
 ```bash
-gh workflow run publish-python.yml --ref main -f version=0.1.0
+gh workflow run publish-python.yml --ref main -f version=0.1.1
 ```
 
 The workflow uses the dedicated `pypi` environment and PyPI Trusted Publishing. It builds and tests the distributions before the publishing job receives OIDC permissions.

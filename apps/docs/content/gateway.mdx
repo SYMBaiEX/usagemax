@@ -78,4 +78,4 @@ The local baseline checks quality, latency, tokens, and charge budgets. The host
 
 Hosted reports include opaque IDs, pass/fail outcomes, token counts, charge in USD millionths, and latency. Keep prompts, expected answers, and completions in the local evaluator. The Gateway dashboard shows the latest 20 retained runs for the selected project to workspace members with reporting access. Runs follow the workspace's retention setting.
 
-Send `GET /api/v1/gateway/evals` with the project report key to read those runs from a service. The repository TypeScript client exposes `evals()` and `publishEval()`; the Python source client exposes `evals()` and `publish_eval()`. Publication requires an ingest key.
+Send `GET /api/v1/gateway/evals` with the project report key to read those runs from a service. The repository TypeScript client exposes `evals()` and `publishEval()`. The Python client exposes `evals()` and `publish_eval()` starting with version 0.1.1. Publication requires an ingest key.
