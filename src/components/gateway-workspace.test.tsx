@@ -12,6 +12,7 @@ const fixture = vi.hoisted(() => ({
   capabilities: { "finance:read": true, "collectors:manage": false, "data:export": false },
   projects: [{ _id: "project1", name: "Production gateway" }],
   linkedProject: null as { _id: string; name: string } | null,
+  projectSwitchPending: false,
   evals: { runs: [] } as FunctionReturnType<typeof api.gatewayEvals.list>,
   reportCharges: [1] as Array<number | null>,
   omitChargeCoverage: false,
@@ -36,6 +37,13 @@ vi.mock("next/link", () => ({
   default: (props: AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...props} />,
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
+vi.mock("react", async (importOriginal) => {
+  const react = await importOriginal<typeof import("react")>();
+  return {
+    ...react,
+    useTransition: () => fixture.projectSwitchPending ? [true, vi.fn()] : react.useTransition(),
+  };
+});
 vi.mock("./workspace.module.css", () => ({
   default: new Proxy({}, { get: (_, key) => String(key) }),
 }));
@@ -85,6 +93,7 @@ beforeEach(() => {
   fixture.capabilities["collectors:manage"] = false;
   fixture.capabilities["data:export"] = false;
   fixture.linkedProject = null;
+  fixture.projectSwitchPending = false;
   fixture.evals = { runs: [] };
   fixture.reportCharges = [1];
   fixture.omitChargeCoverage = false;
@@ -209,5 +218,16 @@ describe("private gateway workspace", () => {
     expect(view).not.toContain("Hosted eval runs");
     expect(fixture.calls.some(({ name }) => name === "gatewayEvals:list")).toBe(false);
     expect(fixture.calls.some(({ name }) => name.startsWith("gatewayReceipts:"))).toBe(false);
+  });
+
+  test("disables project selection and credential creation while switching projects", () => {
+    fixture.capabilities["finance:read"] = false;
+    fixture.capabilities["collectors:manage"] = true;
+    fixture.projectSwitchPending = true;
+    const view = render("project1", null);
+    expect(view).toContain("Switching projects…");
+    expect(view).toContain("<label>Project<select disabled");
+    expect(view).toContain('name="scope" disabled');
+    expect(view).toContain('type="submit" disabled="">Create key</button>');
   });
 });

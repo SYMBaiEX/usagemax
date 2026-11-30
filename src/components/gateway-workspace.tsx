@@ -113,6 +113,7 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
   const projects = usePaginatedQuery(api.gatewayCredentials.projects, {}, { initialNumItems: 50 });
   const [pending, setPending] = useState(false);
   const [navigating, startNavigation] = useTransition();
+  const locked = pending || navigating;
   const active = projects.results.filter((project) => project.archivedAt === undefined);
   const lookupProject = projectHint !== null && !active.some((project) => project._id === projectHint);
   const linkedProject = useQuery(api.gatewayCredentials.project, lookupProject ? { projectId: projectHint } : "skip");
@@ -123,7 +124,7 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
   const canManageKeys = overview.capabilities["collectors:manage"];
 
   function selectProject(id: string) {
-    if (id === project?._id || !options.some((item) => item._id === id)) return;
+    if (locked || id === project?._id || !options.some((item) => item._id === id)) return;
     startNavigation(() => router.push(gatewayHref(id, null), { scroll: false }));
   }
 
@@ -139,7 +140,7 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
               <div className={styles.form}>
                 <label>
                   Project
-                  <select value={project?._id ?? ""} onChange={(event) => selectProject(event.target.value)} disabled={pending || navigating}>
+                  <select value={project?._id ?? ""} onChange={(event) => selectProject(event.target.value)} disabled={locked}>
                     <option value="" disabled>Select a project</option>
                     {options.map((item) => <option key={item._id} value={item._id}>{item.name}</option>)}
                   </select>
@@ -202,6 +203,7 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
           key={`${project._id}:${canReport}`}
           projectId={project._id}
           canReport={canReport}
+          locked={locked}
           setProjectPending={setPending}
         />
       )}
@@ -548,9 +550,10 @@ function ReceiptDetail({ receipt, projectId }: { receipt: Receipt; projectId: Id
   );
 }
 
-function GatewayCredentials({ projectId, canReport, setProjectPending }: {
+function GatewayCredentials({ projectId, canReport, locked, setProjectPending }: {
   projectId: Id<"projects">;
   canReport: boolean;
+  locked: boolean;
   setProjectPending: (pending: boolean) => void;
 }) {
   const page = useQuery(api.gatewayCredentials.list, { projectId });
@@ -558,13 +561,11 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
   const rotate = useAction(api.gatewayCredentials.rotate);
   const revoke = useMutation(api.gatewayCredentials.revoke);
   const [copyKey, setCopyKey] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
   async function run(task: () => Promise<{ token?: string }>, success: string) {
-    if (busy) return;
-    setBusy(true);
+    if (locked) return;
     setProjectPending(true);
     setCopyKey(null);
     setError("");
@@ -576,13 +577,13 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
     } catch {
       setError("The gateway key could not be updated. Check your access or try again.");
     } finally {
-      setBusy(false);
       setProjectPending(false);
     }
   }
 
   function createKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (locked) return;
     const form = event.currentTarget;
     const data = new FormData(form);
     const name = String(data.get("name") ?? "").trim();
@@ -596,7 +597,7 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
   }
 
   function manageKey(key: Credential, operation: "rotate" | "revoke") {
-    if (busy || key.revokedAt !== null || (key.scope === "report" && !canReport)) return;
+    if (locked || key.revokedAt !== null || (key.scope === "report" && !canReport)) return;
     const question = operation === "rotate"
       ? `Rotate “${key.name}”? The current key stops working immediately. Save the replacement when it appears.`
       : `Revoke “${key.name}”? Its current key stops working immediately.`;
@@ -606,18 +607,18 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
   }
 
   return (
-    <section className={`${styles.panel} ${gateway.section}`} id="gateway-keys" aria-labelledby="gateway-keys-title" aria-busy={busy}>
+    <section className={`${styles.panel} ${gateway.section}`} id="gateway-keys" aria-labelledby="gateway-keys-title" aria-busy={locked}>
       <h2 id="gateway-keys-title">Gateway keys</h2>
       <form className={styles.form} onSubmit={createKey}>
-        <label>Key name<input name="name" required maxLength={80} placeholder="Production gateway" disabled={busy} /></label>
+        <label>Key name<input name="name" required maxLength={80} placeholder="Production gateway" disabled={locked} /></label>
         <label>
           Scope
-          <select name="scope" defaultValue="ingest" disabled={busy}>
+          <select name="scope" defaultValue="ingest" disabled={locked}>
             <option value="ingest">{scopeLabel("ingest")}</option>
             {canReport && <option value="report">{scopeLabel("report")}</option>}
           </select>
         </label>
-        <button className="button button-primary" type="submit" disabled={busy}>Create key</button>
+        <button className="button button-primary" type="submit" disabled={locked}>Create key</button>
       </form>
       {error && <p className={styles.notice} data-error="true" role="alert">{error}</p>}
       {status && <p className={styles.hint} role="status">{status}</p>}
@@ -660,8 +661,8 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
                     <td>
                       {key.revokedAt === null && (key.scope === "ingest" || canReport) && (
                         <>
-                          <button type="button" disabled={busy} onClick={() => manageKey(key, "rotate")} aria-label={`Rotate ${key.name}`}>Rotate</button>
-                          <button type="button" disabled={busy} onClick={() => manageKey(key, "revoke")} aria-label={`Revoke ${key.name}`}>Revoke</button>
+                          <button type="button" disabled={locked} onClick={() => manageKey(key, "rotate")} aria-label={`Rotate ${key.name}`}>Rotate</button>
+                          <button type="button" disabled={locked} onClick={() => manageKey(key, "revoke")} aria-label={`Revoke ${key.name}`}>Revoke</button>
                         </>
                       )}
                     </td>
