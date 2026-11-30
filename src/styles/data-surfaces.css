@@ -22,12 +22,14 @@
 .ranking-table td strong { font-weight: 500; }
 .ranking-table tbody tr:nth-child(odd) { background: var(--surface-tint); }.ranking-table tbody tr:hover { background: var(--surface-hover); }
 .table-person { display: flex; align-items: center; gap: 10px; min-height: 40px; font-family: var(--font-sans); }
-.table-person > span:last-child { display: grid; gap: 2px; }
-.table-person strong { display: flex; gap: 6px; align-items: center; font-size: 13px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.table-person-label { display: grid; gap: 2px; }
+.table-person strong { display: flex; gap: 6px; align-items: center; font-size: 13px; max-width: 220px; }
+.table-person strong > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.table-person .verify-badge { flex-shrink: 0; }
 .table-person small { color: var(--ink-faint); font-size: var(--text-micro); }
+.table-person-arrow { margin-inline-start: auto; }
 .table-rank { color: var(--ink-faint); font-size: var(--text-micro); }
 .table-rank.is-top { color: var(--orange); }
-.table-open { display: grid; place-items: center; min-width: 32px; min-height: 36px; }
 .table-empty { height: 130px; text-align: center; color: var(--ink-faint); }
 .leaderboard-note { display: grid; grid-template-columns: 1fr 1.5fr auto; gap: 32px; padding-block: 28px 56px; align-items: center; }
 .leaderboard-note > span { font-size: 16px; letter-spacing: -.025em; }

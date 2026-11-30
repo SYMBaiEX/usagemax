@@ -11,6 +11,14 @@ export function rankingValues(row: { metric: "tokens" | "spend"; score: number; 
   };
 }
 
+export function leaderboardMatches<T extends { handle: string; displayName: string }>(rows: T[], query: string) {
+  const normalized = query.trim().toLowerCase();
+  const handle = normalized.replace(/^@/, "");
+  return rows
+    .map((row, index) => ({ row, rank: index + 1 }))
+    .filter(({ row }) => row.displayName.toLowerCase().includes(normalized) || row.handle.toLowerCase().includes(handle));
+}
+
 export function modelColor(identity: string) {
   let hash = 0;
   for (const character of identity) hash = (hash * 31 + character.charCodeAt(0)) >>> 0;

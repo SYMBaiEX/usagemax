@@ -45,6 +45,7 @@ describe("site design and behavior boundaries", () => {
     expect(html).toContain('aria-current="page" href="/docs"');
     expect(html).toContain('href="/sign-in"');
     expect(html).toContain('aria-label="Mobile navigation"');
+    expect(html).toContain("<summary><span>Menu</span>");
   });
 
   test("signed-in header gives the workspace a clear account affordance", () => {
