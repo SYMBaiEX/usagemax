@@ -115,7 +115,7 @@ describe("authoritative collector snapshots", () => {
       expect(await t.query(internal.pricingBackfill.status, {})).toMatchObject({ status: "complete", corrected: 3 });
 
       await sync("new-claude-price", [{ ...rowForCoverage("claude-haiku-5-5", 1000, now), provider: "anthropic",
-        current: counters(1000, 0), costBasis: "unknown" }], "ccusage@20.0.51:live-with-bundled-fallback:direct-v1", 3, "claude");
+        current: counters(1000, 0), costBasis: "unknown" }], "ccusage@20.1.2:live-with-bundled-fallback:direct-v1", 3, "claude");
       expect((await t.query(api.public.profile, { handle: "snapshot" }))?.stats?.totalCostMicros).toBe(12_100);
     } finally {
       vi.useRealTimers();

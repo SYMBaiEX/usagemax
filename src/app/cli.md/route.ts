@@ -2,7 +2,7 @@ const markdown = `---
 title: UsageMax CLI
 description: Install, link, sync, and schedule the lightweight UsageMax collector.
 canonical: https://usagemax.com/cli.md
-last-updated: 2026-09-22
+last-updated: 2026-11-27
 ---
 
 # UsageMax CLI
@@ -53,6 +53,12 @@ The status check is read-only. It reports the key format, collector scopes, acti
 To verify the authenticated telemetry write path, run <code>usagemax telemetry test</code>. A linked installation uses its local key; pipe an advanced collector key through stdin with <code>--token-stdin</code>. The command sends one content-free, zero-token <code>agent_state</code> event and exits non-zero when ingestion is rejected. The event may bind an otherwise unbound advanced key to the supplied installation UUID.
 
 Snapshot uploads return a read-only status URL and <code>Location</code> header for the current run. Poll it with the same bearer token and installation UUID; it reports bounded progress and coverage metadata, never snapshot rows, workspace identifiers, or credential hashes.
+
+## Provider usage reports
+
+<code>usagemax provider devin --org &lt;id&gt;</code> shows session ACUs and, where available, on-demand spend. Add <code>--daily</code> for the Enterprise consumption breakdown. <code>usagemax provider cursor</code> shows team token usage and charges. <code>usagemax provider windsurf</code> shows Windsurf or Devin Desktop usage in the team's billing units.
+
+Use <code>--json</code> for machine-readable output. Add <code>--sync --account &lt;label&gt;</code> to upload daily totals to the linked workspace and view them under Usage → Provider usage. The CLI sends provider credentials only to the selected provider. See the [CLI provider setup](https://github.com/SYMBaiEX/usagemax/tree/main/packages/cli#provider-usage-reports).
 
 ## Optional scheduling
 

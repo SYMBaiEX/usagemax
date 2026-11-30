@@ -213,6 +213,19 @@
   font-size: 11px;
   line-height: 1.6;
 }
+.providerList { display: none; }
+@media (max-width: 760px) {
+  .providerTable { display: none; }
+  .providerList { display: block; list-style: none; margin: 0; padding: 0; }
+  .providerList li { padding: 14px 0; border-top: 1px solid var(--line); }
+  .providerListHeading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 10px; }
+  .providerListHeading strong { font-size: 13px; overflow-wrap: anywhere; }
+  .providerList time, .providerList small { font-size: 11px; color: var(--ink-soft); }
+  .providerList small { display: block; margin-top: 3px; }
+  .providerList dl { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 10px 0 0; }
+  .providerList dt { font-size: 11px; color: var(--ink-soft); }
+  .providerList dd { margin: 1px 0 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+}
 .table button,
 .textButton {
   border: 0;

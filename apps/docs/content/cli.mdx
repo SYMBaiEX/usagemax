@@ -14,6 +14,7 @@ Running `usagemax` with no command is equivalent to `usagemax sync`. The collect
 | `usagemax status --remote` | Verify the saved collector credential and device binding. |
 | `usagemax doctor --deep` | Parse retained history locally and compare discovered sources with parsed rows. |
 | `usagemax report` | Run the underlying ccusage reporter locally. |
+| `usagemax provider <devin\|cursor\|windsurf>` | Read [provider-reported usage](/supported-agents#provider-api-reports). Add `--sync --account <label>` to upload daily totals. |
 | `usagemax unlink --revoke` | Revoke the saved collector and unlink it after revocation succeeds. |
 
 Commands that support `--json` keep result data on stdout. Use `--quiet` or `--no-progress` to suppress progress output. For exact flags, use `usagemax <command> --help`.

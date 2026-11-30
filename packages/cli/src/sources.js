@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readdir, realpath, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 export const CCUSAGE_VERSION = require("../package.json").dependencies.ccusage;
 // Reconcile retained history when the collector output contract or supported
 // source set changes, not just when an existing source path changes.
-export const SOURCE_INVENTORY_VERSION = 5;
+export const SOURCE_INVENTORY_VERSION = 6;
 export const LARGE_JSONL_WARNING_BYTES = 64 * 1024 * 1024;
 export const SUPPORTED_SOURCES = [
   "amp",
@@ -20,6 +20,7 @@ export const SUPPORTED_SOURCES = [
   "codex",
   "copilot",
   "droid",
+  "dsh",
   "gemini",
   "goose",
   "grok",
@@ -83,7 +84,7 @@ async function providerBearingHome(home, pathApi) {
   // relevant; that would make multi-user WSL selection noisy and unsafe.
   const markers = [
     ".claude", ".config/claude", ".codex", ".factory", ".gemini", ".gemini/antigravity", ".config/antigravity", ".cline", ".zcode", ".openclaw", ".clawdbot", ".moltbot", ".moldbot", ".hermes", ".grok",
-    ".kimi", ".kimi-code", ".qwen", ".copilot", ".pi",
+    ".kimi", ".kimi-code", ".qwen", ".copilot", ".pi", ".dsh",
     ".local/share/amp", ".local/share/goose", ".local/share/Block/goose", ".local/share/kilo", ".local/share/opencode",
     "AppData/Roaming/Block/goose",
     ".config/manicode", ".config/manicode-dev", ".config/manicode-staging",
@@ -328,6 +329,9 @@ export function sourceDefinitions({ env = process.env, home = ccusageHome(env), 
   }
   const grokRoot = String(env.GROK_HOME ?? "").trim() || join(home, ".grok");
   definitions.push(tree("grok", join(grokRoot, "sessions"), "grok"));
+  for (const root of envList(env, "DSH_HOME", [join(home, ".dsh")], { blankUsesFallback: true })) {
+    definitions.push(tree("dsh", join(root, "sessions"), "dsh"));
+  }
 
   const configRoots = has(env, "CLAUDE_CONFIG_DIR")
     ? commaList(env.CLAUDE_CONFIG_DIR)
@@ -416,6 +420,7 @@ export async function ccusageEnvironment({ env = process.env, platform = process
   setDiscoveredList(effective, "QWEN_DATA_DIR", [pathApi.join(home, ".qwen")], additions([".qwen"]), pathApi);
   setDiscoveredList(effective, "GEMINI_DATA_DIR", [pathApi.join(home, ".gemini", "tmp")], additions([".gemini", "tmp"]), pathApi);
   setDiscoveredList(effective, "COPILOT_OTEL_DIR", [pathApi.join(home, ".copilot", "otel")], additions([".copilot", "otel"]), pathApi);
+  setDiscoveredList(effective, "DSH_HOME", [pathApi.join(home, ".dsh")], additions([".dsh"]), pathApi);
 
   effective.USAGEMAX_DISCOVERED_HOMES = homes.join(",");
 
@@ -436,6 +441,7 @@ function accepts(matcher, filePath, pathApi) {
   if (matcher === "gemini") return name.endsWith(".json") || name.endsWith(".jsonl");
   if (matcher === "codebuff") return name === "chat-messages.json";
   if (matcher === "droid") return name.endsWith(".settings.json") || name.endsWith(".jsonl");
+  if (matcher === "dsh") return /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/.test(name);
   if (matcher === "openclaw") return name.includes(".jsonl");
   if (matcher === "grok") return name === "updates.jsonl" || name === "summary.json";
   if (matcher === "opencode") return name.endsWith(".db") || name.includes(".db-") || name.endsWith(".json");
@@ -524,7 +530,7 @@ export async function sourceInventory({ env = process.env, cwd = process.cwd(), 
   let errors = 0;
   const largeJsonlBySource = new Map();
 
-  async function addFile(definition, filePath) {
+  async function addFile(definition, filePath, fileMetadata) {
     const identity = `${definition.source}\u0000${filePath}`;
     if (seenFiles.has(identity)) return;
     if (files >= maxFiles) {
@@ -536,7 +542,7 @@ export async function sourceInventory({ env = process.env, cwd = process.cwd(), 
       const isConfig = definition.source === "ccusage-config";
       const config = isConfig ? await readCcusageConfig(filePath) : null;
       if (isConfig && !config) return;
-      const metadata = config?.metadata ?? await stat(filePath);
+      const metadata = config?.metadata ?? fileMetadata ?? await stat(filePath);
       if (!metadata.isFile()) return;
       seenFiles.add(identity);
       hash.update(fileIdentity(definition.source, filePath, metadata));
@@ -577,23 +583,45 @@ export async function sourceInventory({ env = process.env, cwd = process.cwd(), 
       continue;
     }
     if (!rootMetadata.isDirectory()) continue;
-    const stack = [definition.path];
+    let rootTarget;
+    try {
+      rootTarget = await realpath(definition.path);
+    } catch {
+      complete = false;
+      errors += 1;
+      continue;
+    }
+    const stack = [{ path: definition.path, target: rootTarget, ancestors: [] }];
     while (stack.length && !truncated) {
       const current = stack.pop();
       let entries;
       try {
-        entries = await readdir(current, { withFileTypes: true });
+        entries = await readdir(current.path, { withFileTypes: true });
       } catch {
         complete = false;
         errors += 1;
         continue;
       }
       entries.sort((left, right) => left.name.localeCompare(right.name));
+      const ancestors = [...current.ancestors, current.target];
       for (let index = entries.length - 1; index >= 0; index -= 1) {
         const entry = entries[index];
-        const filePath = pathApi.join(current, entry.name);
-        if (entry.isDirectory()) stack.push(filePath);
-        else if (entry.isFile() && accepts(definition.matcher, filePath, pathApi)) await addFile(definition, filePath);
+        const filePath = pathApi.join(current.path, entry.name);
+        if (entry.isDirectory()) stack.push({ path: filePath, target: pathApi.join(current.target, entry.name), ancestors });
+        else if (entry.isSymbolicLink()) {
+          // ccusage follows links. A changed target must invalidate the skip fingerprint.
+          try {
+            const [target, metadata] = await Promise.all([realpath(filePath), stat(filePath)]);
+            hash.update(`link:${filePath}\u0000${target}\n`);
+            if (metadata.isDirectory() && !ancestors.includes(target)) stack.push({ path: filePath, target, ancestors });
+            if (metadata.isFile() && accepts(definition.matcher, filePath, pathApi)) await addFile(definition, filePath, metadata);
+          } catch (error) {
+            if (error?.code !== "ENOENT" && error?.code !== "ELOOP") {
+              complete = false;
+              errors += 1;
+            }
+          }
+        } else if (entry.isFile() && accepts(definition.matcher, filePath, pathApi)) await addFile(definition, filePath);
         if (truncated) break;
       }
     }

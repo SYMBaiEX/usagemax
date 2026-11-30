@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, open, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, open, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -12,7 +12,7 @@ test("matches ccusage home precedence on Windows and POSIX", () => {
   assert.equal(ccusageHome({ HOMEDRIVE: "D:", HOMEPATH: "\\Users\\me" }), "D:\\Users\\me");
 });
 
-test("resolves all 19 ccusage sources with Windows-safe paths", () => {
+test("resolves all ccusage sources with Windows-safe paths", () => {
   const definitions = sourceDefinitions({ env: {}, home: "C:\\Users\\me", cwd: "C:\\work", pathApi: path.win32, platform: "win32" });
   const sources = [...new Set(definitions.filter((item) => item.source !== "ccusage-config").map((item) => item.source))].sort();
   assert.deepEqual(sources, [...SUPPORTED_SOURCES].sort());
@@ -23,6 +23,30 @@ test("resolves all 19 ccusage sources with Windows-safe paths", () => {
   assert.ok(definitions.some((item) => item.source === "cline" && item.path === "C:\\Users\\me\\AppData\\Roaming\\Code\\User\\globalStorage\\saoudrizwan.claude-dev"));
   assert.ok(definitions.some((item) => item.source === "antigravity" && item.path === "C:\\Users\\me\\.gemini\\antigravity\\conversations"));
   assert.ok(definitions.some((item) => item.source === "zcode" && item.path === "C:\\Users\\me\\.zcode\\cli\\db\\db.sqlite"));
+  assert.ok(definitions.some((item) => item.source === "dsh" && item.path === "C:\\Users\\me\\.dsh\\sessions"));
+});
+
+test("fingerprints DeepSeek Harness compressed logs in symlinked session directories", { skip: process.platform === "win32" }, async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "usagemax-dsh-links-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const customRoot = path.join(home, "custom");
+  const sessions = path.join(customRoot, "sessions");
+  const target = path.join(home, "archive");
+  await mkdir(sessions, { recursive: true });
+  await mkdir(target, { recursive: true });
+  await symlink(target, path.join(sessions, "project"));
+  await symlink(sessions, path.join(target, "cycle"));
+  const log = path.join(target, "session.v4.jsonl.zstd");
+  await writeFile(log, "compressed");
+  await writeFile(path.join(target, "unrelated.jsonl"), "ignored");
+  const env = { HOME: home, DSH_HOME: customRoot };
+  const before = await sourceInventory({ env, home, cwd: home });
+  assert.deepEqual(before.sources, ["dsh"]);
+  assert.equal(before.files, 1);
+  await writeFile(log, "updated compressed log");
+  const after = await sourceInventory({ env, home, cwd: home });
+  assert.notEqual(after.fingerprint, before.fingerprint);
+  assert.equal(after.complete, true);
 });
 
 test("discovers OpenCode from XDG_DATA_HOME and fingerprints Cline, Antigravity, and ZCode", async () => {

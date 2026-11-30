@@ -12,6 +12,11 @@ const fixture = vi.hoisted(() => ({
   candidateStatus: "Exhausted" as "Exhausted" | "CanLoadMore" | "LoadingFirstPage",
   candidateResults: [] as { userId: string; name: string; email: string }[],
   projectStatus: "Exhausted" as "Exhausted" | "CanLoadMore" | "LoadingFirstPage",
+  providerRows: [
+    { id: "provider-devin", report: "devin-consumption", account: "engineering", day: "2026-09-14", meters: { acus: 12.25 } },
+    { id: "provider-cursor", report: "cursor-team", account: "platform", day: "2026-09-14", meters: { tokens: 120_450, chargeMicros: 750_000 } },
+    { id: "provider-windsurf", report: "windsurf-analytics", account: "research", day: "2026-09-14", meters: { promptCredits: 82, flexCredits: 4.5 } },
+  ],
   projectResults: [] as {
     _id: string;
     name: string;
@@ -197,7 +202,9 @@ vi.mock("convex/react", () => ({
             costBasis: "estimated",
             requests: 14 + i,
           }))
-        : name === "workspaces:members"
+        : name === "providerUsage:history"
+          ? fixture.providerRows
+          : name === "workspaces:members"
           ? [
               {
                 id: "member_1",
@@ -478,7 +485,7 @@ describe("workspace product surfaces", () => {
     const markup = renderToStaticMarkup(
       <>
         <div className="shell workspace">
-          <Workspace />
+          <Workspace tab="Usage" />
         </div>
         <div className="shell body">
           <Teams overview={overview} />
@@ -493,5 +500,15 @@ describe("workspace product surfaces", () => {
         `<!doctype html><html data-theme="${theme}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>UsageMax layout fixture — ${theme}</title><style>${globals}\n${themes}\n${css}\n:root{--font-sans:Arial,sans-serif;--font-mono:monospace}</style><body><p style="padding:12px 48px">Layout fixture · synthetic data · no live actions</p>${markup}</body></html>`,
       );
     expect(markup).toContain("September research");
+  });
+
+  test("renders provider-reported meters in separate dashboard columns", () => {
+    const markup = renderToStaticMarkup(<Workspace tab="Usage" />);
+    expect(markup).toContain('id="provider-usage"');
+    expect(markup).toMatch(/<th scope="col">Tokens<\/th><th scope="col">ACUs<\/th><th scope="col">Prompt credits<\/th><th scope="col">Flex credits<\/th>/);
+    expect(markup).toMatch(/Devin · engineering.*?<\/small><\/td><td>—<\/td><td>12\.25<\/td>/);
+    expect(markup).toMatch(/Cursor · platform.*?<\/small><\/td><td>120,450<\/td><td>—<\/td>/);
+    expect(markup).toMatch(/Windsurf \/ Devin Desktop · research.*?<\/small><\/td><td>—<\/td><td>—<\/td><td>82<\/td><td>4\.5<\/td>/);
+    expect(markup).toMatch(/<dt>Prompt credits<\/dt><dd>82<\/dd>.*?<dt>Flex credits<\/dt><dd>4\.5<\/dd>/);
   });
 });

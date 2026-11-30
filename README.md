@@ -105,7 +105,7 @@ quiet, CI, and scheduled runs remain machine-readable and quiet.
 
 UsageMax pins its [ccusage](https://github.com/ccusage/ccusage) dependency and
 uses the following adapters: Amp, Antigravity, Claude Code, Cline, Codebuff, Codex,
-GitHub Copilot CLI, Factory Droid, Gemini CLI, Goose, Grok Build, Hermes, Kilo
+DeepSeek Harness, GitHub Copilot CLI, Factory Droid, Gemini CLI, Goose, Grok Build, Hermes, Kilo
 Code, Kimi CLI, OpenClaw, OpenCode, Pi, Qwen Code, and ZCode. Named Pi-format
 stores are discovered as well.
 
@@ -132,10 +132,7 @@ through ccusage when it parses a sync. Bundled rates are used as a fallback and
 can be selected with `usagemax sync --offline-pricing`. Unpriced usage still
 counts toward token totals.
 
-Cursor, Windsurf, Aider, Continue, Roo Code, hosted agents, direct
-provider API traffic, and enterprise billing systems do not all expose a stable
-local ledger. Feed those through the native or OTLP/HTTP JSON contract, or use
-a provider billing export when local evidence is unavailable.
+For Devin, Cursor, and Windsurf usage, use the [provider report commands](https://github.com/SYMBaiEX/usagemax/tree/main/packages/cli#provider-usage-reports). Add `--sync --account <label>` to send daily totals to the linked workspace. Provider credentials are sent only to the selected provider. For sources that lack a supported local history or API, send native or OTLP/HTTP telemetry or use a provider billing export.
 
 ## Privacy and resource use
 

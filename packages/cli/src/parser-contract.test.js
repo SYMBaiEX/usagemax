@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { ccusageDailyArgs } from "./ccusage.js";
 import { reportDateArgs } from "./core.js";
-import { ccusageEnvironment } from "./sources.js";
+import { ccusageEnvironment, sourceInventory } from "./sources.js";
 const require = createRequire(import.meta.url);
 test("incremental date bounds reconcile UTC rollover without incompatible --last", () => {
   const now = Date.parse("2026-01-01T00:01:00Z");
@@ -65,4 +65,25 @@ test("installed ccusage accepts production combined-section incremental argument
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test("discovers and parses DeepSeek Harness usage in a unified report", async (t) => {
+  const entry = join(dirname(require.resolve("ccusage/package.json")), "src/cli.js");
+  const home = await mkdtemp(join(tmpdir(), "usagemax-dsh-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessions = join(home, ".dsh", "sessions", "sample", "sample-session");
+  await mkdir(sessions, { recursive: true });
+  const time = Date.parse("2026-11-21T12:00:00Z");
+  const records = [
+    { type: "session", version: 4, id: "sample-session", createdAt: time },
+    { type: "request/context", seq: 1, time, data: { provider: "deepseek-official", model: "deepseek-v4-pro" } },
+    { type: "assistant/message", seq: 2, time, data: { turn: 1, step: 1, usage: { inputTokens: 20, outputTokens: 10, cacheReadTokens: 30, totalTokens: 60 } } },
+  ];
+  await writeFile(join(sessions, "session.v4.jsonl"), records.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  const env = await ccusageEnvironment({ env: { HOME: home, USERPROFILE: home } });
+  assert.deepEqual((await sourceInventory({ env, cwd: home })).sources, ["dsh"]);
+  const { stdout } = await promisify(execFile)(process.execPath, [entry, ...ccusageDailyArgs({}, { full: true, offlinePricing: true })], { cwd: home, env });
+  const report = JSON.parse(stdout);
+  assert.ok(report.daily[0].agents.some((row) => row.agent === "dsh" && row.totalTokens === 60));
+  assert.ok(report.session.some((row) => row.agent === "dsh" && row.totalTokens === 60));
 });
