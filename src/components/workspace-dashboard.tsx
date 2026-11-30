@@ -9,6 +9,7 @@ import { api } from "../../convex/_generated/api";
 import { ArrowRight } from "./icons";
 import { useUtcDay } from "./use-utc-day";
 import { WorkspaceUsageTrend } from "./workspace-usage-trend";
+import { WorkspacePageHeader } from "./workspace-page-header";
 import styles from "./workspace-dashboard.module.css";
 
 const ranges = [7, 30, 90] as const;
@@ -83,14 +84,17 @@ function Metrics({ current, previous }: Pick<Dashboard, "current" | "previous">)
 
 type BreakdownRow = { key: string; label: string; detail?: string; href: string; tokens: number; cost: number | null };
 
-function Breakdown({ id, title, total, rows, totalTokens, partial }: {
-  id: string; title: string; total: number; rows: BreakdownRow[]; totalTokens: number; partial: boolean;
+function Breakdown({ id, title, total, rows, totalTokens, partial, history }: {
+  id: string; title: string; total: number; rows: BreakdownRow[]; totalTokens: number; partial: boolean; history?: string;
 }) {
   return (
     <section className={styles.panel} aria-labelledby={id}>
       <div className={styles.panelHeader}>
         <h3 id={id}>{title}</h3>
-        <p>{partial ? "Partial ranking" : total > rows.length ? `Top ${rows.length} of ${total} by tokens` : "Ranked by tokens"}</p>
+        <div className={styles.breakdownActions}>
+          <p>{partial ? "Partial ranking" : total > rows.length ? `Top ${rows.length} of ${total} by tokens` : "Ranked by tokens"}</p>
+          {history && <Link className={styles.panelLink} href={history}>Browse models <ArrowRight size={14} /></Link>}
+        </div>
       </div>
       {rows.length ? (
         <table className={styles.breakdown}>
@@ -212,24 +216,20 @@ export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canE
 
   return (
     <section className={styles.dashboard} aria-labelledby="dashboard-heading">
-      <header className={styles.heading}>
-        <div>
-          <h2 id="dashboard-heading">Usage overview</h2>
-          <p>
+      <WorkspacePageHeader id="dashboard-heading" title="Usage overview"
+        description={<>
             {personal ? "Personal usage" : "Workspace usage"}
             {period && <> · {(period.startDay.slice(0, 4) === period.endDay.slice(0, 4) ? dateRange : date)
               .formatRange(Date.parse(period.startDay), Date.parse(period.endDay))} UTC</>}
-          </p>
-        </div>
-        <div className={styles.actions}>
+        </>}
+        action={<>
           {!unavailable && (
             <div className={styles.ranges} role="group" aria-label="Usage period">
               {ranges.map((item) => <button type="button" key={item} aria-pressed={days === item} aria-label={`Last ${item} days`} onClick={() => setRange(item)}>{item}d</button>)}
             </div>
           )}
           {exportHref && <a className={styles.export} href={exportHref}>Export NDJSON</a>}
-        </div>
-      </header>
+        </>} />
       {dashboard ? (
         <>
           <Metrics current={dashboard.current} previous={dashboard.previous} />
@@ -254,7 +254,7 @@ export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canE
               </section>
               <Breakdown
                 id="dashboard-models" title="Top models" total={dashboard.modelCount}
-                totalTokens={dashboard.current.totalTokens} partial={dashboard.breakdownTruncated}
+                totalTokens={dashboard.current.totalTokens} partial={dashboard.breakdownTruncated} history={history}
                 rows={dashboard.models.slice(0, 6).map((row) => ({
                   key: row.model, label: row.model, detail: row.provider ?? "Multiple providers",
                   href: workspaceUsageHref({ ...filters, model: row.model }),
