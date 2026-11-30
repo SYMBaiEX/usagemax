@@ -741,7 +741,7 @@ function ProviderUsage({ from, through, validRange, canExport }: { from: string;
   return (
     <Panel title="Provider usage" id="provider-usage"
       action={canExport && validRange ? <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export provider usage</a> : undefined}>
-      <p className={styles.hint}>Provider reports follow the dates in History. Devin Cloud charges cover on-demand sessions. Local SWE model tokens are in <a href="#usage-history">History</a>. <a href={devinGuide}>Devin CLI and Local setup</a></p>
+      <p className={styles.hint}>Provider reports follow the dates in History. Devin Cloud charges cover on-demand sessions. <a href="#usage-history">History</a> shows local SWE model tokens and list-rate cost estimates. <a href={devinGuide}>Devin CLI and Local setup</a></p>
       {!validRange ? <Empty>Choose a valid date range in History above.</Empty>
         : rows.status === "LoadingFirstPage" ? <LoadingState label="Loading provider usage…" />
           : entries.length === 0 ? (

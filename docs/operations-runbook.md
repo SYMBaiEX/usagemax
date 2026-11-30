@@ -169,6 +169,8 @@ The server checks eligible collector snapshots against verified effective-dated 
 
 The official OpenAI and Anthropic Standard catalogs refresh daily at 04:11 UTC. Changed rates start on the next full UTC day and retain their source and version. The collector applies these rates to eligible direct Codex and Claude snapshots with sufficient token detail. It retains the incoming amount when a model or rate component is missing, or the applicable catalog has had three days without a successful fetch. Check both providers with `officialPricing:status`. To retry a fetch, run `refreshOfficialPricing:refresh`.
 
+Devin CLI and Local SWE costs use Cognition's published regular list rates as estimates. They apply to eligible local token snapshots, including sessions covered by subscriptions or promotions. Devin Cloud charges continue to come from provider reports.
+
 Run `pricingBackfill:preview` with a null cursor and follow its returned cursor until `done`. Review the aggregate counts, then run `pricingBackfill:start` and monitor `pricingBackfill:status`. The hourly recovery schedule resumes interrupted jobs and starts a new sweep when the backfill version changes. Use a new version if new historical rates make existing snapshots eligible.
 
 ## Account deletion
