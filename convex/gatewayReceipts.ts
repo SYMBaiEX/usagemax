@@ -1,3 +1,4 @@
+import type { PaginationOptions } from "convex/server";
 import { ConvexError, v } from "convex/values";
 
 import type { Id } from "./_generated/dataModel";
@@ -11,8 +12,38 @@ import { DAY_MS } from "./lib";
 const hashedReceipt = v.object({ receipt: gatewayReceipt, payloadHash: v.string() });
 type Result = typeof gatewayResult.type;
 
+export const gatewayExportRange = v.object({ projectId: v.string(), from: v.string(), through: v.string() });
+
 function retentionCutoff(retentionDays: number, now: number) {
   return now - Math.max(1, Math.min(365, retentionDays)) * DAY_MS;
+}
+
+export async function gatewayReceiptExportPage(
+  ctx: QueryCtx,
+  workspace: { _id: Id<"workspaces">; retentionDays: number },
+  filters: typeof gatewayExportRange.type,
+  paginationOpts: PaginationOptions,
+) {
+  const projectId = ctx.db.normalizeId("projects", filters.projectId);
+  if (!projectId) throw new ConvexError("GATEWAY_PROJECT_NOT_FOUND");
+  await requireGatewayProject(ctx, projectId, workspace._id);
+  const { from, through } = validateGatewayRange(filters);
+  const start = Date.parse(from);
+  const end = Date.parse(through) + DAY_MS;
+  const cutoff = retentionCutoff(workspace.retentionDays, Date.now());
+  const result = await ctx.db.query("gatewayReceipts")
+    .withIndex("by_projectId_and_historyAt", (q) => q.eq("projectId", projectId).gte("historyAt", start).lt("historyAt", end))
+    .order("desc")
+    .paginate({
+      ...paginationOpts,
+      numItems: Math.min(paginationOpts.numItems, 100),
+      maximumRowsRead: Math.min(paginationOpts.maximumRowsRead ?? 100, 100),
+      maximumBytesRead: Math.min(paginationOpts.maximumBytesRead ?? 2_000_000, 2_000_000),
+    });
+  return {
+    ...result,
+    page: result.page.filter((row) => row.workspaceId === workspace._id && row.historyAt >= cutoff).map(({ receipt }) => receipt),
+  };
 }
 
 async function receiptsForProject(

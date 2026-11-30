@@ -54,6 +54,8 @@ Include an optional `trace` on a receipt with a 32-character lowercase hexadecim
 
 Gateway alerts evaluate every five minutes. A provider triggers an error alert at a 20% attempt error rate, or a latency alert at 5 seconds p95, over at least five measured attempts in the previous hour. Pending billing alerts remain open while pending receipts exist within retention. The response includes open and resolved incidents and the last evaluation time.
 
+Workspace members with finance and data export access can use **Export receipts** in the Gateway dashboard. The NDJSON download contains the latest retained revision of each request for the selected project and applied UTC dates. A completion marker at the end confirms that the live export finished.
+
 The [OpenAPI document](https://usagemax.com/openapi.json) describes the private gateway operations. The repository includes a [TypeScript server client](https://github.com/SYMBaiEX/usagemax/tree/main/packages/gateway-client) with generated contract types.
 
 Gateway receipts stay private to the project. Send only permitted metrics and opaque identifiers. Keep prompts, responses, tools, headers, wallet addresses, secrets, and customer identity out of receipts.

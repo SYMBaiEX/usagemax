@@ -74,6 +74,21 @@ describe("provider usage sync", () => {
     expect((await session.query(api.personal.summary, {})).stats?.totalTokens ?? 0).toBe(0);
     expect((await other.session.query(api.providerUsage.history, range)).page).toEqual([]);
     await expect(t.query(api.providerUsage.history, range)).rejects.toThrow("AUTH_REQUIRED");
+
+    const exportArgs = {
+      dataset: "provider-usage" as const,
+      providerRange: { from: day, through: day },
+      paginationOpts: { numItems: 2, cursor: null },
+    };
+    const exported = await session.query(api.personal.exportPage, exportArgs);
+    const remaining = await session.query(api.personal.exportPage, {
+      ...exportArgs, paginationOpts: { numItems: 2, cursor: exported.continueCursor },
+    });
+    expect([...exported.page, ...remaining.page]).toEqual(history.page);
+    expect((await other.session.query(api.personal.exportPage, exportArgs)).page).toEqual([]);
+    await expect(session.query(api.personal.exportPage, {
+      ...exportArgs, providerRange: { from: "2026-02-30", through: day },
+    })).rejects.toThrow("INVALID_RANGE");
   });
 
   test("refreshes work across a user's installations and reject stale corrections or another owner", async () => {

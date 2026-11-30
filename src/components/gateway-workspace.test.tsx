@@ -9,7 +9,7 @@ import { aggregateGateway } from "../../convex/gatewayMetrics";
 import { GatewayWorkspace } from "./gateway-workspace";
 
 const fixture = vi.hoisted(() => ({
-  capabilities: { "finance:read": true, "collectors:manage": false },
+  capabilities: { "finance:read": true, "collectors:manage": false, "data:export": false },
   projects: [{ _id: "project1", name: "Production gateway" }],
   linkedProject: null as { _id: string; name: string } | null,
   evals: { runs: [] } as FunctionReturnType<typeof api.gatewayEvals.list>,
@@ -74,6 +74,7 @@ vi.mock("convex/react", () => ({
 beforeEach(() => {
   fixture.capabilities["finance:read"] = true;
   fixture.capabilities["collectors:manage"] = false;
+  fixture.capabilities["data:export"] = false;
   fixture.linkedProject = null;
   fixture.evals = { runs: [] };
   fixture.calls.length = 0;
@@ -99,6 +100,7 @@ describe("private gateway workspace", () => {
     });
     expect(view).toContain("Showing the latest 50 receipts");
     expect(view).toContain("Apply dates");
+    expect(view).not.toContain("Export receipts");
     expect(view).toContain("Provider breakdown");
     expect(view).toContain("Model breakdown");
     expect(view).toContain("Operational alerts");
@@ -108,6 +110,11 @@ describe("private gateway workspace", () => {
     expect(view).toContain("<dt>Customer charge (USD)</dt><dd>$0.000000001</dd>");
     expect(view).toContain("<dt>Provider cost (USD)</dt><dd>$0.00</dd>");
     expect(view).not.toContain("Create key");
+  });
+
+  test("links the applied project and UTC dates for users with export access", () => {
+    fixture.capabilities["data:export"] = true;
+    expect(render()).toContain("dataset=gateway-receipts&amp;projectId=project1&amp;from=2026-11-15&amp;through=2026-11-21");
   });
 
   test("does not look up a receipt in another project when the linked project is unavailable", () => {

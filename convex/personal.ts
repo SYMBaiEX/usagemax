@@ -9,6 +9,9 @@ import {
 } from "./account";
 import { cleanText, isValidHistoricalDay } from "./lib";
 import { productPolicy } from "./productPolicy";
+import { gatewayExportRange, gatewayReceiptExportPage } from "./gatewayReceipts";
+import { providerHistoryPage } from "./providerUsage";
+import { providerHistoryRange } from "./providerUsageContract";
 
 export const preferences = query({
   args: {},
@@ -255,23 +258,30 @@ export const readNotification = mutation({
   },
 });
 
+const exportDataset = v.union(
+  v.literal("daily"),
+  v.literal("models"),
+  v.literal("ledger"),
+  v.literal("audit"),
+  v.literal("telemetry"),
+  v.literal("agents"),
+  v.literal("outcomes"),
+  v.literal("provider-usage"),
+  v.literal("gateway-receipts"),
+);
+
 export const beginExport = mutation({
   args: {
-    dataset: v.union(
-      v.literal("daily"),
-      v.literal("models"),
-      v.literal("ledger"),
-      v.literal("audit"),
-      v.literal("telemetry"),
-      v.literal("agents"),
-      v.literal("outcomes"),
-    ),
+    dataset: exportDataset,
+    expectedWorkspaceId: v.optional(v.id("workspaces")),
   },
   handler: async (ctx, args) => {
     const { workspace, user } = await requireWorkspaceAccess(
       ctx,
       "data:export",
     );
+    if (args.expectedWorkspaceId && args.expectedWorkspaceId !== workspace._id)
+      throw new ConvexError("EXPORT_WORKSPACE_CHANGED_RESTART");
     await audit(
       ctx,
       workspace._id,
@@ -288,15 +298,9 @@ export const exportPage = query({
   args: {
     expectedWorkspaceId: v.optional(v.id("workspaces")),
     dailyFilters: v.optional(dailyUsageFilters),
-    dataset: v.union(
-      v.literal("daily"),
-      v.literal("models"),
-      v.literal("ledger"),
-      v.literal("audit"),
-      v.literal("telemetry"),
-      v.literal("agents"),
-      v.literal("outcomes"),
-    ),
+    providerRange: v.optional(providerHistoryRange),
+    gatewayFilters: v.optional(gatewayExportRange),
+    dataset: exportDataset,
     paginationOpts: paginationOptsValidator,
   },
   handler: async (ctx, args) => {
@@ -304,12 +308,9 @@ export const exportPage = query({
       ctx,
       "data:export",
     );
+    if (args.expectedWorkspaceId && args.expectedWorkspaceId !== workspace._id)
+      throw new ConvexError("EXPORT_WORKSPACE_CHANGED_RESTART");
     if (args.dataset === "audit") {
-      if (
-        args.expectedWorkspaceId &&
-        args.expectedWorkspaceId !== workspace._id
-      )
-        throw new ConvexError("EXPORT_WORKSPACE_CHANGED_RESTART");
       await requireWorkspaceAccess(ctx, "audit:read");
       return await ctx.db
         .query("auditEvents")
@@ -319,8 +320,12 @@ export const exportPage = query({
         .paginate(args.paginationOpts);
     }
     await requireWorkspaceAccess(ctx, "finance:read");
-    if (args.expectedWorkspaceId && args.expectedWorkspaceId !== workspace._id)
-      throw new ConvexError("EXPORT_WORKSPACE_CHANGED_RESTART");
+    if (args.dataset === "provider-usage")
+      return providerHistoryPage(ctx, workspace._id, args.paginationOpts, args.providerRange);
+    if (args.dataset === "gateway-receipts") {
+      if (!args.gatewayFilters) throw new ConvexError("INVALID_GATEWAY_RANGE");
+      return gatewayReceiptExportPage(ctx, workspace, args.gatewayFilters, args.paginationOpts);
+    }
     if (args.dataset === "ledger")
       return await ctx.db
         .query("financialEntries")

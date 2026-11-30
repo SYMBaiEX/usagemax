@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { dayFromTimestamp } from "./lib";
 
 export const providerReports = ["devin-sessions", "devin-consumption", "cursor-team", "windsurf-analytics"] as const;
 export const providerReport = v.union(...providerReports.map((report) => v.literal(report)));
@@ -20,6 +21,15 @@ export const providerUsageUpload = v.object({
 
 export const MAX_PROVIDER_DAYS = 31;
 export const MAX_PROVIDER_UPLOAD_BYTES = 16_384;
+
+export const providerHistoryRange = v.object({ from: v.string(), through: v.string() });
+
+export function validProviderHistoryRange({ from, through }: typeof providerHistoryRange.type) {
+  return [from, through].every((day) => {
+    const time = Date.parse(day);
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(time) && dayFromTimestamp(time) === day;
+  }) && from <= through;
+}
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);

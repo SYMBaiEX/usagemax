@@ -799,7 +799,7 @@ const providerMeterColumns = [
 ] as const;
 const meterNumber = new Intl.NumberFormat("en", { maximumFractionDigits: 6 });
 
-function ProviderUsage({ from, through, validRange }: { from: string; through: string; validRange: boolean }) {
+function ProviderUsage({ from, through, validRange, canExport }: { from: string; through: string; validRange: boolean; canExport: boolean }) {
   const rows = usePaginatedQuery(api.providerUsage.history, validRange ? { from, through } : "skip", { initialNumItems: 30 });
   const entries = rows.results.map(({ id, report, account, day, meters }) => {
     const [name, scope] = providerReportLabels[report];
@@ -808,8 +808,10 @@ function ProviderUsage({ from, through, validRange }: { from: string; through: s
     }));
     return { id, name, scope, account, day, values };
   });
+  const exportSearch = new URLSearchParams({ dataset: "provider-usage", from, through });
   return (
-    <Panel title="Provider usage" id="provider-usage">
+    <Panel title="Provider usage" id="provider-usage"
+      action={canExport && validRange ? <a href={`/api/workspace/export?${exportSearch}`}>Export provider usage ↗</a> : undefined}>
       <p className={styles.hint}>Daily usage for the dates selected above. Devin session charges show on-demand spend.</p>
       {!validRange ? <Empty>Choose a valid date range in History above.</Empty>
         : rows.status === "LoadingFirstPage" ? <LoadingState label="Loading provider usage…" />
@@ -997,7 +999,7 @@ function UsageHistory({
           Provider invoices are separate.
         </p>
       </Panel>
-      <ProviderUsage from={start} through={end} validRange={validRange} />
+      <ProviderUsage from={start} through={end} validRange={validRange} canExport={canExport} />
       <Panel title="Saved views" eyebrow="SHORTCUTS">
         <div className={styles.toolbar}>
           {views?.map((view) => (
@@ -2399,6 +2401,12 @@ function Settings({ overview }: { overview: Overview }) {
                     href="/api/workspace/export?dataset=daily"
                   >
                     Daily usage
+                  </a>
+                  <a
+                    className="button button-outline"
+                    href="/api/workspace/export?dataset=provider-usage"
+                  >
+                    Provider usage
                   </a>
                   <a
                     className="button button-outline"

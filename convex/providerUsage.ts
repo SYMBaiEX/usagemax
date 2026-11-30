@@ -1,10 +1,11 @@
-import { paginationOptsValidator, paginationResultValidator } from "convex/server";
+import { paginationOptsValidator, paginationResultValidator, type PaginationOptions } from "convex/server";
 import { ConvexError, v } from "convex/values";
-import { internalMutation, query } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
+import { internalMutation, query, type QueryCtx } from "./_generated/server";
 import { requireWorkspaceAccess } from "./account";
 import { assertCollectorMembership } from "./collectorAccess";
 import { dayFromTimestamp, isValidHistoricalDay } from "./lib";
-import { MAX_PROVIDER_DAYS, providerMeters, providerReport, providerUsageUpload, validProviderMeters } from "./providerUsageContract";
+import { MAX_PROVIDER_DAYS, providerHistoryRange, providerMeters, providerReport, providerUsageUpload, validProviderHistoryRange, validProviderMeters } from "./providerUsageContract";
 import { enforceCollectorRateLimit } from "./rateLimits";
 
 export const upload = internalMutation({
@@ -59,27 +60,33 @@ export const upload = internalMutation({
   },
 });
 
+export async function providerHistoryPage(ctx: QueryCtx, workspaceId: Id<"workspaces">, paginationOpts: PaginationOptions, range?: typeof providerHistoryRange.type) {
+  if ((range && !validProviderHistoryRange(range)) || !Number.isInteger(paginationOpts.numItems)
+    || paginationOpts.numItems < 1 || paginationOpts.numItems > 100) throw new ConvexError("INVALID_RANGE");
+  const page = await ctx.db.query("providerMeterDays").withIndex("by_workspaceId_and_day", (q) => {
+    const workspace = q.eq("workspaceId", workspaceId);
+    return range ? workspace.gte("day", range.from).lte("day", range.through) : workspace;
+  }).order("desc").paginate({
+    ...paginationOpts,
+    maximumRowsRead: Math.min(paginationOpts.maximumRowsRead ?? 200, 200),
+    maximumBytesRead: Math.min(paginationOpts.maximumBytesRead ?? 500_000, 500_000),
+  });
+  const feedIds = [...new Set(page.page.map((row) => row.feedId))];
+  const feeds = new Map(await Promise.all(feedIds.map(async (id) => [id, await ctx.db.get("providerMeterFeeds", id)] as const)));
+  return { ...page, page: page.page.map(({ _id, day, meters, feedId, observedAt }) => {
+    const feed = feeds.get(feedId);
+    if (!feed || feed.workspaceId !== workspaceId) throw new ConvexError("INVALID_PROVIDER_FEED");
+    return { id: _id, report: feed.report, account: feed.account, day, meters, observedAt };
+  }) };
+}
+
 export const history = query({
-  args: { from: v.string(), through: v.string(), paginationOpts: paginationOptsValidator },
+  args: { ...providerHistoryRange.fields, paginationOpts: paginationOptsValidator },
   returns: paginationResultValidator(v.object({
-    id: v.id("providerMeterDays"), report: providerReport, account: v.string(), day: v.string(), meters: providerMeters,
+    id: v.id("providerMeterDays"), report: providerReport, account: v.string(), day: v.string(), meters: providerMeters, observedAt: v.number(),
   })),
   handler: async (ctx, { from, through, paginationOpts }) => {
     const { workspace } = await requireWorkspaceAccess(ctx, "finance:read");
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(through)
-      || from > through || paginationOpts.numItems < 1 || paginationOpts.numItems > 100) throw new ConvexError("INVALID_RANGE");
-    const page = await ctx.db.query("providerMeterDays").withIndex("by_workspaceId_and_day", (q) =>
-      q.eq("workspaceId", workspace._id).gte("day", from).lte("day", through)).order("desc")
-      .paginate({ ...paginationOpts,
-        maximumRowsRead: Math.min(paginationOpts.maximumRowsRead ?? 200, 200),
-        maximumBytesRead: Math.min(paginationOpts.maximumBytesRead ?? 500_000, 500_000),
-      });
-    const feedIds = [...new Set(page.page.map((row) => row.feedId))];
-    const feeds = new Map(await Promise.all(feedIds.map(async (id) => [id, await ctx.db.get("providerMeterFeeds", id)] as const)));
-    return { ...page, page: page.page.map(({ _id, day, meters, feedId }) => {
-      const feed = feeds.get(feedId);
-      if (!feed || feed.workspaceId !== workspace._id) throw new ConvexError("INVALID_PROVIDER_FEED");
-      return { id: _id, report: feed.report, account: feed.account, day, meters };
-    }) };
+    return providerHistoryPage(ctx, workspace._id, paginationOpts, { from, through });
   },
 });
