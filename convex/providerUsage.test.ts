@@ -68,6 +68,9 @@ describe("provider usage sync", () => {
       ["windsurf-analytics", { promptCredits: 7, flexCredits: 3 }],
     ]));
     expect(history.page).toHaveLength(3);
+    expect(await t.run((ctx) => ctx.db.get("collectors", config.collectorId))).toMatchObject({
+      lastSeenAt: expect.any(Number), lastSuccessAt: expect.any(Number),
+    });
     const first = await session.query(api.providerUsage.history, { ...range, paginationOpts: { numItems: 2, cursor: null } });
     const second = await session.query(api.providerUsage.history, { ...range, paginationOpts: { numItems: 2, cursor: first.continueCursor } });
     expect(new Set([...first.page, ...second.page].map((row) => row.id)).size).toBe(3);

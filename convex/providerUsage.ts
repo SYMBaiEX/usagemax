@@ -56,6 +56,10 @@ export const upload = internalMutation({
       else await ctx.db.insert("providerMeterDays", { workspaceId, feedId, day, meters, observedAt });
       if (!same) changed += 1;
     }
+    await ctx.db.patch("collectors", collector._id, {
+      lastSeenAt: Math.max(collector.lastSeenAt ?? 0, now),
+      lastSuccessAt: Math.max(collector.lastSuccessAt ?? 0, now),
+    });
     return { ok: true as const, received: days.length, changed };
   },
 });
