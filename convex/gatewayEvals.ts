@@ -6,6 +6,8 @@ import { authenticateGateway, consumeGatewayQuota, requireGatewayProject } from 
 import { compareEvalRuns, evalReceipt, evalRun } from "./gatewayEvalContract";
 import { DAY_MS } from "./lib";
 
+const evalList = v.object({ runs: v.array(evalRun) });
+
 function cutoff(retentionDays: number, now: number) {
   return now - Math.max(1, Math.min(365, retentionDays)) * DAY_MS;
 }
@@ -13,6 +15,16 @@ function cutoff(retentionDays: number, now: number) {
 function lookup(ctx: QueryCtx, projectId: Id<"projects">, runId: string) {
   return ctx.db.query("gatewayEvalRuns")
     .withIndex("by_projectId_and_runId", (q) => q.eq("projectId", projectId).eq("runId", runId)).unique();
+}
+
+async function retainedRuns(ctx: QueryCtx, projectId: Id<"projects">, workspaceId: Id<"workspaces">, earliest: number) {
+  const rows = await ctx.db.query("gatewayEvalRuns")
+    .withIndex("by_projectId_and_createdAt", (q) => q.eq("projectId", projectId).gte("createdAt", earliest))
+    .order("desc").take(20);
+  return {
+    runs: rows.filter((row) => row.workspaceId === workspaceId)
+      .map(({ runId, baselineRunId, createdAt, report, gate }) => ({ runId, baselineRunId, createdAt, report, gate })),
+  };
 }
 
 export const receive = internalMutation({
@@ -53,16 +65,23 @@ export const receive = internalMutation({
 
 export const list = query({
   args: { projectId: v.id("projects") },
-  returns: v.object({ runs: v.array(evalRun) }),
+  returns: evalList,
   handler: async (ctx, { projectId }) => {
     const { workspace } = await requireWorkspaceAccess(ctx, "finance:read");
     await requireGatewayProject(ctx, projectId, workspace._id);
-    const rows = await ctx.db.query("gatewayEvalRuns")
-      .withIndex("by_projectId_and_createdAt", (q) => q.eq("projectId", projectId).gte("createdAt", cutoff(workspace.retentionDays, Date.now())))
-      .order("desc").take(20);
-    return {
-      runs: rows.filter((row) => row.workspaceId === workspace._id)
-        .map(({ runId, baselineRunId, createdAt, report, gate }) => ({ runId, baselineRunId, createdAt, report, gate })),
-    };
+    return retainedRuns(ctx, projectId, workspace._id, cutoff(workspace.retentionDays, Date.now()));
+  },
+});
+
+export const report = internalMutation({
+  args: { keyHash: v.string() },
+  returns: evalList,
+  handler: async (ctx, { keyHash }) => {
+    const { credential, workspace } = await authenticateGateway(ctx, keyHash, "report");
+    await consumeGatewayQuota(ctx, credential._id, "report");
+    const now = Date.now();
+    const result = await retainedRuns(ctx, credential.projectId, workspace._id, cutoff(workspace.retentionDays, now));
+    await ctx.db.patch("gatewayCredentials", credential._id, { lastSuccessAt: now });
+    return result;
   },
 });

@@ -42,12 +42,17 @@ async function fixture() {
       body: JSON.stringify(body),
     });
   }
+  function list(token?: string, query = "") {
+    return t.fetch("/v1/gateway/evals" + query, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+  }
   const report = evaluate(datasetSchema.parse(dataset), observations.map((row) => observationSchema.parse(row)), "fixture");
-  return { t, one, two, report, publish };
+  return { t, one, two, report, publish, list };
 }
 
 test("publishes fixture metadata, gates quality, and enforces project and key scopes", async () => {
-  const { one, two, report, publish } = await fixture();
+  const { one, two, report, publish, list } = await fixture();
   const baseline = { runId: "baseline", report };
   expect((await publish(baseline)).status).toBe(401);
   expect((await publish(baseline, one.report.token)).status).toBe(403);
@@ -77,6 +82,11 @@ test("publishes fixture metadata, gates quality, and enforces project and key sc
   const listing = await one.session.query(api.gatewayEvals.list, { projectId: one.projectId });
   expect(listing.runs).toHaveLength(2);
   expect(listing.runs.find((run) => run.runId === "candidate")?.gate).toEqual(result.gate);
+  expect((await list()).status).toBe(401);
+  expect((await list(one.ingest.token)).status).toBe(403);
+  expect((await list(one.report.token, "?projectId=" + two.projectId)).status).toBe(400);
+  expect(await (await list(one.report.token)).json()).toEqual(JSON.parse(JSON.stringify(listing)));
+  expect(await (await list(two.report.token)).json()).toEqual({ runs: [] });
   expect(await two.session.query(api.gatewayEvals.list, { projectId: two.projectId })).toEqual({ runs: [] });
   await expect(two.session.query(api.gatewayEvals.list, { projectId: one.projectId })).rejects.toThrow("GATEWAY_PROJECT_NOT_FOUND");
 });
@@ -85,10 +95,11 @@ test("filters expired runs and rejects expired baselines before retention sweeps
   vi.useFakeTimers();
   vi.setSystemTime(now);
   try {
-    const { t, one, report, publish } = await fixture();
+    const { t, one, report, publish, list } = await fixture();
     expect((await publish({ runId: "expired", report }, one.ingest.token)).status).toBe(200);
     vi.setSystemTime(now + DAY_MS + 1);
     expect(await one.session.query(api.gatewayEvals.list, { projectId: one.projectId })).toEqual({ runs: [] });
+    expect(await (await list(one.report.token)).json()).toEqual({ runs: [] });
     expect((await publish({ runId: "next", baselineRunId: "expired", report }, one.ingest.token)).status).toBe(404);
     await t.mutation(internal.retention.trim, { workspaceId: one.workspaceId });
     expect(await t.run((ctx) => ctx.db.query("gatewayEvalRuns").collect())).toEqual([]);

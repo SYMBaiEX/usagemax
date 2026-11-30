@@ -53,6 +53,27 @@ const evalRoute = {
     results: { type: "array", minItems: 1, maxItems: 20, items: evalCaseResult },
   },
 };
+const evalRunProperties = {
+  runId: evalId, baselineRunId: evalId,
+  report: {
+    type: "object", additionalProperties: false, required: ["mode", "dataset", "datasetVersion", "evaluator", "routes"],
+    properties: {
+      mode: { type: "string", enum: ["fixture", "sonnely"] },
+      dataset: evalId, datasetVersion: evalId, evaluator: evalId,
+      routes: { type: "array", minItems: 2, maxItems: 2, items: evalRoute },
+    },
+  },
+};
+const evalGate = {
+  type: ["object", "null"], additionalProperties: false, required: ["passed", "regressions"],
+  properties: {
+    passed: { type: "boolean" },
+    regressions: { type: "array", maxItems: 40, items: {
+      type: "object", additionalProperties: false, required: ["routeId", "caseId"],
+      properties: { routeId: evalId, caseId: evalId },
+    } },
+  },
+};
 
 export const gatewayPaths = {
   "/api/v1/gateway/receipts": {
@@ -100,6 +121,17 @@ export const gatewayPaths = {
     },
   },
   "/api/v1/gateway/evals": {
+    get: {
+      tags: ["Private gateway"],
+      operationId: "listGatewayEvalRuns",
+      description: "Read the latest 20 retained evaluation runs in the report key's project.",
+      security: authorization,
+      responses: {
+        ...errors,
+        "200": result("Retained hosted evaluation runs, newest first.", { $ref: "#/components/schemas/GatewayEvalHistory" }),
+        "400": { description: "This endpoint does not accept query parameters." },
+      },
+    },
     post: {
       tags: ["Private gateway"],
       operationId: "publishGatewayEvalRun",
@@ -147,33 +179,23 @@ export const gatewayPaths = {
 export const gatewaySchemas = {
   GatewayEvalRun: {
     type: "object", additionalProperties: false, required: ["runId", "report"],
-    properties: {
-      runId: evalId, baselineRunId: evalId,
-      report: {
-        type: "object", additionalProperties: false, required: ["mode", "dataset", "datasetVersion", "evaluator", "routes"],
-        properties: {
-          mode: { type: "string", enum: ["fixture", "sonnely"] },
-          dataset: evalId, datasetVersion: evalId, evaluator: evalId,
-          routes: { type: "array", minItems: 2, maxItems: 2, items: evalRoute },
-        },
-      },
-    },
+    properties: evalRunProperties,
   },
   GatewayEvalReceipt: {
     type: "object", additionalProperties: false, required: ["runId", "status", "gate"],
     properties: {
       runId: evalId, status: { type: "string", enum: ["accepted", "replay"] },
-      gate: {
-        type: ["object", "null"], additionalProperties: false, required: ["passed", "regressions"],
-        properties: {
-          passed: { type: "boolean" },
-          regressions: { type: "array", maxItems: 40, items: {
-            type: "object", additionalProperties: false, required: ["routeId", "caseId"],
-            properties: { routeId: evalId, caseId: evalId },
-          } },
-        },
-      },
+      gate: evalGate,
     },
+  },
+  GatewayEvalHistory: {
+    type: "object", additionalProperties: false, required: ["runs"],
+    properties: { runs: {
+      type: "array", maxItems: 20, items: {
+        type: "object", additionalProperties: false, required: ["runId", "report", "createdAt", "gate"],
+        properties: { ...evalRunProperties, createdAt: timestamp, gate: evalGate },
+      },
+    } },
   },
   GatewayReceipt: {
     type: "object",

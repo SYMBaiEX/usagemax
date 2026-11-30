@@ -42,7 +42,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** @description Read the latest 20 retained evaluation runs in the report key's project. */
+        get: operations["listGatewayEvalRuns"];
         put?: never;
         /** @description Save a content-free eval result in the ingest key's project. Retrying identical evidence with the same run ID is idempotent. An optional baseline checks quality for matching routes and cases. */
         post: operations["publishGatewayEvalRun"];
@@ -128,6 +129,44 @@ export interface components {
                     caseId: string;
                 }[];
             } | null;
+        };
+        GatewayEvalHistory: {
+            runs: {
+                runId: string;
+                baselineRunId?: string;
+                report: {
+                    /** @enum {string} */
+                    mode: "fixture" | "sonnely";
+                    dataset: string;
+                    datasetVersion: string;
+                    evaluator: string;
+                    routes: {
+                        id: string;
+                        provider: string;
+                        model: string;
+                        passed: number;
+                        total: number;
+                        results: {
+                            caseId: string;
+                            passed: boolean;
+                            inputTokens: number;
+                            outputTokens: number;
+                            /** @description Settled customer charge in USD millionths, as submitted by the runner. */
+                            chargedMicrousd: number;
+                            latencyMs: number;
+                        }[];
+                    }[];
+                };
+                /** @description Unix epoch in milliseconds. */
+                createdAt: number;
+                gate: {
+                    passed: boolean;
+                    regressions: {
+                        routeId: string;
+                        caseId: string;
+                    }[];
+                } | null;
+            }[];
         };
         GatewayReceipt: {
             /** @constant */
@@ -482,6 +521,61 @@ export interface operations {
             };
             /** @description The request was not found in this project. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project key rate limit reached. Retry with backoff. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The UsageMax gateway service is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listGatewayEvalRuns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Retained hosted evaluation runs, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayEvalHistory"];
+                };
+            };
+            /** @description This endpoint does not accept query parameters. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid, revoked, or inactive gateway key. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The gateway key lacks the required scope. */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
