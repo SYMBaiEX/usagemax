@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { connectComputerHref } from "@/lib/product-navigation";
+import { connectComputerHref, workspaceHref } from "@/lib/product-navigation";
 
 import { HeaderAuthControls } from "./auth-controls";
 import { ArrowUpRight } from "./icons";
@@ -7,6 +7,7 @@ import { SiteNavigation } from "./site-navigation";
 import { SystemThemeButton, ThemeControls } from "./theme-controls";
 import { CodeField } from "./code-field";
 import { BrandIcon } from "./brand-icon";
+import workspaceChrome from "./workspace-chrome.module.css";
 
 export function SiteHeader() {
   return (
@@ -31,6 +32,26 @@ export function SiteHeader() {
               Connect data <ArrowUpRight size={15} />
             </Link>
           </div>
+        </div>
+      </div>
+    </header>
+  );
+}
+
+export function WorkspaceHeader() {
+  return (
+    <header className={workspaceChrome.header}>
+      <div className={workspaceChrome.inner}>
+        <Link className={workspaceChrome.brand} href={workspaceHref()} aria-label="UsageMax workspace">
+          <BrandIcon />
+          <span>UsageMax</span>
+        </Link>
+        <div className={workspaceChrome.utilities}>
+          <nav aria-label="Workspace utilities">
+            <Link href="/docs">Docs</Link>
+            <Link href="/account">Account</Link>
+          </nav>
+          <ThemeControls />
         </div>
       </div>
     </header>

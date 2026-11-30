@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test, vi } from "vitest";
 import { AuthPage } from "./auth-page";
 import { SiteFrame } from "./site-frame";
+import { WorkspaceHeader } from "./site-shell";
 import { AuthSculpture } from "./auth-sculpture";
 const state = vi.hoisted(() => ({ path: "/sign-in" }));
 vi.mock("next/link", () => ({ default: (props: AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...props} /> }));
@@ -57,12 +58,24 @@ describe("UsageMax auth pages", () => {
     expect(renderToStaticMarkup(<AuthPage {...props} error="untrusted_error" />)).not.toContain("untrusted_error");
     expect(renderToStaticMarkup(<AuthPage {...props} error="toString" />)).not.toContain('role="alert"');
   });
-  test("auth pages have dedicated chrome; product pages retain their existing header/footer", () => {
+  test("auth pages omit public chrome and public pages retain their header and footer", () => {
     state.path = "/sign-up";
-    const frame = <SiteFrame header="PRODUCT HEADER" footer="PRODUCT FOOTER">PAGE CONTENT</SiteFrame>;
+    const frame = <SiteFrame header="PRODUCT HEADER" footer="PRODUCT FOOTER" workspaceHeader={<WorkspaceHeader />}>PAGE CONTENT</SiteFrame>;
     expect(renderToStaticMarkup(frame)).not.toContain("PRODUCT HEADER");
-    state.path = "/workspace";
+    state.path = "/docs";
     expect(renderToStaticMarkup(frame)).toContain("PRODUCT HEADER");
     expect(renderToStaticMarkup(frame)).toContain("PRODUCT FOOTER");
+  });
+  test.each(["/workspace", "/workspace/gateway"])("%s uses the app header with a keyboard skip target", path => {
+    state.path = path;
+    const frame = <SiteFrame header="PRODUCT HEADER" footer="PRODUCT FOOTER" workspaceHeader={<WorkspaceHeader />}>PAGE CONTENT</SiteFrame>;
+    const html = renderToStaticMarkup(frame);
+    expect(html).toMatch(/<a(?=[^>]+aria-label="UsageMax workspace")(?=[^>]+href="\/workspace")[^>]*>/);
+    expect(html).toContain('href="/docs">Docs');
+    expect(html).toContain('href="/account">Account');
+    expect(html).toContain('id="main-content" tabindex="-1"');
+    expect(html).toContain("Switch to dark theme");
+    expect(html).not.toContain("PRODUCT HEADER");
+    expect(html).not.toContain("PRODUCT FOOTER");
   });
 });
