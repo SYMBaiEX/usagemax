@@ -182,7 +182,7 @@ export default async function proxy(request: NextRequest) {
   const { pathname, searchParams } = request.nextUrl;
   if (!session.user && (pathname === "/account" || pathname === "/workspace" || pathname === "/workspace/gateway")) {
     const search: AuthSearch = Object.fromEntries(
-      ["setup", "next", "billing", "tab", "projectId", "requestId", "from", "through", "model", "source"].map((name) => {
+      ["setup", "next", "billing", "tab", "projectId", "requestId", "from", "through", "model", "source", "section"].map((name) => {
         const values = searchParams.getAll(name);
         return [name, values.length === 1 ? values[0] : values];
       }),

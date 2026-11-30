@@ -135,7 +135,7 @@ function Collection({ current, collection, days, retentionDays }: {
     <section className={styles.panel} aria-labelledby="dashboard-collection">
       <div className={styles.panelHeader}>
         <h3 id="dashboard-collection">Data coverage</h3>
-        <Link className={styles.panelLink} href="/account#link-computer">Manage devices <ArrowRight size={14} /></Link>
+        <Link className={styles.panelLink} href="/account#account-devices">Manage devices <ArrowRight size={14} /></Link>
       </div>
       <dl className={styles.coverage}>
         <div><dt>Recorded days</dt><dd>{recordedDays} / {days}</dd></div>
@@ -203,7 +203,7 @@ export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canE
   const period = dashboard?.current;
   const filters = { from: period?.startDay ?? endDay, through: period?.endDay ?? endDay };
   const history = workspaceUsageHref(filters);
-  const providerUsage = "/workspace?tab=usage#provider-usage";
+  const providerUsage = workspaceUsageHref({ ...filters, section: "provider-usage" });
   const exportHref = canExport && period?.recordedDays
     ? `/api/workspace/export?${new URLSearchParams({ dataset: "daily", ...filters })}` : null;
 
@@ -253,7 +253,7 @@ export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canE
                 id="dashboard-models" title="Top models" total={dashboard.modelCount}
                 totalTokens={dashboard.current.totalTokens} partial={dashboard.breakdownTruncated}
                 rows={dashboard.models.slice(0, 6).map((row) => ({
-                  key: JSON.stringify([row.provider, row.model]), label: row.model, detail: row.provider,
+                  key: row.model, label: row.model, detail: row.provider ?? "Multiple providers",
                   href: workspaceUsageHref({ ...filters, model: row.model }),
                   tokens: row.totalTokens, cost: row.costMicros,
                 }))}

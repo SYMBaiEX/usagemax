@@ -330,6 +330,7 @@ describe("workspace product surfaces", () => {
     const overview = renderToStaticMarkup(<Workspace />);
     expect(overview).toContain("from=2026-09-01&amp;through=2026-09-30&amp;model=swe-2.1#usage-history");
     expect(overview).toContain("from=2026-09-01&amp;through=2026-09-30&amp;source=devin#usage-history");
+    expect(overview).toContain("from=2026-09-01&amp;through=2026-09-30&amp;section=provider-usage#provider-usage");
     expect(overview).toContain("Export NDJSON");
     const history = renderToStaticMarkup(<Workspace tab="Usage" usageFilters={{
       from: "2026-09-01", through: "2026-09-30", model: "swe-2.1", source: "devin",

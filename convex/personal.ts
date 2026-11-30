@@ -196,7 +196,7 @@ const dashboardPeriod = dashboardUsage.extend({
   uncertainCostRows: dashboardNumber,
   truncated: v.boolean(),
 });
-const dashboardModel = dashboardUsage.extend({ model: v.string(), provider: v.string() });
+const dashboardModel = dashboardUsage.extend({ model: v.string(), provider: v.union(v.string(), v.null()) });
 const dashboardSource = dashboardUsage.extend({ source: v.string() });
 
 type DashboardUsage = typeof dashboardUsage.type;
@@ -287,20 +287,20 @@ function rollupDashboardPeriod(
     period.costTrackedRows = costTrackedRows;
     period.uncertainCostRows = uncertainCostRows;
   }
-  return { period, trend, detailsCapped: detailCutoff !== undefined, rows };
+  return { period, trend, rows };
 }
 
 function dashboardBreakdowns(rows: Doc<"dailyUsage">[]) {
   const models = new Map<string, typeof dashboardModel.type>();
   const sources = new Map<string, typeof dashboardSource.type>();
   for (const row of rows) {
-    const modelKey = `${row.provider}\u0000${row.model}`;
-    const model = models.get(modelKey) ?? { model: row.model, provider: row.provider, ...emptyDashboardUsage() };
+    const model = models.get(row.model) ?? { model: row.model, provider: row.provider, ...emptyDashboardUsage() };
+    if (model.provider !== row.provider) model.provider = null;
     const source = sources.get(row.source) ?? { source: row.source, ...emptyDashboardUsage() };
     const usage = trackedUsage(row);
     addDashboardUsage(model, usage);
     addDashboardUsage(source, usage);
-    models.set(modelKey, model);
+    models.set(row.model, model);
     sources.set(row.source, source);
   }
   const rank = <Value extends DashboardUsage>(groups: Map<string, Value>) => [...groups]
@@ -356,7 +356,7 @@ export const dashboard = query({
       previous: previous.period,
       trend: current.trend,
       ...dashboardBreakdowns(current.rows),
-      breakdownTruncated: current.detailsCapped,
+      breakdownTruncated: current.period.recordedRows === null,
       collection: {
         deviceCount: stats?.deviceCount ?? 0,
         firstDay: stats?.firstDay ?? null,

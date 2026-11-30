@@ -89,7 +89,7 @@ test("dashboard separates comparison windows and counts known, unknown, and unce
       ...keys, day: args.endDay, totalTokens: 130, outputTokens: 0, costMicros: 14, costBasis: "mixed",
       sessions: 0, requests: 1, errors: 0, updatedAt: 1,
     });
-    await ctx.db.insert("dailyUsage", dailyUsage(keys, { day: "2026-11-28", totalTokens: 12, costBasis: "reported" }));
+    await ctx.db.insert("dailyUsage", dailyUsage(keys, { day: "2026-11-28", provider: "router", totalTokens: 12, costBasis: "reported" }));
     await ctx.db.insert("profileDailyTotals", {
       ...keys, day: "2026-11-28", totalTokens: 12, outputTokens: 0, costMicros: 0, sessions: 0, requests: 0, errors: 0, updatedAt: 1,
     });
@@ -110,6 +110,7 @@ test("dashboard separates comparison windows and counts known, unknown, and unce
   expect(result.models.map((row) => [row.model, row.totalTokens, row.costMicros])).toEqual([
     ["swe-2.0", 60, 14], ["swe-2.1", 50, null], ["gpt-5", 32, 0],
   ]);
+  expect(result.models.find((row) => row.model === "gpt-5")?.provider).toBeNull();
   expect(result.sources[0]).toMatchObject({ source: "devin", totalTokens: 110, costMicros: 14, requests: 0 });
   expect([result.modelCount, result.sourceCount, result.breakdownTruncated]).toEqual([3, 2, false]);
   expect(result.collection).toEqual({ deviceCount: 2, firstDay: "2026-11-21", lastDay: "2026-11-29" });
@@ -137,4 +138,19 @@ test("dashboard does not promote a capped legacy breakdown into exact totals or 
   expect(result.trend[1].totalTokens).toBeNull();
   expect(result.trend[6].totalTokens).toBe(40);
   expect(result.previous).toMatchObject({ totalTokens: 31, recordedRows: 1, truncated: false });
+});
+
+test("dashboard marks rankings partial when older totals outlive their breakdown rows", async () => {
+  const { t, profile } = fixture();
+  const { session, keys } = await profile("dashboard-retained");
+  await t.run(async (ctx) => {
+    await ctx.db.insert("dailyUsage", dailyUsage(keys));
+    await ctx.db.insert("profileDailyTotals", {
+      ...keys, day: "2026-11-28", totalTokens: 3_000, outputTokens: 0, costMicros: 0,
+      sessions: 0, requests: 0, errors: 0, updatedAt: 1,
+    });
+  });
+  const result = await session.query(api.personal.dashboard, args);
+  expect(result.current).toMatchObject({ totalTokens: 3_100, recordedRows: null, truncated: false });
+  expect(result).toMatchObject({ modelCount: 1, breakdownTruncated: true });
 });

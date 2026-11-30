@@ -15,16 +15,17 @@ export function workspaceHref(tab: WorkspaceTab = "Overview", section?: "project
   return `/workspace${tab === "Overview" ? "" : `?tab=${tab.toLowerCase()}`}${section ? `#${section}` : ""}`;
 }
 
-export type WorkspaceUsageFilters = { from: string; through: string; model?: string; source?: string };
+export type WorkspaceUsageFilters = { from: string; through: string; model?: string; source?: string; section?: "provider-usage" };
 
 export function readWorkspaceUsageFilters(search: AuthSearch): WorkspaceUsageFilters | undefined {
-  const { from, through, model, source } = search;
+  const { from, through, model, source, section } = search;
   if (typeof from !== "string" || typeof through !== "string" ||
       !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(through) || from > through) return undefined;
   return {
     from, through,
     ...(typeof model === "string" && model.trim() && model.length <= 200 ? { model: model.trim() } : {}),
     ...(typeof source === "string" && source.trim() && source.length <= 80 ? { source: source.trim() } : {}),
+    ...(section === "provider-usage" ? { section } : {}),
   };
 }
 
@@ -32,7 +33,8 @@ export function workspaceUsageHref(filters: WorkspaceUsageFilters): string {
   const params = new URLSearchParams({ tab: "usage", from: filters.from, through: filters.through });
   if (filters.model) params.set("model", filters.model);
   if (filters.source) params.set("source", filters.source);
-  return `/workspace?${params}#usage-history`;
+  if (filters.section) params.set("section", filters.section);
+  return `/workspace?${params}#${filters.section ?? "usage-history"}`;
 }
 
 export function workspaceRoute(search: AuthSearch) {
