@@ -205,12 +205,12 @@ describe("private gateway receipts", () => {
     await t.mutation(internal.gatewayOperations.evaluateAlerts, { projectId: one.projectId, workspaceId: one.workspaceId });
     const report = await (await operations(one.report.token)).json();
     expect(report.overall).toMatchObject({
-      requests: 5, errors: 5, providerAttempts: 5, pendingBilling: 5, costCovered: 0,
+      requests: 5, errors: 5, providerAttempts: 5, pendingBilling: 5, chargeCovered: 0, costCovered: 0,
       firstToken: { p50: 1000, p95: 1000, p99: 1000, samples: 5 },
     });
     expect(report.providers).toEqual(expect.arrayContaining([
-      expect.objectContaining({ key: "initial-provider", requests: 0, providerErrors: 5 }),
-      expect.objectContaining({ key: "fixture", requests: 5, providerErrors: 0 }),
+      expect.objectContaining({ key: "initial-provider", requests: 0, providerErrors: 5, chargeCovered: 0 }),
+      expect.objectContaining({ key: "fixture", requests: 5, providerErrors: 0, chargeCovered: 0 }),
     ]));
     expect(report.alerts.items).toEqual(expect.arrayContaining([
       expect.objectContaining({ rule: "provider_errors", provider: "initial-provider", observed: 100 }),
@@ -228,11 +228,19 @@ describe("private gateway receipts", () => {
       ...row, revision: 2, status: "ok", customerChargeNanos: 1000, providerCostNanos: 800,
       providerCostBasis: "invoice_confirmed", trace: { ...trace, billingStatus: "final" },
     }));
-    expect((await write(one.ingest.token, corrected)).status).toBe(200);
+    expect((await write(one.ingest.token, [{ ...corrected[0], customerChargeNanos: 0 }])).status).toBe(200);
+    const partial = await (await operations(one.report.token)).json();
+    const partialCharges = { requests: 5, chargeCovered: 1, customerChargeNanos: "0" };
+    expect(partial.overall).toMatchObject(partialCharges);
+    expect(partial.daily).toMatchObject([partialCharges]);
+    expect(partial.providers).toEqual(expect.arrayContaining([expect.objectContaining({ key: "fixture", ...partialCharges })]));
+    expect(partial.models).toMatchObject([partialCharges]);
+
+    expect((await write(one.ingest.token, [{ ...corrected[0], revision: 3 }, ...corrected.slice(1)])).status).toBe(200);
     await t.mutation(internal.gatewayOperations.evaluateAlerts, { projectId: one.projectId, workspaceId: one.workspaceId });
     const resolved = await (await operations(one.report.token)).json();
     expect(resolved.overall).toMatchObject({ requests: 5, pendingBilling: 0,
-      invoiceConfirmed: 5, costCovered: 5, customerChargeNanos: "5000", coveredMarginNanos: "1000" });
+      invoiceConfirmed: 5, chargeCovered: 5, costCovered: 5, customerChargeNanos: "5000", coveredMarginNanos: "1000" });
     expect(resolved.alerts.items.find((item: { rule: string }) => item.rule === "billing_pending").resolvedAt).toBe(hourLater);
   });
 

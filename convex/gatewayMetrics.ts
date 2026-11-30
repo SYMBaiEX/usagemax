@@ -19,6 +19,7 @@ export const gatewayMetrics = v.object({
   customerChargeNanos: v.string(),
   knownProviderCostNanos: v.string(),
   coveredMarginNanos: v.string(),
+  chargeCovered: v.number(),
   costCovered: v.number(),
   marginCovered: v.number(),
   invoiceConfirmed: v.number(),
@@ -44,7 +45,7 @@ function accumulator(): Accumulator {
     counters: {
       requests: 0, errors: 0, cancelled: 0, pendingBilling: 0, providerAttempts: 0, providerErrors: 0,
       traces: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0,
-      costCovered: 0, marginCovered: 0, invoiceConfirmed: 0,
+      chargeCovered: 0, costCovered: 0, marginCovered: 0, invoiceConfirmed: 0,
     },
     latency: [], firstToken: [], providerLatency: [], charged: BigInt(0), cost: BigInt(0), margin: BigInt(0),
   };
@@ -79,7 +80,10 @@ function sample(target: Accumulator, row: GatewayReceipt, includeAttempts: boole
     target.latency.push(row.settledAt - row.startedAt);
     if (row.firstTokenAt !== undefined) target.firstToken.push(row.firstTokenAt - row.startedAt);
   }
-  if (row.customerChargeNanos !== null) target.charged += BigInt(row.customerChargeNanos);
+  if (row.customerChargeNanos !== null) {
+    c.chargeCovered++;
+    target.charged += BigInt(row.customerChargeNanos);
+  }
   if (row.providerCostNanos !== null && (row.providerCostBasis === "provider_reported" || row.providerCostBasis === "invoice_confirmed")) {
     c.costCovered++;
     target.cost += BigInt(row.providerCostNanos);

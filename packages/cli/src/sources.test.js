@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { ccusageEnvironment, ccusageHome, discoverProviderArchives, discoverWslWindowsHomeStatus, LARGE_JSONL_WARNING_BYTES, sourceDefinitions, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
+import { ccusageEnvironment, ccusageHome, devinDatabases, discoverProviderArchives, discoverWslWindowsHomeStatus, LARGE_JSONL_WARNING_BYTES, sourceDefinitions, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
 
 test("matches ccusage home precedence on Windows and POSIX", () => {
   assert.equal(ccusageHome({ HOME: "/linux", USERPROFILE: "C:\\Users\\me" }), "/linux");
@@ -177,6 +177,36 @@ test("discovers the Windows AppData Goose session store from WSL", async () => {
   assert.ok(definitions.some((item) => item.source === "goose" && item.path === database));
   const inventory = await sourceInventory({ env: effective, home, cwd: root });
   assert.deepEqual(inventory.sources, ["goose"]);
+});
+
+test("discovers a Devin-only Windows home from WSL and requires a choice if another profile qualifies", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "usagemax-wsl-devin-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = path.join(root, "linux-home");
+  const users = path.join(root, "Users");
+  const windowsHome = path.join(users, "devin-user");
+  const database = path.join(windowsHome, "AppData", "Roaming", "devin", "cli", "sessions.db");
+  await mkdir(path.dirname(database), { recursive: true });
+  await writeFile(database, "devin fixture");
+  await writeFile(`${database}-wal`, "devin WAL fixture");
+
+  const env = { HOME: home, USAGEMAX_WSL_USERS_DIR: users, WSL_DISTRO_NAME: "Ubuntu" };
+  const discover = (variables = env) => ccusageEnvironment({ env: variables, platform: "linux" });
+  const filesFor = (variables) => devinDatabases({ env: variables, home, platform: "linux" });
+  const localDatabase = path.join(home, ".local", "share", "devin", "cli", "sessions.db");
+  const effective = await discover();
+  assert.equal(effective.USAGEMAX_DISCOVERED_HOMES, `${home},${windowsHome}`);
+  assert.equal(filesFor(effective)[0], localDatabase);
+  assert.equal(filesFor(effective)[1], database);
+  const inventory = await sourceInventory({ env: effective, home, cwd: root });
+  assert.deepEqual(inventory.sources, ["devin"]);
+  assert.equal(inventory.files, 2);
+
+  await mkdir(path.join(users, "other", ".codex"), { recursive: true });
+  assert.deepEqual(filesFor(await discover()), [localDatabase]);
+  assert.ok(filesFor(await discover({ ...env, USAGEMAX_ADDITIONAL_HOME: windowsHome })).includes(database));
+  const override = path.join(root, "explicit-devin");
+  assert.deepEqual(filesFor(await discover({ ...env, DEVIN_DATA_DIR: override })), [path.join(override, "sessions.db")]);
 });
 
 test("keeps WSL Windows profile discovery conservative when multiple profiles qualify", async () => {

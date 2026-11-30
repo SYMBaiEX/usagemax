@@ -274,8 +274,10 @@ export interface components {
             marginCovered: number;
             invoiceConfirmed: number;
             key: string;
-            /** @description Integer USD nanodollars encoded as a string. */
+            /** @description Sum of reported customer charges in integer USD nanodollars. Use chargeCovered to interpret coverage. */
             customerChargeNanos: string;
+            /** @description Receipts with a recorded customer charge, including a reported zero. */
+            chargeCovered?: number;
             /** @description Integer USD nanodollars encoded as a string. */
             knownProviderCostNanos: string;
             /** @description Integer USD nanodollars encoded as a string. */

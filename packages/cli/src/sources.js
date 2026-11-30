@@ -40,6 +40,7 @@ const WINDOWS_SYSTEM_PROFILES = /^(?:all users|default(?: user)?|defaultuser0|pu
 const BACKUP_DIRECTORY = /(?:claude|codex).*(?:backup|archive|old|copy|mirror)|(?:backup|archive|old|copy|mirror).*(?:claude|codex)|superclaude/i;
 const ARCHIVE_EXTENSION = /(?:\.tar(?:\.gz)?|\.tgz|\.zip|\.7z)$/i;
 const ARCHIVE_FILE = /(?:claude|codex).*(?:\.tar(?:\.gz)?|\.tgz|\.zip|\.7z)$/i;
+const DEVIN_CLI_DATABASE = ["devin", "cli", "sessions.db"];
 
 function has(env, name) {
   return Object.prototype.hasOwnProperty.call(env, name);
@@ -90,7 +91,10 @@ async function providerBearingHome(home, pathApi) {
     "AppData/Roaming/Block/goose",
     ".config/manicode", ".config/manicode-dev", ".config/manicode-staging",
   ];
-  const checks = await Promise.all(markers.map((marker) => existsDirectory(pathApi.join(home, marker))));
+  const checks = await Promise.all([
+    ...markers.map((marker) => existsDirectory(pathApi.join(home, marker))),
+    ...devinHomeDatabases(home, pathApi).map((database) => stat(database).then((metadata) => metadata.isFile(), () => false)),
+  ]);
   return checks.some(Boolean);
 }
 
@@ -218,14 +222,28 @@ function defaultOpenCodeRoots(home, env, pathApi) {
   return [pathApi.join(dataHome, "opencode")];
 }
 
+function devinHomeDatabases(home, pathApi) {
+  return [
+    pathApi.join(home, "AppData", "Roaming", ...DEVIN_CLI_DATABASE),
+    pathApi.join(home, ".local", "share", ...DEVIN_CLI_DATABASE),
+  ];
+}
+
 export function devinDatabases({ env = process.env, home = ccusageHome(env), platform = process.platform, pathApi = path } = {}) {
   const override = String(env.DEVIN_DATA_DIR ?? "").trim();
   if (override) return [pathApi.resolve(expandTilde(override, home, pathApi), "sessions.db")];
   const dataHome = String(env.XDG_DATA_HOME ?? "").trim() || pathApi.join(home, ".local", "share");
-  const local = pathApi.join(dataHome, "devin", "cli", "sessions.db");
-  if (platform !== "win32") return [local];
-  const roaming = String(env.APPDATA ?? "").trim() || pathApi.join(home, "AppData", "Roaming");
-  return [pathApi.join(roaming, "devin", "cli", "sessions.db"), local];
+  const local = pathApi.join(dataHome, ...DEVIN_CLI_DATABASE);
+  const defaults = [local];
+  if (platform === "win32") {
+    const roaming = String(env.APPDATA ?? "").trim() || pathApi.join(home, "AppData", "Roaming");
+    defaults.unshift(pathApi.join(roaming, ...DEVIN_CLI_DATABASE));
+  }
+  const additionalHomes = uniquePaths([
+    ...commaList(env.USAGEMAX_ADDITIONAL_HOME).map((root) => expandTilde(root, home, pathApi)),
+    ...commaList(env.USAGEMAX_DISCOVERED_HOMES),
+  ], pathApi).filter((root) => pathApi.normalize(root) !== pathApi.normalize(home));
+  return uniquePaths([...defaults, ...additionalHomes.flatMap((root) => devinHomeDatabases(root, pathApi))], pathApi);
 }
 
 function defaultClineRoots(home, env, platform, pathApi) {

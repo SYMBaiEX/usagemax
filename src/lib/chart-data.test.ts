@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, test } from "vitest";
-import { calendarWindow, modelColors, modelSeries, monthlySeries, rankingValues, usageSeries, type UsageDay } from "./chart-data";
+import { calendarWindow, leaderboardMatches, modelColors, modelSeries, monthlySeries, rankingValues, usageSeries, type UsageDay } from "./chart-data";
 
 const end = Date.parse("2026-09-15T23:59:00-05:00"); // September 16 in UTC
 const day = (date: string, totalTokens = 12, costMicros = 1_500_000, costBasis = "reported"): UsageDay => ({ date, totalTokens, costMicros, costBasis, sessions: 1 });
@@ -10,6 +10,17 @@ describe("chart data semantics", () => {
     const row = { score: 25, totalTokens: 1000, totalCostMicros: 500_000 };
     expect(rankingValues({ ...row, metric: "tokens" })).toEqual({ tokens: 25, costMicros: 500_000 });
     expect(rankingValues({ ...row, metric: "spend" })).toEqual({ tokens: 1000, costMicros: 25 });
+  });
+  test("search accepts a public handle and keeps the rank from the unfiltered leaderboard", () => {
+    const rows = [
+      { handle: "first", displayName: "First Builder" },
+      { handle: "second", displayName: "Second Builder" },
+      { handle: "ada", displayName: "Ada Lovelace" },
+    ];
+    const ada = { row: rows[2], rank: 3 };
+    expect(leaderboardMatches(rows, " @ADA ")).toEqual([ada]);
+    expect(leaderboardMatches(rows, "Lovelace")).toEqual([ada]);
+    expect(leaderboardMatches(rows, "builder").map(({ rank }) => rank)).toEqual([1, 2]);
   });
   test("calendar windows use UTC, include today, and exclude old/future reports", () => {
     const window = calendarWindow([day("2026-09-13"), day("2026-09-15"), day("2026-09-17")], 3, end);

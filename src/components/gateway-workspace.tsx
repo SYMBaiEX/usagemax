@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { accountOnboardingHref, gatewayHref, signInHref, workspaceHref } from "@/lib/product-navigation";
 import { AuthNavigation } from "./auth-navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import type { FormEvent } from "react";
 import { Authenticated, AuthLoading, Unauthenticated, useAction, useMutation, usePaginatedQuery, useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
@@ -67,7 +68,7 @@ function isRequestId(value: string) {
 export function GatewayWorkspace(props: GatewayProps) {
   return (
     <div className={`shell ${styles.workspace}`}>
-      <header className={styles.header}>
+      <header className={`${styles.header} ${gateway.header}`}>
         <h1>Inference gateway</h1>
         <Link className="button button-outline" href="/workspace">Back to workspace</Link>
       </header>
@@ -108,16 +109,24 @@ function GatewayAccess(props: GatewayProps) {
 }
 
 function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayProps & { overview: Overview }) {
+  const router = useRouter();
   const projects = usePaginatedQuery(api.gatewayCredentials.projects, {}, { initialNumItems: 50 });
-  const [selection, selectProject] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [navigating, startNavigation] = useTransition();
+  const locked = pending || navigating;
   const active = projects.results.filter((project) => project.archivedAt === undefined);
   const lookupProject = projectHint !== null && !active.some((project) => project._id === projectHint);
   const linkedProject = useQuery(api.gatewayCredentials.project, lookupProject ? { projectId: projectHint } : "skip");
   const options = linkedProject ? [linkedProject, ...active] : active;
-  const desired = selection ?? projectHint;
-  const project = desired ? options.find((item) => item._id === desired) : options[0];
+  const project = projectHint ? options.find((item) => item._id === projectHint) : options[0];
   const loading = !project && (projects.status === "LoadingFirstPage" || (lookupProject && linkedProject === undefined));
+  const canReport = overview.capabilities["finance:read"];
+  const canManageKeys = overview.capabilities["collectors:manage"];
+
+  function selectProject(id: string) {
+    if (locked || id === project?._id || !options.some((item) => item._id === id)) return;
+    startNavigation(() => router.push(gatewayHref(id, null), { scroll: false }));
+  }
 
   return (
     <div className={styles.body}>
@@ -131,14 +140,15 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
               <div className={styles.form}>
                 <label>
                   Project
-                  <select value={project?._id ?? ""} onChange={(event) => selectProject(event.target.value)} disabled={pending}>
+                  <select value={project?._id ?? ""} onChange={(event) => selectProject(event.target.value)} disabled={locked}>
                     <option value="" disabled>Select a project</option>
                     {options.map((item) => <option key={item._id} value={item._id}>{item.name}</option>)}
                   </select>
                 </label>
               </div>
             )}
-            {projectHint && !selection && !project && (
+            {navigating && <p className={styles.hint} role="status">Switching projects…</p>}
+            {projectHint && !project && (
               <p className={styles.hint} role="status">
                 The linked project is unavailable in this workspace. {options.length ? "Choose an active project or " : ""}
                 <Link href="/workspace">switch workspaces</Link>.
@@ -161,12 +171,17 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
                 {projects.status === "LoadingMore" ? "Loading projects…" : "Load more projects"}
               </button>
             )}
+            {project && (
+              <nav className={gateway.sectionNav} aria-label="Gateway project sections">
+                {canReport && <><a href="#gateway-receipts">Receipts</a><a href="#gateway-evals">Evaluations</a></>}
+                {canManageKeys && <a href="#gateway-keys">Keys</a>}
+              </nav>
+            )}
           </>
         )}
       </section>
-      {project && overview.capabilities["finance:read"] && (
+      {project && canReport && (
         <>
-          <GatewayEvalRuns key={project._id} projectId={project._id} />
           <GatewayReceipts
             key={`${project._id}:${receiptHint ?? ""}`}
             projectId={project._id}
@@ -174,19 +189,21 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
             today={today}
             canExport={overview.capabilities["data:export"]}
           />
+          <GatewayEvalRuns key={project._id} projectId={project._id} />
         </>
       )}
-      {project && receiptHint && !overview.capabilities["finance:read"] && (
+      {project && receiptHint && !canReport && (
         <section className={styles.panel}>
           <h2>Reporting access required</h2>
           <p className={styles.hint}>Contact your workspace administrator to view this receipt.</p>
         </section>
       )}
-      {project && overview.capabilities["collectors:manage"] && (
+      {project && canManageKeys && (
         <GatewayCredentials
-          key={`${project._id}:${overview.capabilities["finance:read"]}`}
+          key={`${project._id}:${canReport}`}
           projectId={project._id}
-          canReport={overview.capabilities["finance:read"]}
+          canReport={canReport}
+          locked={locked}
           setProjectPending={setPending}
         />
       )}
@@ -197,8 +214,8 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
 function GatewayEvalRuns({ projectId }: { projectId: Id<"projects"> }) {
   const page = useQuery(api.gatewayEvals.list, { projectId });
   return (
-    <section className={styles.panel} aria-label="Hosted eval runs">
-      <h2>Hosted eval runs</h2>
+    <section className={`${styles.panel} ${gateway.section}`} id="gateway-evals" aria-labelledby="gateway-evals-title">
+      <h2 id="gateway-evals-title">Hosted eval runs</h2>
       {page === undefined ? (
         <p role="status" className={styles.hint}>Loading eval runs…</p>
       ) : page.runs.length === 0 ? (
@@ -259,10 +276,19 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
   const report = useQuery(api.gatewayOperations.workspaceReport, { projectId, from, through });
   if (!report) return <p className={styles.hint} role="status">Loading gateway analytics…</p>;
   const { overall, alerts } = report;
+  const { chargeCovered, requests } = overall;
+  const legacyChargeTotal = chargeCovered === undefined && overall.customerChargeNanos !== "0";
+  let customerCharge = "—";
+  if (requests > 0) {
+    if (chargeCovered === 0) customerCharge = "Unreported";
+    else if (chargeCovered === undefined && !legacyChargeTotal) customerCharge = "Coverage unavailable";
+    else customerCharge = usdNanos(overall.customerChargeNanos);
+  }
+  const partialChargeCoverage = chargeCovered !== undefined && chargeCovered > 0 && chargeCovered < requests;
   const rules = { provider_errors: "Provider errors", slow_provider: "Slow provider", billing_pending: "Pending billing" };
   return <section className={styles.item} aria-label="Gateway analytics">
     <h3>Gateway analytics</h3>
-    <p className={styles.hint}>{from} through {through} UTC · latest {report.limit.toLocaleString()} retained receipts at most.</p>
+    <p className={styles.hint}>Based on up to {integer.format(report.limit)} of the most recent retained receipts.</p>
     <dl className={gateway.facts}>
       <div><dt>Requests</dt><dd>{integer.format(overall.requests)}</dd></div>
       <div><dt>Failed requests</dt><dd>{integer.format(overall.errors)}</dd></div>
@@ -272,7 +298,14 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
       <div><dt>Cached input tokens</dt><dd>{integer.format(overall.cachedTokens)}</dd></div>
       <div><dt>P95 time to settlement</dt><dd>{milliseconds(overall.latency)}</dd></div>
       <div><dt>P95 time to first token</dt><dd>{milliseconds(overall.firstToken)}</dd></div>
-      <div><dt>Recorded customer charges</dt><dd>{overall.requests ? usdNanos(overall.customerChargeNanos) : "—"}</dd></div>
+      <div>
+        <dt>Recorded customer charges</dt>
+        <dd>
+          {customerCharge}
+          {partialChargeCoverage && <small className={styles.hint}> ({integer.format(chargeCovered)} of {integer.format(requests)} receipts)</small>}
+          {legacyChargeTotal && <small className={styles.hint}> (coverage unavailable)</small>}
+        </dd>
+      </div>
       <div><dt>Known provider cost</dt><dd>{overall.costCovered ? usdNanos(overall.knownProviderCostNanos) : "—"}</dd></div>
       <div><dt>Margin on covered requests</dt><dd>{overall.marginCovered ? usdNanos(overall.coveredMarginNanos) : "—"}</dd></div>
       <div><dt>Invoice-confirmed receipts</dt><dd>{integer.format(overall.invoiceConfirmed)}</dd></div>
@@ -334,6 +367,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
   const page = useQuery(api.gatewayReceipts.list, { projectId, ...range, limit: 50 });
   const [requested, selectReceipt] = useState(receiptHint);
   const [search, setSearch] = useState(receiptHint ?? "");
+  const [searchError, setSearchError] = useState(false);
   const detail = useRef<HTMLDivElement>(null);
   const focusNext = useRef(false);
   const receipt = useQuery(api.gatewayReceipts.get, requested ? { projectId, requestId: requested } : "skip");
@@ -346,6 +380,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
   }, [receipt, requested]);
 
   function openReceipt(requestId: string) {
+    setSearchError(false);
     if (requested === requestId) {
       detail.current?.focus();
       return;
@@ -372,29 +407,34 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
   function findReceipt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const requestId = search.trim();
-    if (isRequestId(requestId)) openReceipt(requestId);
+    if (!isRequestId(requestId)) {
+      setSearchError(true);
+      return;
+    }
+    openReceipt(requestId);
   }
 
   return (
-    <section className={styles.panel} aria-labelledby="gateway-receipts">
-      <h2 id="gateway-receipts">Request receipts</h2>
-      <form className={styles.form} onSubmit={applyRange} onChange={(event) => {
-        const field = event.currentTarget.elements.namedItem("gateway-through") as HTMLInputElement;
-        field.setCustomValidity("");
-      }}>
-        <label>From (UTC)<input name="gateway-from" type="date" required defaultValue={lastWeek} min="2024-01-01" max={today} /></label>
-        <label>Through (UTC)<input name="gateway-through" type="date" required defaultValue={today} min="2024-01-01" max={today} /></label>
-        <button className="button button-outline" type="submit">Apply dates</button>
-        {canExport && <a className="button button-outline" href={`/api/workspace/export?${exportSearch}`}>Export receipts</a>}
-      </form>
-      <GatewayOperations projectId={projectId} from={from} through={through} />
+    <section className={`${styles.panel} ${gateway.section}`} id="gateway-receipts" aria-labelledby="gateway-receipts-title">
+      <h2 id="gateway-receipts-title">Request receipts</h2>
       <form className={styles.form} onSubmit={findReceipt}>
         <label>
           Request ID
-          <input value={search} onChange={(event) => setSearch(event.target.value)} maxLength={120} placeholder="Opaque request ID" />
+          <input
+            value={search}
+            onChange={(event) => { setSearch(event.target.value); setSearchError(false); }}
+            maxLength={120}
+            required
+            spellCheck={false}
+            autoCapitalize="none"
+            aria-invalid={searchError || undefined}
+            aria-describedby={searchError ? "gateway-search-error" : undefined}
+            placeholder="Paste a request ID"
+          />
         </label>
-        <button className="button button-outline" type="submit" disabled={!isRequestId(search.trim())}>Find receipt</button>
+        <button className="button button-outline" type="submit">Find receipt</button>
       </form>
+      {searchError && <p id="gateway-search-error" className={styles.notice} data-error="true" role="alert">The request ID format is invalid. Try copying it directly from your gateway logs.</p>}
       {requested && (
         <div id="selected-gateway-receipt" ref={detail} className={gateway.detail} role="region" aria-label="Selected receipt" tabIndex={-1}>
           {receipt === undefined ? <p role="status">Loading receipt…</p> : receipt ? <ReceiptDetail receipt={receipt} projectId={projectId} /> : (
@@ -402,7 +442,21 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
           )}
         </div>
       )}
-      <p className={styles.hint}>Settlements from {from} through {through} UTC.</p>
+      <h3 className={gateway.rangeHeading}>Settlement dates</h3>
+      <form className={styles.form} aria-label="Settlement dates" onSubmit={applyRange} onChange={(event) => {
+        const field = event.currentTarget.elements.namedItem("gateway-through") as HTMLInputElement;
+        field.setCustomValidity("");
+      }}>
+        <label>From (UTC)<input name="gateway-from" type="date" required defaultValue={lastWeek} min="2024-01-01" max={today} /></label>
+        <label>Through (UTC)<input name="gateway-through" type="date" required defaultValue={today} min="2024-01-01" max={today} /></label>
+        <button className="button button-outline" type="submit">Apply dates</button>
+      </form>
+      <div className={gateway.appliedRange}>
+        <p className={styles.hint} role="status">Settlements from {from} through {through} UTC.</p>
+        {canExport && <a className="button button-outline" href={`/api/workspace/export?${exportSearch}`}>Export these dates</a>}
+      </div>
+      <GatewayOperations projectId={projectId} from={from} through={through} />
+      <h3 className={gateway.rangeHeading}>Recent receipts</h3>
       {page === undefined ? (
         <p className={styles.hint} role="status">Loading settlements…</p>
       ) : page.receipts.length === 0 ? (
@@ -410,7 +464,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
       ) : (
         <>
           {page.truncated && <p className={styles.hint}>Showing the latest 50 receipts. Find an older receipt by request ID.</p>}
-          <div className={`${styles.scroll} ${gateway.receiptsList}`} role="region" aria-label="Recent gateway receipts" tabIndex={0}>
+          <div className={`${styles.scroll} ${gateway.receiptsList} ${gateway.scrollRegion}`} role="region" aria-label="Recent gateway receipts" tabIndex={0}>
             <table className={styles.table}>
               <thead>
                 <tr>
@@ -496,9 +550,10 @@ function ReceiptDetail({ receipt, projectId }: { receipt: Receipt; projectId: Id
   );
 }
 
-function GatewayCredentials({ projectId, canReport, setProjectPending }: {
+function GatewayCredentials({ projectId, canReport, locked, setProjectPending }: {
   projectId: Id<"projects">;
   canReport: boolean;
+  locked: boolean;
   setProjectPending: (pending: boolean) => void;
 }) {
   const page = useQuery(api.gatewayCredentials.list, { projectId });
@@ -506,13 +561,11 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
   const rotate = useAction(api.gatewayCredentials.rotate);
   const revoke = useMutation(api.gatewayCredentials.revoke);
   const [copyKey, setCopyKey] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
   async function run(task: () => Promise<{ token?: string }>, success: string) {
-    if (busy) return;
-    setBusy(true);
+    if (locked) return;
     setProjectPending(true);
     setCopyKey(null);
     setError("");
@@ -524,13 +577,13 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
     } catch {
       setError("The gateway key could not be updated. Check your access or try again.");
     } finally {
-      setBusy(false);
       setProjectPending(false);
     }
   }
 
   function createKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (locked) return;
     const form = event.currentTarget;
     const data = new FormData(form);
     const name = String(data.get("name") ?? "").trim();
@@ -544,7 +597,7 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
   }
 
   function manageKey(key: Credential, operation: "rotate" | "revoke") {
-    if (busy || key.revokedAt !== null || (key.scope === "report" && !canReport)) return;
+    if (locked || key.revokedAt !== null || (key.scope === "report" && !canReport)) return;
     const question = operation === "rotate"
       ? `Rotate “${key.name}”? The current key stops working immediately. Save the replacement when it appears.`
       : `Revoke “${key.name}”? Its current key stops working immediately.`;
@@ -554,18 +607,18 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
   }
 
   return (
-    <section className={styles.panel} aria-labelledby="gateway-keys" aria-busy={busy}>
-      <h2 id="gateway-keys">Gateway keys</h2>
+    <section className={`${styles.panel} ${gateway.section}`} id="gateway-keys" aria-labelledby="gateway-keys-title" aria-busy={locked}>
+      <h2 id="gateway-keys-title">Gateway keys</h2>
       <form className={styles.form} onSubmit={createKey}>
-        <label>Key name<input name="name" required maxLength={80} placeholder="Production gateway" disabled={busy} /></label>
+        <label>Key name<input name="name" required maxLength={80} placeholder="Production gateway" disabled={locked} /></label>
         <label>
           Scope
-          <select name="scope" defaultValue="ingest" disabled={busy}>
+          <select name="scope" defaultValue="ingest" disabled={locked}>
             <option value="ingest">{scopeLabel("ingest")}</option>
             {canReport && <option value="report">{scopeLabel("report")}</option>}
           </select>
         </label>
-        <button className="button button-primary" type="submit" disabled={busy}>Create key</button>
+        <button className="button button-primary" type="submit" disabled={locked}>Create key</button>
       </form>
       {error && <p className={styles.notice} data-error="true" role="alert">{error}</p>}
       {status && <p className={styles.hint} role="status">{status}</p>}
@@ -608,8 +661,8 @@ function GatewayCredentials({ projectId, canReport, setProjectPending }: {
                     <td>
                       {key.revokedAt === null && (key.scope === "ingest" || canReport) && (
                         <>
-                          <button type="button" disabled={busy} onClick={() => manageKey(key, "rotate")} aria-label={`Rotate ${key.name}`}>Rotate</button>
-                          <button type="button" disabled={busy} onClick={() => manageKey(key, "revoke")} aria-label={`Revoke ${key.name}`}>Revoke</button>
+                          <button type="button" disabled={locked} onClick={() => manageKey(key, "rotate")} aria-label={`Rotate ${key.name}`}>Rotate</button>
+                          <button type="button" disabled={locked} onClick={() => manageKey(key, "revoke")} aria-label={`Revoke ${key.name}`}>Revoke</button>
                         </>
                       )}
                     </td>

@@ -213,18 +213,26 @@
   font-size: 11px;
   line-height: 1.6;
 }
-.providerList { display: none; }
+.usageModel {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.usageAction { display: inline-flex; align-items: center; min-height: 28px; }
+.usageList { display: none; }
 @media (max-width: 760px) {
-  .providerTable { display: none; }
-  .providerList { display: block; list-style: none; margin: 0; padding: 0; }
-  .providerList li { padding: 14px 0; border-top: 1px solid var(--line); }
-  .providerListHeading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 10px; }
-  .providerListHeading strong { font-size: 13px; overflow-wrap: anywhere; }
-  .providerList time, .providerList small { font-size: 11px; color: var(--ink-soft); }
-  .providerList small { display: block; margin-top: 3px; }
-  .providerList dl { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 10px 0 0; }
-  .providerList dt { font-size: 11px; color: var(--ink-soft); }
-  .providerList dd { margin: 1px 0 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .usageTable { display: none; }
+  .usageList { display: block; list-style: none; margin: 0; padding: 0; }
+  .usageList li { padding: 14px 0; border-top: 1px solid var(--line); }
+  .usageListHeading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 10px; }
+  .usageListHeading strong { min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+  .usageList time, .usageList small { font-size: 11px; color: var(--ink-soft); }
+  .usageList small { display: block; margin-top: 3px; }
+  .usageList dl { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 10px 0 0; }
+  .usageList dt { font-size: 11px; color: var(--ink-soft); }
+  .usageList dd { margin: 1px 0 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .usageList dd small { font-weight: 400; }
+  .historyFilters :is(input, select) { font-size: 16px; }
+  .usageAction { min-height: 36px; }
 }
 .table button,
 .textButton {

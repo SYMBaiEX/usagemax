@@ -14,7 +14,7 @@ const fixture = vi.hoisted(() => ({
   projectStatus: "Exhausted" as "Exhausted" | "CanLoadMore" | "LoadingFirstPage",
   providerRows: [
     { id: "provider-devin", report: "devin-consumption", account: "engineering", day: "2026-09-14", meters: { acus: 12.25 } },
-    { id: "provider-cursor", report: "cursor-team", account: "platform", day: "2026-09-14", meters: { tokens: 120_450, chargeMicros: 750_000 } },
+    { id: "provider-cursor", report: "cursor-team", account: "platform", day: "2026-09-14", meters: { tokens: 120_450, chargeMicros: 750 } },
     { id: "provider-windsurf", report: "windsurf-analytics", account: "research", day: "2026-09-14", meters: { promptCredits: 82, flexCredits: 4.5 } },
   ],
   projectResults: [] as {
@@ -133,9 +133,9 @@ vi.mock("convex/react", () => ({
             deviceCount: 3,
             firstDay: "2024-02-11",
             sessionCoverage: "partial",
-            sources: ["claude", "codex", "cursor"],
+            sources: ["claude", "codex", "cursor", "devin"],
           },
-          models: ["claude-opus-4-6", "gpt-5.6-sol", "claude-sonnet-4-6"].map(
+          models: ["claude-opus-4-6", "gpt-5.6-sol", "claude-sonnet-4-6", "swe-2.1"].map(
             (model, i) => ({ _id: String(i), model }),
           ),
         };
@@ -185,7 +185,34 @@ vi.mock("convex/react", () => ({
     const name = getFunctionName(reference);
     const results =
       name === "personal:usage"
-        ? [
+        ? [{
+            _id: "devin-row",
+            day: "2026-09-14",
+            model: "swe-2.1",
+            source: "devin",
+            totalTokens: 12_345,
+            costMicros: 0,
+            costBasis: "unknown",
+            requests: 0,
+          }, {
+            _id: "included-row",
+            day: "2026-09-14",
+            model: "included-example",
+            source: "codex",
+            totalTokens: 67,
+            costMicros: 0,
+            costBasis: "reported",
+            requests: 1,
+          }, {
+            _id: "legacy-row",
+            day: "2026-09-14",
+            model: "legacy-example",
+            source: "telemetry",
+            totalTokens: 28,
+            costMicros: 750,
+            costBasis: "unknown",
+            requests: 2,
+          }, ...[
             "claude-opus-4-6",
             "gpt-5.6-sol",
             "claude-sonnet-4-6",
@@ -201,7 +228,7 @@ vi.mock("convex/react", () => ({
             costMicros: 8_250_000 + i * 1_250_000,
             costBasis: "estimated",
             requests: 14 + i,
-          }))
+          }))]
         : name === "providerUsage:history"
           ? fixture.providerRows
           : name === "workspaces:members"
@@ -282,7 +309,8 @@ describe("workspace product surfaces", () => {
   test("opens linked usage and billing sections with actions for authorized roles", () => {
     const usage = renderToStaticMarkup(<Workspace tab="Usage" />);
     expect(usage).toMatch(/href="\/workspace\?tab=usage"[^>]*aria-current="page"/);
-    expect(usage).toContain('dataset=daily&amp;from=2020-01-01&amp;through=');
+    expect(usage).toContain('dataset=daily&amp;from=2024-01-01&amp;through=');
+    expect(usage).toContain('type="date" min="2024-01-01"');
     expect(usage).toContain("Export filtered history");
 
     const billing = renderToStaticMarkup(<Workspace tab="Billing" billingStatus="success" />);
@@ -510,5 +538,17 @@ describe("workspace product surfaces", () => {
     expect(markup).toMatch(/Cursor · platform.*?<\/small><\/td><td>120,450<\/td><td>—<\/td>/);
     expect(markup).toMatch(/Windsurf \/ Devin Desktop · research.*?<\/small><\/td><td>—<\/td><td>—<\/td><td>82<\/td><td>4\.5<\/td>/);
     expect(markup).toMatch(/<dt>Prompt credits<\/dt><dd>82<\/dd>.*?<dt>Flex credits<\/dt><dd>4\.5<\/dd>/);
+    expect(markup).toContain("$0.00075");
+    expect(markup).toContain("Devin CLI and Local setup");
+  });
+
+  test("shows Devin model counts, reported zero, and amounts with an unknown basis", () => {
+    const markup = renderToStaticMarkup(<Workspace tab="Usage" />);
+    expect(markup).toContain('<option value="devin">Devin CLI / Local</option>');
+    expect(markup).toMatch(/swe-2\.1<small>Devin CLI \/ Local<\/small><\/td><td>12,345<\/td><td>—<\/td><td>Unknown<\/td>/);
+    expect(markup).toMatch(/included-example<small>codex<\/small><\/td><td>67<\/td><td>\$0\.00<\/td><td>Reported<\/td>/);
+    expect(markup).toMatch(/legacy-example<small>telemetry<\/small><\/td><td>28<\/td><td>\$0\.00075<\/td><td>Unknown<\/td>/);
+    expect(markup).toContain("<dd>$0.00075<small>Unknown</small></dd>");
+    expect(markup).toMatch(/<strong>swe-2\.1<\/strong>.*?<dt>Tokens<\/dt><dd>12,345<\/dd>.*?<dt>Tracked cost<\/dt><dd>Unknown<\/dd>/);
   });
 });

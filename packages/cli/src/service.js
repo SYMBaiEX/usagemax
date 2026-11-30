@@ -5,11 +5,13 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
+import { ccusageHome, devinDatabases } from "./sources.js";
+
 const execute = promisify(execFile);
 const ENV_KEYS = [
   "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA", "WSL_DISTRO_NAME",
   "CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_DATA_DIR", "CLINE_DATA_DIR", "ANTIGRAVITY_DATA_DIR",
-  "ZCODE_HOME", "AMP_DATA_DIR", "DROID_SESSIONS_DIR", "DSH_HOME", "CODEBUFF_DATA_DIR", "HERMES_HOME",
+  "ZCODE_HOME", "AMP_DATA_DIR", "DROID_SESSIONS_DIR", "DSH_HOME", "DEVIN_DATA_DIR", "CODEBUFF_DATA_DIR", "HERMES_HOME",
   "PI_AGENT_DIR", "GOOSE_PATH_ROOT", "OPENCLAW_DIR", "KILO_DATA_DIR", "KIMI_DATA_DIR",
   "QWEN_DATA_DIR", "GEMINI_DATA_DIR", "GROK_HOME", "COPILOT_OTEL_DIR",
   "COPILOT_OTEL_FILE_EXPORTER_PATH", "USAGEMAX_ADDITIONAL_HOME", "USAGEMAX_WSL_USERS_DIR",
@@ -197,7 +199,12 @@ export async function manageService(action, { directory, cli, minutes, env = pro
     try { await executeCommand(plan.probe); registered = true; } catch { /* Missing registration can be repaired. */ }
     if (registered) for (const command of plan.uninstall) await executeCommand(command);
   }
-  const next = { version: 1, minutes: intervalMinutes(minutes ?? settings?.minutes ?? 15), configHome, env: capturedEnvironment(env), installedAt: new Date().toISOString() };
+  const serviceEnv = capturedEnvironment(env);
+  if (serviceEnv.DEVIN_DATA_DIR?.trim()) {
+    const [database] = devinDatabases({ env, home: ccusageHome(env, home) });
+    serviceEnv.DEVIN_DATA_DIR = dirname(database);
+  }
+  const next = { version: 1, minutes: intervalMinutes(minutes ?? settings?.minutes ?? 15), configHome, env: serviceEnv, installedAt: new Date().toISOString() };
   await atomicWrite(settingsPath, JSON.stringify(next));
   for (const [file, content] of plan.files) await atomicWrite(file, content);
   try {
