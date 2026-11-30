@@ -42,6 +42,26 @@ Post the batch to `https://usagemax.com/api/v1/gateway/receipts` using the inges
 
 Retry transient failures with bounded exponential backoff and respect `Retry-After` when present. Preserve the request ID and revision on retry. To submit a correction, send a complete replacement receipt with a higher revision and the original settlement date. Keep the customer amount and provider cost distinct. USD amounts use integer nanodollars. A null cost or absent token field means the source did not supply it.
 
+## Validate a batch before delivery
+
+When setting up or troubleshooting a sender, post the same JSON batch to `https://usagemax.com/api/v1/gateway/receipt-validation`. This endpoint uses the same ingest key, rate limit, and limits of 1–50 receipts and 64 KiB. A malformed batch envelope returns HTTP 400.
+
+For a valid envelope, HTTP 200 includes a batch-wide `valid` flag and one result per candidate. Each result identifies the zero-based position in the original batch.
+
+```json
+{
+  "valid": false,
+  "results": [
+    { "index": 0, "valid": true },
+    { "index": 1, "valid": false, "error": "invalid_gateway_receipt" }
+  ]
+}
+```
+
+Compare each invalid candidate with the receipt contract before uploading. The response includes positions and statuses only. UsageMax checks payloads during validation and evaluates revisions, replays, and retention during ingestion.
+
+Use `validateReceipts()` in the TypeScript client or `validate_receipts()` in the Python client.
+
 ## Read reports and receipts
 
 Use the server-side report key for `GET /api/v1/gateway/receipts?from=2026-11-21&through=2026-11-21`. Date bounds are inclusive UTC and can span up to 31 days. The response indicates truncation for a bounded result. Query a narrower range if you need complete counts. For one request, use `GET /api/v1/gateway/receipts/{requestId}`.

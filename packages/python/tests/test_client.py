@@ -50,6 +50,7 @@ class ClientTests(unittest.TestCase):
 
         receipts = [{"requestId": "gateway:request.1", "revision": 1}]
         gateway.write_receipts(receipts)
+        self.assertEqual(self.request().full_url, "https://usagemax.com/api/v1/gateway/receipts")
         self.assertEqual(self.request().get_method(), "POST")
         self.assertEqual(self.request().get_header("Content-type"), "application/json")
         self.assertEqual(json.loads(self.request().data), {"receipts": receipts})
@@ -57,6 +58,26 @@ class ClientTests(unittest.TestCase):
 
         gateway.operations(start="2026-11-22", through="2026-11-22")
         self.assertEqual(urlsplit(self.request().full_url).path, "/api/v1/gateway/operations")
+
+    def test_gateway_validates_receipts_by_batch_index(self):
+        gateway = GatewayClient("example-key")
+        candidates = ({"requestId": "example", "revision": 1}, None)
+        result = {
+            "valid": False,
+            "results": [
+                {"index": 0, "valid": True},
+                {"index": 1, "valid": False, "error": "invalid_gateway_receipt"},
+            ],
+        }
+        self.open.side_effect = lambda *_args, **_kwargs: io.BytesIO(json.dumps(result).encode())
+
+        self.assertEqual(gateway.validate_receipts(candidates), result)
+        request = self.request()
+        self.assertEqual(request.full_url, "https://usagemax.com/api/v1/gateway/receipt-validation")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Authorization"), "Bearer example-key")
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(json.loads(request.data), {"receipts": list(candidates)})
 
     def test_gateway_evaluation_methods(self):
         gateway = GatewayClient("example-key")
@@ -119,6 +140,12 @@ class ClientTests(unittest.TestCase):
             GatewayClient("key").write_receipts([])
         with self.assertRaisesRegex(ValueError, "65536-byte"):
             GatewayClient("key").write_receipts([{"model": "x" * 65_536}])
+        with self.assertRaisesRegex(ValueError, "1 to 50"):
+            GatewayClient("key").validate_receipts([])
+        with self.assertRaisesRegex(ValueError, "1 to 50"):
+            GatewayClient("key").validate_receipts([{}] * 51)
+        with self.assertRaisesRegex(ValueError, "65536-byte"):
+            GatewayClient("key").validate_receipts([{"model": "x" * 65_536}])
         with self.assertRaisesRegex(ValueError, "idempotency_key"):
             CollectorClient("key", device_id=DEVICE_ID).send_events([{}], idempotency_key=" ")
         self.open.assert_not_called()

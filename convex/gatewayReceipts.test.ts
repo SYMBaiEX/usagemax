@@ -10,6 +10,7 @@ const modules = import.meta.glob("./**/*.ts");
 const now = Date.parse("2026-11-21T12:00:00Z");
 const day = "2026-11-21";
 const path = "/v1/gateway/receipts";
+const validationPath = "/v1/gateway/receipt-validation";
 const receipt = {
   schemaVersion: 1,
   requestId: "test-request.01",
@@ -73,6 +74,73 @@ describe("private gateway receipts", () => {
   function read(token: string, suffix: string) {
     return t.fetch(path + suffix, { headers: { authorization: `Bearer ${token}` } });
   }
+
+  function validate(token: string, body: string) {
+    return t.fetch(validationPath, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body,
+    });
+  }
+
+  test("validates each receipt in order without storing receipts or recording a successful upload", async () => {
+    const owner = await tenant("validation");
+    const mixed = await validate(owner.ingest.token, JSON.stringify({
+      receipts: [receipt, { ...receipt, prompt: "private fixture" }, null, receipt],
+    }));
+    expect(mixed.status).toBe(200);
+    expect(await mixed.json()).toEqual({
+      valid: false,
+      results: [
+        { index: 0, valid: true },
+        { index: 1, valid: false, error: "invalid_gateway_receipt" },
+        { index: 2, valid: false, error: "invalid_gateway_receipt" },
+        { index: 3, valid: true },
+      ],
+    });
+
+    const valid = await validate(owner.ingest.token, JSON.stringify({ receipts: [receipt] }));
+    expect(valid.status).toBe(200);
+    expect(await valid.json()).toEqual({ valid: true, results: [{ index: 0, valid: true }] });
+    const status = await t.fetch("/v1/gateway/status", { headers: { authorization: `Bearer ${owner.ingest.token}` } });
+    expect(await status.json()).toEqual({ ok: true, scope: "ingest", lastSuccessAt: null });
+    expect(await owner.session.query(api.gatewayReceipts.get, { projectId: owner.projectId, requestId: receipt.requestId })).toBeNull();
+
+    const upload = await write(owner.ingest.token, [receipt]);
+    expect(upload.status).toBe(200);
+    expect(await upload.json()).toEqual({ results: [{ requestId: receipt.requestId, revision: 1, status: "accepted" }] });
+  });
+
+  test("requires an active ingest key and enforces the receipt validation envelope limits", async () => {
+    const owner = await tenant("validation-limits");
+    const body = JSON.stringify({ receipts: [receipt] });
+    expect((await t.fetch(validationPath, { method: "POST", body })).status).toBe(401);
+    expect((await validate("umxg_" + "0".repeat(64), body)).status).toBe(401);
+    expect((await validate(owner.report.token, body)).status).toBe(403);
+    const unsupported = await t.fetch(validationPath, {
+      method: "POST",
+      headers: { authorization: `Bearer ${owner.ingest.token}`, "content-type": "text/plain" },
+      body,
+    });
+    expect(unsupported.status).toBe(415);
+
+    for (const malformed of [
+      "{",
+      JSON.stringify({ receipts: [] }),
+      JSON.stringify({ receipts: [receipt], projectId: owner.projectId }),
+      JSON.stringify({ receipts: Array.from({ length: 51 }, () => receipt) }),
+    ]) {
+      const response = await validate(owner.ingest.token, malformed);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "invalid_gateway_batch" });
+    }
+    const padded = body.padEnd(65_536, " ");
+    expect((await validate(owner.ingest.token, padded)).status).toBe(200);
+    expect((await validate(owner.ingest.token, padded + " ")).status).toBe(413);
+
+    await t.run((ctx) => ctx.db.patch("projects", owner.projectId, { archivedAt: now }));
+    expect((await validate(owner.ingest.token, body)).status).toBe(401);
+  });
 
   test("exports latest receipt revisions across pages for only the selected project and date range", async () => {
     const owner = await tenant("export-owner");
