@@ -6,7 +6,7 @@ type PriceInput = Pick<Snapshot, "source" | "provider" | "model" | "day" | "pric
   | "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "reasoningTokens"
   | "unclassifiedTokens" | "totalTokens" | "costMicros" | "priceCorrection">;
 
-const parserVersion = /^ccusage@20\.0\.\d+(?::(?:bundled|live-with-bundled-fallback)(?::direct-v1)?)?$/;
+const parserVersion = /^ccusage@20\.(?:0|1)\.\d+(?::(?:bundled|live-with-bundled-fallback)(?::direct-v1)?)?$/;
 
 function isKnownGrokOverestimate(row: PriceInput) {
   if (row.provider !== "xai" || row.model !== "grok-4.7"

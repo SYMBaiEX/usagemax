@@ -36,6 +36,8 @@ print(report["overall"]["requests"], report["truncated"])
 
 Use `receipts()` for a bounded list and `receipt(request_id)` for one receipt. Use a separate ingest key for `write_receipts()`. Check the status of every receipt returned by the batch write and reuse the original request ID, revision, and fields on a retry.
 
+Use `evals()` with a report key to read the latest retained hosted evaluation runs. Use `publish_eval(run_id, report, baseline_run_id=...)` with an ingest key to upload content-free metrics. Reuse the run ID and report when retrying.
+
 ## Send content-free telemetry
 
 Create a custom collector under [your account](https://usagemax.com/account?setup=telemetry#custom-telemetry). Generate and persist a stable installation UUID when provisioning the collector. Keep using that UUID for all requests from that installation.
@@ -76,7 +78,7 @@ The [OpenAPI contract](https://usagemax.com/openapi.json) documents request and 
 Bump the version in `pyproject.toml`, merge the tested change into `main`, and dispatch the workflow with that exact version.
 
 ```bash
-gh workflow run publish-python.yml --ref main -f version=0.1.0
+gh workflow run publish-python.yml --ref main -f version=0.1.1
 ```
 
 The workflow uses the dedicated `pypi` environment and PyPI Trusted Publishing. It builds and tests the distributions before the publishing job receives OIDC permissions.

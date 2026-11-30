@@ -16,6 +16,7 @@ test("command help exits before sync, credential, or network work", async () => 
     [["sync", "--help"], "Usage: usagemax sync"],
     [["status", "--help"], "Usage: usagemax status"],
     [["doctor", "--help"], "Usage: usagemax doctor"],
+    [["provider", "windsurf", "--help"], "usagemax provider windsurf"],
     [["unlink", "--help"], "Usage: usagemax unlink"],
     [["telemetry", "test", "--help"], "Usage: usagemax telemetry test"],
     [["service", "install", "--help"], "Usage: usagemax service install"],

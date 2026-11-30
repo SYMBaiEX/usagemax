@@ -5,6 +5,7 @@ import { officialPricingTables } from "./officialPricingSchema";
 import { gatewayReceipt, gatewayScope } from "./gatewayContract";
 import { evalRun } from "./gatewayEvalContract";
 import { gatewayAlert } from "./gatewayAlertContract";
+import { providerMeters, providerReport } from "./providerUsageContract";
 
 export const cliAnalyticsPlatform = v.union(v.literal("darwin"), v.literal("linux"), v.literal("win32"), v.literal("other"));
 export const cliAnalyticsArch = v.union(v.literal("x64"), v.literal("arm64"), v.literal("other"));
@@ -12,6 +13,23 @@ export const cliAnalyticsArch = v.union(v.literal("x64"), v.literal("arm64"), v.
 export default defineSchema({
   ...productTables,
   ...officialPricingTables,
+
+  providerMeterFeeds: defineTable({
+    workspaceId: v.id("workspaces"),
+    ownerUserId: v.id("users"),
+    report: providerReport,
+    account: v.string(),
+  }).index("by_workspaceId_and_report_and_account", ["workspaceId", "report", "account"]),
+
+  providerMeterDays: defineTable({
+    workspaceId: v.id("workspaces"),
+    feedId: v.id("providerMeterFeeds"),
+    day: v.string(),
+    meters: providerMeters,
+    observedAt: v.number(),
+  })
+    .index("by_workspaceId_and_day", ["workspaceId", "day"])
+    .index("by_feedId_and_day", ["feedId", "day"]),
 
   gatewayCredentials: defineTable({
     workspaceId: v.id("workspaces"),

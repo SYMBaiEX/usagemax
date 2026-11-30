@@ -1,6 +1,6 @@
 {
   "name": "usagemax",
-  "version": "0.3.15",
+  "version": "0.3.16",
   "description": "Link local coding-agent usage to your UsageMax profile",
   "keywords": [
     "usagemax",
@@ -35,6 +35,8 @@
     "src/archives.js",
     "src/ccusage.js",
     "src/cli.js",
+    "src/devin-local.js",
+    "src/provider-usage.js",
     "src/core.js",
     "src/installation.js",
     "src/sources.js",
@@ -61,6 +63,6 @@
     "prepublishOnly": "npm test"
   },
   "dependencies": {
-    "ccusage": "20.0.51"
+    "ccusage": "20.1.2"
   }
 }

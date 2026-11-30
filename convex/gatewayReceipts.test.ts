@@ -74,6 +74,35 @@ describe("private gateway receipts", () => {
     return t.fetch(path + suffix, { headers: { authorization: `Bearer ${token}` } });
   }
 
+  test("exports latest receipt revisions across pages for only the selected project and date range", async () => {
+    const owner = await tenant("export-owner");
+    const other = await tenant("export-other");
+    const previous = now - DAY_MS;
+    expect((await write(owner.ingest.token, [
+      receipt,
+      { ...receipt, requestId: "earlier", firstTokenAt: undefined, startedAt: undefined, settledAt: previous },
+      { ...receipt, requestId: "latest", settledAt: now + 1 },
+    ])).status).toBe(200);
+    expect((await write(owner.ingest.token, [{ ...receipt, revision: 2 }])).status).toBe(200);
+    const args = {
+      dataset: "gateway-receipts" as const,
+      gatewayFilters: { projectId: owner.projectId, from: day, through: day },
+      paginationOpts: { numItems: 1, cursor: null },
+    };
+    const first = await owner.session.query(api.personal.exportPage, args);
+    const second = await owner.session.query(api.personal.exportPage, {
+      ...args, paginationOpts: { numItems: 1, cursor: first.continueCursor },
+    });
+    expect(first.page).toMatchObject([{ requestId: "latest", revision: 1 }]);
+    expect(second.page).toMatchObject([{ requestId: receipt.requestId, revision: 2 }]);
+    await expect(other.session.query(api.personal.exportPage, args)).rejects.toThrow("GATEWAY_PROJECT_NOT_FOUND");
+    await expect(t.query(api.personal.exportPage, args)).rejects.toThrow("AUTH_REQUIRED");
+
+    vi.setSystemTime(now + 2 * DAY_MS);
+    await t.run((ctx) => ctx.db.patch("workspaces", owner.workspaceId, { retentionDays: 1 }));
+    expect((await owner.session.query(api.personal.exportPage, args)).page).toEqual([]);
+  });
+
   test("rejects unsafe spans and reports scoped attempts, costs, and alert lifecycle", async () => {
     const one = await tenant("ops-owner");
     const other = await tenant("ops-other");

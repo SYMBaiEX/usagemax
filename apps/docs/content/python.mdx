@@ -27,6 +27,8 @@ Use `profile(handle)` for an opt-in public profile and `daily_usage(handle, days
 | --- | --- | --- |
 | `GatewayClient` | Project report key | `status()`, `receipts()`, `receipt()`, `operations()` |
 | `GatewayClient` | Project ingest key | `status()`, `write_receipts()` |
+
+Starting with version 0.1.1, use `evals()` with a project report key and `publish_eval()` with a project ingest key. See [Hosted evaluation runs](/gateway#hosted-evaluation-runs) for the report format.
 | `CollectorClient` | Collector key and stable installation UUID for writes | `status()`, `send_events()`, `send_traces()` |
 
 Pass keys from your server's secret manager. Reuse the original receipt fields and revision or the original telemetry idempotency key and payload when retrying. The client exposes HTTP status and retry information through `APIError` and reports network failures through `TransportError`.

@@ -40,7 +40,11 @@ export async function forwardGatewayRequest(request: Request, path: string) {
     }
   }
   try {
-    const result = await fetch(new URL(path, upstream), {
+    const separator = path.indexOf("?");
+    const target = new URL(upstream);
+    target.pathname = separator === -1 ? path : path.slice(0, separator);
+    target.search = separator === -1 ? "" : path.slice(separator);
+    const result = await fetch(target, {
       method: request.method,
       headers,
       body,

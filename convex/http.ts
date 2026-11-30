@@ -2,16 +2,16 @@ import { httpRouter } from "convex/server";
 import { WorkOS } from "@workos-inc/node";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
-import { MIN_EVENT_TIME, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
+import { MIN_EVENT_TIME, RECOMMENDED_CLI_VERSION, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
 import { isAutomaticDeviceName } from "./device_name";
 import type { telemetryEventValidator } from "./telemetry";
 import { verifyStripeSnapshotSignature } from "./billing";
-import { gatewayCredentialStatus, gatewayReceiptDetail, ingestGatewayEval, ingestGatewayReceipts, reportGatewayOperations, reportGatewayReceipts } from "./gatewayHttp";
+import { gatewayCredentialStatus, gatewayReceiptDetail, ingestGatewayEval, ingestGatewayReceipts, reportGatewayEvals, reportGatewayOperations, reportGatewayReceipts } from "./gatewayHttp";
 import { ingestCliAnalytics } from "./productAnalytics";
+import { isProviderUsageUpload, MAX_PROVIDER_UPLOAD_BYTES } from "./providerUsageContract";
 
 type NormalizedEvent = typeof telemetryEventValidator.type;
 type JsonObject = Record<string, unknown>;
-const RECOMMENDED_CLI_VERSION = "0.3.15";
 const PUBLIC_SNAPSHOT_STATUS_ORIGIN = "https://usagemax.com";
 
 function snapshotStatusUrl(runId: string) {
@@ -115,6 +115,44 @@ async function requiredAuthorizationContext(request: Request) {
   if (!auth.installationIdHash) throw new Error("INVALID_DEVICE_ID");
   return auth as { keyHash: string; installationIdHash: string };
 }
+
+const uploadProviderUsage = httpAction(async (ctx, request) => {
+  if (!request.headers.get("content-type")?.toLowerCase().includes("application/json")) {
+    return jsonResponse({ error: "content_type_must_be_application_json" }, 415);
+  }
+  let auth;
+  try {
+    auth = await requiredAuthorizationContext(request);
+  } catch (error) {
+    return String(error).includes("INVALID_DEVICE_ID")
+      ? jsonResponse({ error: "invalid_device_id" }, 400)
+      : jsonResponse({ error: "unauthorized" }, 401);
+  }
+  if (Number(request.headers.get("content-length")) > MAX_PROVIDER_UPLOAD_BYTES) {
+    return jsonResponse({ error: "payload_too_large" }, 413);
+  }
+  const bytes = await request.arrayBuffer();
+  if (bytes.byteLength > MAX_PROVIDER_UPLOAD_BYTES) return jsonResponse({ error: "payload_too_large" }, 413);
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return jsonResponse({ error: "invalid_provider_usage" }, 400);
+  }
+  if (!isProviderUsageUpload(body)) return jsonResponse({ error: "invalid_provider_usage" }, 400);
+  try {
+    return jsonResponse(await ctx.runMutation(internal.providerUsage.upload, { ...body, ...auth, now: Date.now() }));
+  } catch (error) {
+    const codes = {
+      INVALID_COLLECTOR: 401, DEVICE_ID_MISMATCH: 409, INVALID_PROVIDER_USAGE: 400,
+      PROVIDER_FEED_OWNED: 409, PROVIDER_OBSERVATION_CONFLICT: 409, RATE_LIMITED: 429,
+    };
+    const message = String(error);
+    const match = Object.entries(codes).find(([code]) => message.includes(code));
+    if (match) return jsonResponse({ error: match[0].toLowerCase() }, match[1], match[1] === 429 ? { "retry-after": "60" } : undefined);
+    return jsonResponse({ error: "provider_usage_unavailable" }, 503);
+  }
+});
 
 function nativeEvent(value: unknown, now: number): Omit<NormalizedEvent, "eventHash"> {
   const event = object(value);
@@ -900,6 +938,8 @@ http.route({ path: "/v1/billing/stripe-sync", method: "POST", handler: stripeSna
 http.route({ pathPrefix: "/v2/usage/snapshots/", method: "GET", handler: snapshotStatus });
 http.route({ pathPrefix: "/v2/usage/snapshots/", method: "OPTIONS", handler: cors });
 http.route({ path: "/v2/usage/snapshots", method: "POST", handler: snapshots });
+http.route({ path: "/v2/usage/providers", method: "POST", handler: uploadProviderUsage });
+http.route({ path: "/v2/usage/providers", method: "OPTIONS", handler: cors });
 http.route({ path: "/v1/telemetry/llm", method: "POST", handler: httpAction((ctx, request) => ingest(ctx, request, "native")) });
 http.route({ path: "/v1/telemetry/llm", method: "OPTIONS", handler: cors });
 http.route({ path: "/v1/traces", method: "POST", handler: httpAction((ctx, request) => ingest(ctx, request, "otlp")) });
@@ -908,6 +948,7 @@ http.route({ path: "/v1/workos/events", method: "POST", handler: workosLifecycle
 http.route({ path: "/v1/gateway/receipts", method: "POST", handler: ingestGatewayReceipts });
 http.route({ path: "/v1/gateway/receipts", method: "GET", handler: reportGatewayReceipts });
 http.route({ path: "/v1/gateway/evals", method: "POST", handler: ingestGatewayEval });
+http.route({ path: "/v1/gateway/evals", method: "GET", handler: reportGatewayEvals });
 http.route({ path: "/v1/gateway/operations", method: "GET", handler: reportGatewayOperations });
 http.route({ pathPrefix: "/v1/gateway/receipts/", method: "GET", handler: gatewayReceiptDetail });
 http.route({ path: "/v1/gateway/status", method: "GET", handler: gatewayCredentialStatus });

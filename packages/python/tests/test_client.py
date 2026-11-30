@@ -58,6 +58,23 @@ class ClientTests(unittest.TestCase):
         gateway.operations(start="2026-11-22", through="2026-11-22")
         self.assertEqual(urlsplit(self.request().full_url).path, "/api/v1/gateway/operations")
 
+    def test_gateway_evaluation_methods(self):
+        gateway = GatewayClient("example-key")
+        gateway.evals()
+        self.assertEqual(self.request().full_url, "https://usagemax.com/api/v1/gateway/evals")
+        self.assertEqual(self.request().get_method(), "GET")
+
+        report = {"dataset": "example"}
+        gateway.publish_eval("candidate-1", report, baseline_run_id="baseline-1")
+        self.assertEqual(self.request().full_url, "https://usagemax.com/api/v1/gateway/evals")
+        self.assertEqual(self.request().get_method(), "POST")
+        self.assertEqual(json.loads(self.request().data), {
+            "runId": "candidate-1", "baselineRunId": "baseline-1", "report": report,
+        })
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            gateway.publish_eval("candidate-1", report, baseline_run_id="candidate-1")
+        self.assertEqual(self.open.call_count, 2)
+
     def test_collector_writes_device_and_idempotency_headers(self):
         collector = CollectorClient("collector-key", device_id=DEVICE_ID)
         first = {"eventKey": "test", "model": "example", "inputTokens": 1}

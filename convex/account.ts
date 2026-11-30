@@ -1372,6 +1372,10 @@ export const processAccountDeletion = internalMutation({
       if (providerConnections.length) return finishRows(providerConnections);
       const providerDailyUsage = await ctx.db.query("providerDailyUsage").withIndex("by_workspaceId_and_day", q => q.eq("workspaceId", request.workspaceId)).take(100);
       if (providerDailyUsage.length) return finishRows(providerDailyUsage);
+      const providerMeterDays = await ctx.db.query("providerMeterDays").withIndex("by_workspaceId_and_day", q => q.eq("workspaceId", request.workspaceId)).take(100);
+      if (providerMeterDays.length) return finishRows(providerMeterDays);
+      const providerMeterFeeds = await ctx.db.query("providerMeterFeeds").withIndex("by_workspaceId_and_report_and_account", q => q.eq("workspaceId", request.workspaceId)).take(100);
+      if (providerMeterFeeds.length) return finishRows(providerMeterFeeds);
       const providerMappings = await ctx.db.query("providerIdentityMappings").withIndex("by_workspaceId", q => q.eq("workspaceId", request.workspaceId)).take(100);
       if (providerMappings.length) return finishRows(providerMappings);
       await advanceDeletion(ctx, requestId, stage, request.processedRows ?? 0);

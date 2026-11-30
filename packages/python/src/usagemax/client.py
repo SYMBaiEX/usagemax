@@ -18,6 +18,7 @@ DEFAULT_URL = "https://usagemax.com"
 
 _PROFILE_HANDLE = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,119}")
+_EVAL_RUN_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _HEADER_VALUE = re.compile(r"[!-~]+")
 
 
@@ -162,7 +163,7 @@ class UsageMax:
 
 
 class GatewayClient:
-    """Use a project-scoped gateway key to write receipts or read private reports."""
+    """Use a project-scoped gateway key for receipts, reports, and evaluation runs."""
 
     def __init__(self, token: str, *, base_url: str = DEFAULT_URL, timeout: float = 15.0) -> None:
         self._http = _HTTP(base_url, timeout, token)
@@ -189,6 +190,23 @@ class GatewayClient:
 
     def operations(self, *, start: date | str, through: date | str) -> JsonObject:
         return self._http.request("/api/v1/gateway/operations", query=_range(start, through))
+
+    def publish_eval(
+        self, run_id: str, report: Mapping[str, Any], *, baseline_run_id: str | None = None,
+    ) -> JsonObject:
+        """Publish a content-free report with an ingest key. Reuse the ID on retry."""
+        if not _EVAL_RUN_ID.fullmatch(run_id):
+            raise ValueError("Invalid eval run ID")
+        body = {"runId": run_id, "report": report}
+        if baseline_run_id is not None:
+            if not _EVAL_RUN_ID.fullmatch(baseline_run_id) or baseline_run_id == run_id:
+                raise ValueError("Invalid or duplicate baseline run ID")
+            body["baselineRunId"] = baseline_run_id
+        return self._http.request("/api/v1/gateway/evals", body=body, max_bytes=65_536)
+
+    def evals(self) -> JsonObject:
+        """Read up to 20 retained hosted evaluation runs with a report key."""
+        return self._http.request("/api/v1/gateway/evals")
 
 
 class CollectorClient:

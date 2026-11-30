@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { createGatewayClient, GatewayError } from "../../packages/gateway-client/src/client";
+import { GET, POST } from "@/app/api/v1/gateway/evals/route";
+import { createGatewayClient, GatewayError, type GatewayEvalRun } from "../../packages/gateway-client/src/client";
 import { forwardGatewayRequest } from "./gateway-api";
 
 const key = `umxg_${"b".repeat(64)}`;
@@ -41,4 +42,40 @@ test("the TypeScript client sends a bounded report query and exposes retry guida
   expect(String(url)).toBe("https://usagemax.com/api/v1/gateway/receipts?from=2026-11-21&through=2026-11-21&limit=10");
   expect(new Headers(options?.headers).get("authorization")).toBe(`Bearer ${key}`);
   expect(options?.redirect).toBe("error");
+});
+
+test("the TypeScript client publishes and reads hosted evals through the API facade", async () => {
+  vi.stubEnv("NEXT_PUBLIC_CONVEX_SITE_URL", "https://convex.example");
+  const run: GatewayEvalRun = {
+    runId: "candidate",
+    report: {
+      mode: "fixture", dataset: "smoke", datasetVersion: "1", evaluator: "exact",
+      routes: ["alpha", "beta"].map((id) => ({
+        id, provider: id, model: "example", passed: 1, total: 1,
+        results: [{ caseId: "case-1", passed: true, inputTokens: 1, outputTokens: 1, chargedMicrousd: 5, latencyMs: 1 }],
+      })),
+    },
+  };
+  const send = vi.fn(async (_url: URL, options?: RequestInit) => options?.method === "POST"
+    ? Response.json({ runId: run.runId, status: "accepted", gate: null })
+    : Response.json({ runs: [{ ...run, createdAt: 1, gate: null }] }));
+  vi.stubGlobal("fetch", send);
+  const client = createGatewayClient({
+    token: key,
+    fetchImpl: async (input, init) => init?.method === "POST"
+      ? POST(new Request(input, init))
+      : GET(new Request(input, init)),
+  });
+  await expect(client.publishEval(run)).resolves.toEqual({ runId: run.runId, status: "accepted", gate: null });
+  await expect(client.evals()).resolves.toEqual({ runs: [{ ...run, createdAt: 1, gate: null }] });
+  expect(send.mock.calls.map(([url, options]) => [url.href, options?.method])).toEqual([
+    ["https://convex.example/v1/gateway/evals", "POST"],
+    ["https://convex.example/v1/gateway/evals", "GET"],
+  ]);
+  expect(JSON.parse(new TextDecoder().decode(send.mock.calls[0][1]?.body as ArrayBuffer))).toEqual(run);
+  const invalid = await GET(new Request("https://usagemax.com/api/v1/gateway/evals?projectId=other", {
+    headers: { authorization: `Bearer ${key}` },
+  }));
+  expect(invalid.status).toBe(400);
+  expect(send).toHaveBeenCalledTimes(2);
 });

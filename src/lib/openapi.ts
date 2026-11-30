@@ -1,4 +1,5 @@
 import { gatewayBearer, gatewayPaths, gatewaySchemas } from "./gateway-openapi";
+import { RECOMMENDED_CLI_VERSION } from "../../convex/lib";
 
 const error = {
   type: "object",
@@ -136,6 +137,22 @@ const openapi = {
   tags: [{ name: "Public reads" }, { name: "CLI ingestion" }, { name: "Agent protocols" }, { name: "Private gateway" }],
   paths: {
     ...gatewayPaths,
+    "/api/v2/usage/providers": {
+      post: {
+        tags: ["CLI ingestion"], operationId: "uploadProviderUsage", security: [{ collectorBearer: [] }], parameters: [deviceHeader],
+        description: "Upsert daily provider meters in the linked private workspace. Uses the account label and report type to identify a feed. A newer observation replaces a previously observed day. Provider credentials are never part of the payload. Maximum request size is 16 KiB.",
+        requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/ProviderUsageUpload" } } } },
+        responses: {
+          "200": response("Provider days received and values changed.", { type: "object", required: ["ok", "received", "changed"], properties: {
+            ok: { const: true }, received: { type: "integer" }, changed: { type: "integer" },
+          } }),
+          "400": errorResponse("invalid_provider_usage or invalid_device_id"), "401": errorResponse("unauthorized or invalid_collector"),
+          "409": errorResponse("device_id_mismatch, provider_feed_owned, or provider_observation_conflict"),
+          "413": errorResponse("payload_too_large"), "415": errorResponse("content_type_must_be_application_json"),
+          "429": errorResponse("rate_limited"), "503": errorResponse("provider_usage_unavailable"),
+        },
+      },
+    },
     "/api/v2/usage/snapshots/{runId}": { get: { tags: ["CLI ingestion"], operationId: "getUsageSnapshotStatus", description: "Read the current status of one authenticated snapshot run. The run is scoped to the collector bearer token and installation UUID; no workspace or profile identifiers are returned.", security: [{ collectorBearer: [] }], parameters: [{ ...deviceHeader, description: "Stable installation UUID used by the snapshot run; it is hashed server-side." }, { name: "runId", in: "path", required: true, schema: { type: "string", minLength: 1, maxLength: 80, pattern: "^[A-Za-z0-9._:-]+$" } }], responses: { "200": response("Current snapshot run status.", snapshotStatusResponse), "400": errorResponse("invalid_snapshot_run_id or invalid_device_id"), "401": errorResponse("unauthorized"), "404": errorResponse("snapshot_not_found"), "409": errorResponse("device_identity_mismatch"), "503": errorResponse("snapshot_status_unavailable") } } },
     "/a2a": { post: { tags: ["Agent protocols"], operationId: "sendA2AMessage", description: "Answer one bounded public UsageMax question over JSON-RPC 2.0 using the A2A SendMessage or standard message/send method alias. This interface is read-only, does not create or persist tasks, and accepts text parts only; requests are capped at 32 KiB and questions at 500 characters.", requestBody: { required: true, content: { "application/json": { schema: a2aRequest }, "application/a2a+json": { schema: a2aRequest } } }, responses: { "200": response("A direct A2A message or JSON-RPC error.", a2aResponse), "415": errorResponse("content_type_must_be_application_json"), "400": errorResponse("invalid_request or invalid_params") } } },
     "/ask": { get: { tags: ["Public reads"], operationId: "askUsageMax", description: "Answer a bounded natural-language question about UsageMax using only first-party public resources. Set streaming=true and advertise text/event-stream for an SSE response; otherwise JSON is returned. No credentials are accepted or required.", parameters: [{ name: "query", in: "query", required: true, schema: { type: "string", minLength: 1, maxLength: 500 } }, { name: "streaming", in: "query", schema: { type: "boolean", default: false } }, { name: "query_id", in: "query", schema: { type: "string", maxLength: 120 } }], responses: { "200": { description: "A cited answer in JSON or a finite SSE event stream.", content: { "application/json": { schema: nlwebResponse }, "text/event-stream": { schema: { type: "string" } } } }, "400": errorResponse("missing_query or invalid request") } }, post: { tags: ["Public reads"], operationId: "askUsageMaxPost", description: "Answer a bounded natural-language question about UsageMax from a JSON request. Use prefer.streaming=true for a finite SSE response. The endpoint is deterministic and cites only UsageMax URLs; it does not call an external model.", requestBody: { required: true, content: { "application/json": { schema: nlwebRequest } } }, responses: { "200": { description: "A cited answer in JSON or a finite SSE event stream.", content: { "application/json": { schema: nlwebResponse }, "text/event-stream": { schema: { type: "string" } } } }, "400": errorResponse("missing_query or invalid request"), "413": errorResponse("payload_too_large"), "415": errorResponse("content_type_must_be_application_json") } } },
@@ -163,10 +180,31 @@ const openapi = {
   },
   components: { securitySchemes: { gatewayBearer, collectorBearer: bearer, workosBearer: { type: "http", scheme: "bearer", bearerFormat: "WorkOS Connect JWT; delegated scopes enforced by the resource" } }, schemas: {
     ...gatewaySchemas,
+    ProviderUsageUpload: {
+      type: "object", additionalProperties: false, required: ["account", "report", "observedAt", "days"],
+      properties: {
+        account: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,39}$", description: "Stable account label within the workspace and report type." },
+        report: { type: "string", enum: ["devin-sessions", "devin-consumption", "cursor-team", "windsurf-analytics"] },
+        observedAt: { type: "integer", description: "Epoch milliseconds when the provider fetch began. Send within one hour of observation." },
+        days: { type: "array", maxItems: 31, items: {
+          type: "object", additionalProperties: false, required: ["day", "meters"], properties: {
+            day: { type: "string", format: "date" },
+            meters: { type: "object", additionalProperties: false, minProperties: 1,
+              description: "Devin reports ACUs, with optional charges for sessions. Cursor reports USD charges and optional recorded tokens. Windsurf reports ACUs, prompt and flex credit usage, or tokens according to its billing strategy.",
+              properties: {
+                tokens: { type: "integer", minimum: 0 }, acus: { type: "number", minimum: 0 },
+                promptCredits: { type: "number", minimum: 0 }, flexCredits: { type: "number", minimum: 0 },
+                chargeMicros: { type: "integer", minimum: 0, description: "USD millionths." },
+              },
+            },
+          },
+        } },
+      },
+    },
     NlwebResponse: { type: "object", required: ["_meta", "query_id", "answer", "results", "sources"], properties: { _meta: { type: "object", required: ["response_type", "version"], properties: { response_type: { type: "string", enum: ["answer", "failure"] }, version: { type: "string", example: "0.5" } } }, query_id: { type: "string" }, answer: { type: "string" }, results: { type: "array", maxItems: 5, items: { type: "object", required: ["url", "name", "site", "score", "description"], properties: { url: { type: "string", format: "uri" }, name: { type: "string" }, site: { type: "string" }, score: { type: "number", minimum: 0, maximum: 100 }, description: { type: "string" }, schema_object: { type: "object" } } } }, sources: { type: "array", items: { type: "string", format: "uri" } } } },
     Error: error,
     SandboxDescriptor: { type: "object", required: ["environment", "writes", "endpoint", "method", "contentType", "limits", "acceptedFields", "example"], properties: { environment: { const: "sandbox" }, service: { type: "string" }, writes: { const: false }, authentication: { const: "none" }, endpoint: { type: "string", format: "uri" }, aliases: { type: "array", items: { type: "string", format: "uri" } }, method: { const: "POST" }, contentType: { const: "application/json" }, limits: { type: "object", properties: { maxBytes: { type: "integer" }, maxEvents: { type: "integer" } } }, acceptedFields: { type: "array", items: { type: "string" } }, validation: { type: "string" }, example: { $ref: "#/components/schemas/NativeTelemetryBatch" }, documentation: { type: "string", format: "uri" } } },
-    CollectorCapabilities: { type: "object", properties: { snapshotProtocol: { type: "integer", example: 2 }, snapshotChunks: { type: "boolean" }, maxChunkRows: { type: "integer", example: 100 }, maxSessionsPerRequest: { type: "integer", example: 250 }, maxPartitionsPerRequest: { type: "integer", example: 20 }, recommendedCliVersion: { type: "string", example: "0.3.15" } } },
+    CollectorCapabilities: { type: "object", properties: { snapshotProtocol: { type: "integer", example: 2 }, snapshotChunks: { type: "boolean" }, maxChunkRows: { type: "integer", example: 100 }, maxSessionsPerRequest: { type: "integer", example: 250 }, maxPartitionsPerRequest: { type: "integer", example: 20 }, recommendedCliVersion: { type: "string", example: RECOMMENDED_CLI_VERSION } } },
     NetworkStats: { type: "object", properties: { totalTokens: { type: "integer" }, totalCostMicros: { type: "integer" }, totalSessions: { type: "integer" }, profiles: { type: "integer" }, activeAgents: { type: "integer" }, eventsToday: { type: "integer" }, updatedAt: { type: "integer" } } },
     LeaderboardRow: { type: "object", properties: { rank: { type: "integer" }, user: { type: "object", properties: { login: { type: "string" }, name: { type: "string" }, avatarUrl: { type: ["string", "null"], format: "uri" } } }, score: { type: "number" }, totalTokens: { type: "integer" }, totalSpendUsd: { type: "number" }, costBasis: { type: "string" }, verification: { type: "string" }, updatedAt: { type: "integer" } } },
     PublicProfile: { type: "object", properties: { user: { type: "object" }, stats: { type: "object" }, models: { type: "array", items: { type: "object" } } } }, Range: { type: "object", properties: { first: { type: ["string", "null"], format: "date" }, last: { type: ["string", "null"], format: "date" } } }, DailyRow: { type: "object", properties: { date: { type: "string", format: "date" }, totalTokens: { type: "integer" }, outputTokens: { type: "integer" }, costUsd: { type: "number" }, sessions: { type: "integer" } } }, DetailPage: { type: "object", properties: { page: { type: "array", items: { type: "object" } }, isDone: { type: "boolean" }, continueCursor: { type: "string" }, consistentSnapshot: { type: "boolean", example: false }, groupBy: { type: "string" }, from: { type: "string", format: "date" }, through: { type: "string", format: "date" } } },

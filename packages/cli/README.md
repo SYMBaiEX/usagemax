@@ -81,6 +81,7 @@ usagemax sync [options]          Reconcile local usage once
 usagemax status                  Show local link state
 usagemax doctor                  Check discovered sources
 usagemax report [ccusage args]   Run a local ccusage report
+usagemax provider devin|cursor|windsurf   Read usage from a provider API locally
 usagemax token status            Diagnose a key piped on stdin
 usagemax telemetry test          Send one zero-token write-path smoke event
 usagemax service install        Opt into periodic OS checkpoints
@@ -127,11 +128,11 @@ remain available if a refresh fails. Use `usagemax sync --offline-pricing` or
 environments. The flag controls pricing lookups only. Sync still contacts
 UsageMax when uploading.
 
-UsageMax pins [ccusage v20.0.51](https://github.com/ccusage/ccusage/releases/tag/v20.0.51)
-and supports its 19 adapters: Amp, Antigravity, Claude Code, Cline, Codebuff,
-Codex, GitHub Copilot CLI, Factory Droid, Gemini CLI, Goose, Grok Build, Hermes,
+UsageMax pins [ccusage v20.1.2](https://github.com/ccusage/ccusage/releases/tag/v20.1.2)
+and supports its 20 adapters: Amp, Antigravity, Claude Code, Cline, Codebuff,
+Codex, DeepSeek Harness, GitHub Copilot CLI, Factory Droid, Gemini CLI, Goose, Grok Build, Hermes,
 Kilo Code, Kimi CLI, OpenClaw, OpenCode, Pi, Qwen Code, and ZCode. Named
-Pi-format stores are discovered as well.
+Pi-format stores are discovered as well. UsageMax disables ccusage's own product telemetry.
 
 The collector explicitly requests ccusage's per-model breakdown so models used
 on the same day remain individually attributed instead of collapsing into a
@@ -150,10 +151,66 @@ extracts supported Claude JSONL members into a private temporary directory and
 removes them after reconciliation. Normal runs do not crawl the whole disk or
 unpack archives.
 
-Cursor, Windsurf, Aider, Continue, Roo Code, hosted agents, and direct
-provider API traffic may not leave a stable local token ledger. Use UsageMax's
-native or OTLP/HTTP JSON contract, or a provider billing export, when local
-evidence is unavailable. Unsupported usage is never guessed.
+DeepSeek Harness defaults to `~/.dsh/sessions`. Set `DSH_HOME` to one or more
+comma-separated roots that each contain `sessions/` to collect custom paths.
+
+UsageMax reads Devin CLI and Devin Local token counters from
+`~/.local/share/devin/cli/sessions.db` on macOS and Linux, or
+`%APPDATA%\devin\cli\sessions.db` on Windows. Set `DEVIN_DATA_DIR` to the directory
+containing a custom database. Node 22.13+, Bun, and systems with the `sqlite3`
+command can read it. Run `usagemax sync --full` to import retained history.
+Model names and token counts appear in workspace History. UsageMax records an
+unknown dollar cost when Devin provides only token usage.
+
+## Provider usage reports
+
+```bash
+usagemax provider devin --org org-example --json
+usagemax provider devin --org org-example --daily
+usagemax provider cursor --email member@example.com --json
+usagemax provider windsurf --json
+```
+
+Set `DEVIN_API_KEY` to a v3 service user key or personal access token. Set
+`DEVIN_ORG_ID` to supply the organization without a flag. The default report
+groups session ACUs by the UTC day each session was created and includes Teams
+on-demand spend where Devin supplies it. Use `--daily` for Enterprise billing-day
+consumption (UTC−08:00), including Cascade, Terminal, Automations, and Review
+where available. The reports require `ViewOrgSessions` and `ViewOrgConsumption`,
+respectively. [Devin sessions API](https://docs.devin.ai/api-reference/v3/sessions/organizations-sessions) · [Devin consumption API](https://docs.devin.ai/api-reference/v3/consumption/organizations-consumption-daily)
+
+Set `CURSOR_API_KEY` to a Cursor Team Admin API key. The report shows recorded
+tokens, the count of events with token data, and Cursor charges in USD cents,
+grouped by UTC date. Omit `--email` for the whole team. [Cursor Admin API](https://cursor.com/docs/account/teams/admin-api#get-usage-events-data)
+
+Set `WINDSURF_API_KEY` to a Windsurf service key with **Analytics Read** or a
+Devin service user key with **Use Local Analytics API**. The beta endpoint
+reports ACUs, prompt and flex credits, or token buckets according to the team's
+billing strategy and credential. [Windsurf and Devin Desktop Analytics API](https://docs.devin.ai/desktop/accounts/api-reference/get-consumption)
+
+All provider reports default to the last 30 days, including today. Use `--since` and
+`--until` for an inclusive range of up to 31 days. Reports run locally and the
+CLI sends API keys only to the selected provider.
+
+### Sync to the workspace dashboard
+
+Link the CLI to the intended workspace, then run the report with `--sync` and
+a stable `--account` label. Use a lowercase label such as `engineering` and
+reuse it for the same provider account. Cursor member filters are available for
+local reports. Use the whole team report for sync.
+
+```bash
+usagemax provider devin --org org-example --sync --account engineering
+usagemax provider cursor --sync --account engineering
+usagemax provider windsurf --sync --account engineering
+```
+
+Open **Workspace → Usage → Provider usage**. The table shows tokens, ACUs,
+prompt credits, flex credits, and reported charges in their own columns. Devin
+session and Enterprise billing reports have distinct labels. The same workspace
+member can refresh the account from another linked computer. Sync replaces
+previous values for the days the provider returns. Provider usage is private to
+the linked workspace and viewable by members with finance read access.
 
 ## Safe collector diagnostics
 

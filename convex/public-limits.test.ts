@@ -1,6 +1,7 @@
 import { convexTest } from "convex-test";
 import type { FunctionReturnType } from "convex/server";
 import { expect, test } from "vitest";
+import cliPackage from "../packages/cli/package.json";
 import { api } from "./_generated/api";
 import schema from "./schema";
 
@@ -10,7 +11,7 @@ test("collector release preflight advertises chunk protocol", async () => {
   const t = convexTest(schema, modules);
   expect(await t.query(api.public.collectorCapabilities, {})).toEqual({
     snapshotProtocol: 2, snapshotChunks: true, maxChunkRows: 100,
-    maxSessionsPerRequest: 250, maxPartitionsPerRequest: 20, recommendedCliVersion: "0.3.15",
+    maxSessionsPerRequest: 250, maxPartitionsPerRequest: 20, recommendedCliVersion: cliPackage.version,
   });
 });
 async function fixture(rollup = true) {
@@ -61,7 +62,8 @@ test("legacy fallback detects 4001 and never supplies a false cutoff", async () 
   await expect(t.query(api.public.dailyModels, { handle: "public" })).rejects.toThrow("PUBLIC_DETAIL_LIMIT");
 });
 
-test.each(["model", "source", "device"] as const)("legacy %s cap fails explicitly; pagination retrieves every safe row", async kind => {
+// Each case inserts and pages through 10,001 documents in the Convex emulator.
+test.each(["model", "source", "device"] as const)("legacy %s cap fails explicitly; pagination retrieves every safe row", { timeout: 45_000 }, async kind => {
   const { t, add, ids } = await fixture();
   await add(10001, kind);
   if (kind === "model") await expect(t.query(api.public.dailyModels, { handle: "public" })).rejects.toThrow("PUBLIC_DETAIL_LIMIT");

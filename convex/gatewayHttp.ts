@@ -106,6 +106,17 @@ export const ingestGatewayEval = httpAction(async (ctx, request) => {
   }
 });
 
+export const reportGatewayEvals = httpAction(async (ctx, request) => {
+  const keyHash = await keyHashFor(request);
+  if (!keyHash) return errorFor();
+  if (new URL(request.url).searchParams.size) return jsonResponse({ error: "invalid_gateway_eval_filters" }, 400);
+  try {
+    return jsonResponse(await ctx.runMutation(internal.gatewayEvals.report, { keyHash }));
+  } catch (error) {
+    return errorFor(error);
+  }
+});
+
 export const reportGatewayReceipts = httpAction(async (ctx, request) => {
   const keyHash = await keyHashFor(request);
   if (!keyHash) return errorFor();

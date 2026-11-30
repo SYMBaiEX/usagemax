@@ -172,6 +172,7 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
             projectId={project._id}
             receiptHint={!projectHint || projectHint === project._id ? receiptHint : null}
             today={today}
+            canExport={overview.capabilities["data:export"]}
           />
         </>
       )}
@@ -323,10 +324,13 @@ function GatewayBreakdown({ label, rows }: { label: string; rows: Report["daily"
   );
 }
 
-function GatewayReceipts({ projectId, receiptHint, today }: { projectId: Id<"projects">; receiptHint: string | null; today: string }) {
+function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
+  projectId: Id<"projects">; receiptHint: string | null; today: string; canExport: boolean;
+}) {
   const lastWeek = new Date(Date.parse(today) - 6 * dayMs).toISOString().slice(0, 10);
   const [range, setRange] = useState({ from: lastWeek, through: today });
   const { from, through } = range;
+  const exportSearch = new URLSearchParams({ dataset: "gateway-receipts", projectId, from, through });
   const page = useQuery(api.gatewayReceipts.list, { projectId, ...range, limit: 50 });
   const [requested, selectReceipt] = useState(receiptHint);
   const [search, setSearch] = useState(receiptHint ?? "");
@@ -381,6 +385,7 @@ function GatewayReceipts({ projectId, receiptHint, today }: { projectId: Id<"pro
         <label>From (UTC)<input name="gateway-from" type="date" required defaultValue={lastWeek} min="2024-01-01" max={today} /></label>
         <label>Through (UTC)<input name="gateway-through" type="date" required defaultValue={today} min="2024-01-01" max={today} /></label>
         <button className="button button-outline" type="submit">Apply dates</button>
+        {canExport && <a className="button button-outline" href={`/api/workspace/export?${exportSearch}`}>Export receipts</a>}
       </form>
       <GatewayOperations projectId={projectId} from={from} through={through} />
       <form className={styles.form} onSubmit={findReceipt}>

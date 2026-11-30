@@ -46,6 +46,8 @@ import type * as productPolicy from "../productPolicy.js";
 import type * as productSchema from "../productSchema.js";
 import type * as providerActions from "../providerActions.js";
 import type * as providerMath from "../providerMath.js";
+import type * as providerUsage from "../providerUsage.js";
+import type * as providerUsageContract from "../providerUsageContract.js";
 import type * as public_ from "../public.js";
 import type * as rateLimits from "../rateLimits.js";
 import type * as refreshOfficialPricing from "../refreshOfficialPricing.js";
@@ -104,6 +106,8 @@ declare const fullApi: ApiFromModules<{
   productSchema: typeof productSchema;
   providerActions: typeof providerActions;
   providerMath: typeof providerMath;
+  providerUsage: typeof providerUsage;
+  providerUsageContract: typeof providerUsageContract;
   public: typeof public_;
   rateLimits: typeof rateLimits;
   refreshOfficialPricing: typeof refreshOfficialPricing;

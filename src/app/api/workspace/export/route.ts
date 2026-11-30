@@ -1,25 +1,33 @@
 import { withAuth } from "@workos-inc/authkit-nextjs";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { api } from "../../../../../convex/_generated/api";
+import { validateGatewayRange } from "../../../../../convex/gatewayContract";
+import { validProviderHistoryRange } from "../../../../../convex/providerUsageContract";
 import type { FunctionArgs, FunctionReturnType } from "convex/server";
 import { apiError } from "@/lib/api-response";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
-type Dataset = "daily" | "models" | "ledger" | "audit" | "telemetry" | "agents" | "outcomes";
+type ExportArgs = FunctionArgs<typeof api.personal.exportPage>;
+const datasets: readonly ExportArgs["dataset"][] = [
+  "daily", "models", "ledger", "audit", "telemetry", "agents", "outcomes", "provider-usage", "gateway-receipts",
+];
+
 export async function GET(request: Request) {
   const { user, accessToken } = await withAuth();
   if (!user || !accessToken)
     return apiError("unauthorized", 401, { hint: "Sign in to UsageMax before requesting a workspace export." });
   const search = new URL(request.url).searchParams;
-  const dataset = search.get("dataset") as Dataset;
-  if (!["daily", "models", "ledger", "audit", "telemetry", "agents", "outcomes"].includes(dataset))
+  const dataset = datasets.find((value) => value === search.get("dataset"));
+  if (!dataset)
     return apiError("invalid_dataset", 400);
   const from = search.get("from");
   const through = search.get("through");
   const model = search.get("model");
   const source = search.get("source");
-  let dailyFilters: FunctionArgs<typeof api.personal.exportPage>["dailyFilters"];
+  let dailyFilters: ExportArgs["dailyFilters"];
+  let providerRange: ExportArgs["providerRange"];
+  let gatewayFilters: ExportArgs["gatewayFilters"];
   if (dataset === "daily" && (from !== null || through !== null || model !== null || source !== null)) {
     if (!from || !through || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(through)
       || from > through || (model?.length ?? 0) > 200 || (source?.length ?? 0) > 200) {
@@ -27,27 +35,42 @@ export async function GET(request: Request) {
     }
     dailyFilters = { startDay: from, endDay: through, model: model || undefined, source: source || undefined };
   }
+  if (dataset === "provider-usage" && (from !== null || through !== null)) {
+    if (!from || !through || !validProviderHistoryRange({ from, through }))
+      return apiError("invalid_provider_range", 400);
+    providerRange = { from, through };
+  }
+  if (dataset === "gateway-receipts") {
+    const projectId = search.get("projectId") ?? "";
+    if (!/^[a-z0-9]{1,80}$/.test(projectId) || !from || !through)
+      return apiError("invalid_gateway_filters", 400);
+    try {
+      validateGatewayRange({ from, through });
+    } catch {
+      return apiError("invalid_gateway_filters", 400);
+    }
+    gatewayFilters = { projectId, from, through };
+  }
   const options = { token: accessToken };
   type Page = FunctionReturnType<typeof api.personal.exportPage>;
-  let first: Page;
   let expectedWorkspaceId: FunctionReturnType<
     typeof api.workspaces.overview
   >["workspace"]["id"];
+  const loadPage = (cursor: string | null) => fetchQuery(api.personal.exportPage, {
+    dataset,
+    dailyFilters,
+    providerRange,
+    gatewayFilters,
+    expectedWorkspaceId,
+    paginationOpts: { numItems: dataset === "provider-usage" || dataset === "gateway-receipts" ? 100 : 250, cursor },
+  }, options);
+  let first: Page;
   try {
     expectedWorkspaceId = (
       await fetchQuery(api.workspaces.overview, {}, options)
     ).workspace.id;
-    first = await fetchQuery(
-      api.personal.exportPage,
-      {
-        dataset,
-        dailyFilters,
-        expectedWorkspaceId,
-        paginationOpts: { numItems: 250, cursor: null },
-      },
-      options,
-    );
-    await fetchMutation(api.personal.beginExport, { dataset }, options);
+    first = await loadPage(null);
+    await fetchMutation(api.personal.beginExport, { dataset, expectedWorkspaceId }, options);
   } catch {
     return apiError("forbidden", 403, { hint: "Refresh your UsageMax session and confirm that your workspace role permits exports." });
   }
@@ -62,20 +85,13 @@ export async function GET(request: Request) {
         return;
       }
       try {
-        const page: Page =
-          current ??
-          (await fetchQuery(
-            api.personal.exportPage,
-            {
-              dataset,
-              dailyFilters,
-              expectedWorkspaceId,
-              paginationOpts: { numItems: 250, cursor },
-            },
-            options,
-          ));
+        const page = current ?? await loadPage(cursor);
         current = null;
-        if (cancelled || request.signal.aborted) return;
+        if (cancelled) return;
+        if (request.signal.aborted) {
+          controller.close();
+          return;
+        }
         controller.enqueue(
           encoder.encode(
             page.page.map((row) => JSON.stringify(row)).join("\n") +

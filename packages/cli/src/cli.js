@@ -11,16 +11,18 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { prepareArchiveRecovery } from "./archives.js";
-import { buildSessionPlan, buildSnapshotPlan, normalizeLinkCode, scanPolicy, sourceSummary, validHttpsUrl } from "./core.js";
+import { buildSessionPlan, buildSnapshotPlan, normalizeLinkCode, reportDateArgs, scanPolicy, sourceSummary, validHttpsUrl } from "./core.js";
 import { ccusageDailyArgs } from "./ccusage.js";
+import { readDevinUsage } from "./devin-local.js";
 import { stableInstallationId } from "./installation.js";
 import { PRICING_ROUTES_VERSION, providerPricingRoutes, restorePricingModelNames } from "./pricing-routes.js";
 import { createProgress } from "./progress.js";
 import { productAnalyticsStatus, recordProductAnalytics, setProductAnalyticsEnabled } from "./product-analytics.js";
+import { cursorUsage, devinUsage, providerUsageUpload, syncProviderUsage, windsurfUsage } from "./provider-usage.js";
 import { intervalMinutes, manageService, runScheduledSync } from "./service.js";
 import { collectorCanWrite, collectorStatusView, requestCollectorStatus, requestSnapshot, requestTelemetrySmokeTest } from "./transport.js";
 import { resumeUpload, restartExpiredUpload, withConfigLock } from "./resume.js";
-import { CCUSAGE_VERSION, ccusageEnvironment, ccusageHome, discoverProviderArchives, discoverWslWindowsHomeStatus, LARGE_JSONL_WARNING_BYTES, SOURCE_INVENTORY_VERSION, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
+import { CCUSAGE_VERSION, ccusageEnvironment, ccusageHome, devinDatabases, discoverProviderArchives, discoverWslWindowsHomeStatus, LARGE_JSONL_WARNING_BYTES, SOURCE_INVENTORY_VERSION, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
 import { checkForUpdate, packageManagerFor, runLatest, updateCommandWillRun, updateGlobal, updateRequest } from "./updates.js";
 import { buildSnapshotUploadRequests } from "./upload.js";
 
@@ -135,6 +137,7 @@ function help(command) {
       "service uninstall": "Usage: usagemax service uninstall",
       update: "Usage: usagemax update [--check|--no-install] [--json]\n       usagemax update <command args> [--json]",
       report: "Usage: usagemax report [...ccusage args]",
+      provider: "Usage: usagemax provider devin [--org <id>] [--daily] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]\n       usagemax provider cursor [--email <member>] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]\n       usagemax provider windsurf [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]\n       Add --sync --account <label> to upload daily totals to your linked workspace. Cursor sync requires the full team report.\nSet DEVIN_API_KEY, CURSOR_API_KEY, or WINDSURF_API_KEY in the environment.",
       unlink: "Usage: usagemax unlink [--revoke] [--json]",
     }[command];
     process.stdout.write(`${usage || `No help is available for '${command}'. Run usagemax --help.`}\n`);
@@ -169,6 +172,7 @@ function help(command) {
   process.stdout.write("           [--check] [--json]       Check only or emit machine-readable status\n");
   process.stdout.write("  usagemax update <command args>   Run a command through the latest CLI\n");
   process.stdout.write("  usagemax report [...args]        Run a local ccusage report\n");
+  process.stdout.write("  usagemax provider devin|cursor|windsurf   Report provider usage and optionally sync to your workspace\n");
   process.stdout.write("  usagemax unlink [--revoke]       Remove locally; --revoke also disables uploads\n");
   process.stdout.write("           [--json]                  Emit machine-readable unlink status\n");
   process.stdout.write("\nAdd --help after a command for its usage.\n");
@@ -186,6 +190,9 @@ function validateCommandArgs(command, args) {
     "telemetry disable": { flags: ["--json"], values: [], positional: 0 },
     "telemetry enable": { flags: ["--json"], values: [], positional: 0 },
     "telemetry test": { flags: ["--token-stdin", "--json", "--quiet", "--no-progress"], values: ["--device-id"], positional: 0 },
+    "provider devin": { flags: ["--daily", "--json", "--sync"], values: ["--org", "--since", "--until", "--account"], positional: 0 },
+    "provider cursor": { flags: ["--json", "--sync"], values: ["--email", "--since", "--until", "--account"], positional: 0 },
+    "provider windsurf": { flags: ["--json", "--sync"], values: ["--since", "--until", "--account"], positional: 0 },
   };
   if (command === "service") {
     const action = args[0] || "status";
@@ -218,9 +225,11 @@ function ccusageCliPath() {
   return join(dirname(require.resolve("ccusage/package.json")), "src", "cli.js");
 }
 
-async function ccusageJson(config, { full = false, offlinePricing = false, env } = {}) {
-  const args = [ccusageCliPath(), ...ccusageDailyArgs(config, { full, offlinePricing })];
-  const pricing = providerPricingRoutes(env || await ccusageEnvironment());
+async function localUsageReport(config, { full = false, offlinePricing = false, env } = {}) {
+  const now = Date.now();
+  const args = [ccusageCliPath(), ...ccusageDailyArgs(config, { full, offlinePricing, now })];
+  const sourceEnv = env || await ccusageEnvironment();
+  const pricing = providerPricingRoutes(sourceEnv);
   // Reconcile yesterday once after the UTC date changes. All other incremental
   // scans parse only today; a metadata fingerprint avoids invoking ccusage when
   // no supported local source changed at all.
@@ -232,7 +241,7 @@ async function ccusageJson(config, { full = false, offlinePricing = false, env }
       maxBuffer: MAX_REPORT_BYTES,
       timeout: 10 * 60 * 1000,
       killSignal: "SIGKILL",
-      env: { ...pricing.env, NO_COLOR: "1" },
+      env: { ...pricing.env, CCUSAGE_TELEMETRY_DISABLED: "1", NO_COLOR: "1" },
     }));
   } catch (error) {
     const reason = error?.killed ? "timed out" : error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "exceeded the report size limit" : "failed";
@@ -246,7 +255,18 @@ async function ccusageJson(config, { full = false, offlinePricing = false, env }
   }
   const parserWarningCount = String(stderr || "").split(/\r?\n/)
     .filter((line) => /\b(?:warn(?:ing)?|error|failed|skipped)\b/i.test(line)).length;
-  return { report: restorePricingModelNames(report, pricing.restore), parserWarningCount };
+  report = restorePricingModelNames(report, pricing.restore);
+  if (!Array.isArray(report?.daily)) throw new Error("ccusage returned an unsupported daily report.");
+  try {
+    const [, since, , through] = reportDateArgs(config, { full: full || config?.devinBackfillPending, now });
+    const devin = await readDevinUsage(devinDatabases({ env: sourceEnv }), { since, through });
+    report.daily.push(...devin.daily);
+    if (devin.session.length) report.session = [...(Array.isArray(report.session) ? report.session : []), ...devin.session];
+  } catch {
+    process.stderr.write("Devin history could not be read. Check the local sessions.db and use Node 22.13+, Bun, or sqlite3.\n");
+    return { report, parserWarningCount, devinReadFailed: true };
+  }
+  return { report, parserWarningCount, devinReadFailed: false };
 }
 
 function reportDays(report) {
@@ -255,7 +275,8 @@ function reportDays(report) {
     : [])].sort();
 }
 
-function syncCoverageReason(inventoryComplete) {
+function syncCoverageReason(inventoryComplete, devinReadFailed = false) {
+  if (devinReadFailed) return "The Devin database could not be read. Its retained history will be retried on the next scan.";
   return inventoryComplete
     ? "The local file inventory was readable, but ccusage returns aggregate reports without a per-file/day parse manifest. Lower or omitted counters remain protected."
     : "The local file inventory had read errors or reached its file limit, and ccusage does not certify per-file/day parsing. Lower or omitted counters remain protected.";
@@ -486,9 +507,9 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     progress.succeed("No local changes; upload skipped.");
     return result;
   }
-  progress.update(`Parsing ${full ? "retained history" : "changed history"} with ccusage…`);
+  progress.update(`Parsing ${full ? "retained" : "changed"} local usage history…`);
   const parseStarted = Date.now();
-  const { report, parserWarningCount } = await ccusageJson(config, { env: recovery.env, full, offlinePricing });
+  const { report, parserWarningCount, devinReadFailed } = await localUsageReport(config, { env: recovery.env, full, offlinePricing });
   timingsMs.parseMs = Date.now() - parseStarted;
   // ccusage v20 exposes aggregates, not proof that every discovered file was
   // parsed. Inventory success alone cannot authorize destructive corrections.
@@ -513,8 +534,8 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
   const days = reportDays(report);
   const sourcesWithoutUsageRows = inventory.sources.filter((source) => !sources.includes(source));
   timingsMs.planningMs = Date.now() - planningStarted;
-  const coverageStatus = !full || !inventoryComplete ? "partial" : parserCoverageCertified ? "complete" : "unverified";
-  const coverageReason = syncCoverageReason(inventoryComplete);
+  const coverageStatus = !full || !inventoryComplete || devinReadFailed ? "partial" : parserCoverageCertified ? "complete" : "unverified";
+  const coverageReason = syncCoverageReason(inventoryComplete, devinReadFailed);
   const result = {
     accepted: null,
     changedRows: partitions.reduce((sum, partition) => sum + partition.rows.filter((row) => JSON.stringify(row.previous) !== JSON.stringify(row.current)).length, 0),
@@ -590,9 +611,10 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     checkpoint: {
       snapshots: nextSnapshots, snapshotProtocolVersion: 2,
       lastSyncAt: syncedAt, lastReconciledDay: today, lastSyncComplete: authoritative,
-      lastScanSucceeded: true, lastCoverage: result.coverage, lastCoverageStatus: coverageStatus, lastPricingVersion: pricingVersion,
+      lastScanSucceeded: !devinReadFailed, lastCoverage: result.coverage, lastCoverageStatus: coverageStatus, lastPricingVersion: pricingVersion,
       lastCoverageReason: coverageReason,
       sourceInventoryVersion: SOURCE_INVENTORY_VERSION,
+      devinBackfillPending: devinReadFailed,
       knownSources: [...new Set([...knownSources, ...inventory.sources, ...sources])].sort(),
       sourceFingerprint: inventoryStable ? inventory.fingerprint : null,
       ...(full ? { lastFullSyncAt: syncedAt } : {}),
@@ -833,16 +855,17 @@ async function doctor(args = []) {
       mode: args.includes("--deep") ? "deep" : "metadata-only",
     };
     if (args.includes("--deep")) {
-      progress.update("Parsing retained history with ccusage…");
-      const { report, parserWarningCount } = await ccusageJson(config, { env, full: true, offlinePricing: true });
+      progress.update("Parsing retained local usage history…");
+      const { report, parserWarningCount, devinReadFailed } = await localUsageReport(config, { env, full: true, offlinePricing: true });
       result.parsedSources = sourceSummary(report);
       result.sessions = buildSessionPlan(report, config?.deviceId || "unlinked").length;
       const days = reportDays(report);
       result.reportedRange = { from: days[0] ?? null, to: days.at(-1) ?? null };
       result.sourcesWithoutUsageRows = inventory.sources.filter((source) => !result.parsedSources.includes(source));
       result.parserCoverageCertified = false;
-      result.coverageStatus = inventory.complete && inventory.errors === 0 && !inventory.truncated ? "unverified" : "partial";
-      result.coverageReason = syncCoverageReason(result.coverageStatus === "unverified");
+      const inventoryComplete = inventory.complete && inventory.errors === 0 && !inventory.truncated;
+      result.coverageStatus = inventoryComplete && !devinReadFailed ? "unverified" : "partial";
+      result.coverageReason = syncCoverageReason(inventoryComplete, devinReadFailed);
       result.parserWarningCount = parserWarningCount;
     }
     progress.succeed("Coverage check complete.");
@@ -886,13 +909,47 @@ async function report(args) {
   const forwarded = args.length ? args : ["daily"];
   const child = spawn(process.execPath, [ccusageCliPath(), ...forwarded], {
     stdio: "inherit",
-    env: await ccusageEnvironment(),
+    env: { ...await ccusageEnvironment(), CCUSAGE_TELEMETRY_DISABLED: "1" },
   });
   const code = await new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("exit", (status) => resolve(status ?? 1));
   });
   if (code !== 0) process.exitCode = code;
+}
+
+async function providerReport(provider, args) {
+  const shouldSync = args.includes("--sync");
+  const account = option(args, "--account");
+  const email = option(args, "--email");
+  if (!shouldSync && account !== undefined) throw new Error("--account requires --sync.");
+  if (shouldSync && !/^[a-z0-9][a-z0-9-]{0,39}$/.test(account ?? "")) {
+    throw new Error("Provide --account with a stable lowercase label for this account, such as engineering.");
+  }
+  if (shouldSync && email !== undefined) throw new Error("Cursor sync requires a team-wide report. Remove --email to sync.");
+  const config = shouldSync ? await withConfigLock(configDirectory(), readConfig) : null;
+  if (shouldSync && !config) throw new Error("Link this computer to the intended UsageMax workspace before syncing provider usage.");
+  const options = { since: option(args, "--since"), until: option(args, "--until") };
+  const reports = { devin: devinUsage, cursor: cursorUsage, windsurf: windsurfUsage };
+  const observedAt = Date.now();
+  const result = await reports[provider]({ ...options, org: option(args, "--org"), daily: args.includes("--daily"), email }, { now: observedAt });
+  const upload = config ? await syncProviderUsage(snapshotEndpoint(config), config, providerUsageUpload(result, account, observedAt)) : undefined;
+  if (args.includes("--json")) {
+    process.stdout.write(`${JSON.stringify({ ...result, upload })}\n`);
+    return;
+  }
+  const amount = new Intl.NumberFormat("en-US", { maximumFractionDigits: 6 });
+  let summary;
+  if (provider === "devin") summary = `${amount.format(result.totalAcus)} ACUs`;
+  else if (provider === "cursor") summary = `${amount.format(result.totalTokens)} recorded tokens · $${amount.format(result.chargedCents / 100)} charged`;
+  else if (result.billingStrategy === "ACU") summary = `${amount.format(result.totals.acus)} ACUs`;
+  else if (result.billingStrategy === "DOLLARS") summary = `${amount.format(result.totals.totalTokens)} recorded tokens`;
+  else summary = `${amount.format(result.totals.promptCredits)} prompt credits · ${amount.format(result.totals.flexCredits)} flex credits`;
+  const name = { devin: "Devin", cursor: "Cursor", windsurf: "Windsurf" }[provider];
+  const timezone = result.timezone ? ` (${result.timezone})` : "";
+  process.stdout.write(`${name} ${result.scope} · ${result.since} to ${result.until}${timezone}\n${summary}\n`);
+  if (result.days.length) console.table(result.days);
+  if (upload) process.stdout.write(`Synced ${upload.received} provider day(s) to the linked UsageMax workspace · ${upload.changed} changed.\n`);
 }
 
 async function update(args = []) {
@@ -1052,6 +1109,13 @@ async function main() {
       : command === "telemetry" && args[1] && !args[1].startsWith("-") ? `telemetry ${args[1]}`
         : command === "service" ? `service ${args[1] || "status"}` : command;
     return help(helpCommand);
+  }
+  if (command === "provider") {
+    const provider = args[1];
+    if (!["devin", "cursor", "windsurf"].includes(provider)) throw new Error("Use `usagemax provider --help` for supported providers.");
+    const providerArgs = args.slice(2);
+    validateCommandArgs(`provider ${provider}`, providerArgs);
+    return providerReport(provider, providerArgs);
   }
   if (command === "token" && args[1] !== "status") throw new Error("Use `usagemax token status`; run usagemax --help for all commands.");
   if (command === "telemetry") {
