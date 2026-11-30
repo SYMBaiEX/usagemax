@@ -12,6 +12,20 @@
   scroll-margin-block-start: 96px;
 }
 
+.projectPanel > header p {
+  overflow-wrap: anywhere;
+}
+
+.projectPicker {
+  width: clamp(10rem, 60vw, 18rem);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.projectPicker label {
+  min-width: 0;
+}
+
 .sectionNav,
 .appliedRange {
   display: flex;
@@ -25,9 +39,16 @@
   display: inline-flex;
   align-items: center;
   min-height: 32px;
-  color: var(--orange-dark);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  padding-inline: 8px;
+  border-radius: var(--radius-control);
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sectionNav a:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 
 .appliedRange p {
@@ -101,11 +122,80 @@
   min-width: 0;
 }
 
-.analytics {
-  margin-top: 16px;
+.analyticsHeading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
 }
 
-.analytics,
+.analyticsHeading p {
+  margin: 0;
+}
+
+.analyticsMetrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 116px), 1fr));
+  gap: 1px;
+  margin: 14px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.analyticsMetrics > div {
+  min-width: 0;
+  padding: 13px 14px;
+  background: var(--paper-raised);
+}
+
+.analyticsMetrics dt {
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.analyticsMetrics dd {
+  margin: 4px 0 0;
+  color: var(--ink);
+  font-size: 1.2rem;
+  font-weight: var(--weight-heading);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.analyticsFacts {
+  margin-bottom: 0;
+}
+
+.breakdowns {
+  display: grid;
+  gap: 0;
+  margin-top: 10px;
+  border-block-start: 1px solid var(--line);
+}
+
+.breakdowns > .disclosure {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  border-block-end: 1px solid var(--line);
+  background: transparent;
+  box-shadow: none;
+}
+
+.breakdowns > .disclosure[open] {
+  padding-block-end: 12px;
+}
+
+.breakdowns > .disclosure summary {
+  min-height: 36px;
+  align-content: center;
+  cursor: pointer;
+}
+
 .detail > article,
 .disclosure {
   grid-template-columns: minmax(0, 1fr);
@@ -242,6 +332,10 @@
     min-height: 44px;
   }
 
+  .breakdowns > .disclosure summary {
+    min-height: 44px;
+  }
+
   .disclosure {
     padding-block: 5px;
   }
@@ -281,6 +375,10 @@
 }
 
 @media (max-width: 480px) {
+  .analyticsFacts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .stackForm label {
     flex-basis: 100%;
   }
