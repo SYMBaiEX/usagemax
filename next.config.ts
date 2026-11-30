@@ -21,6 +21,8 @@ const contentSecurityPolicy = [
 ].join("; ");
 
 const nextConfig: NextConfig = {
+  // Keep the Flight header available so Proxy can distinguish navigation from generic fetches.
+  skipProxyUrlNormalize: true,
   poweredByHeader: false,
   images: {
     remotePatterns: [{ protocol: "https", hostname: "avatars.githubusercontent.com" }],
