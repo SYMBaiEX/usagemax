@@ -15,6 +15,32 @@ export function workspaceHref(tab: WorkspaceTab = "Overview", section?: "project
   return `/workspace${tab === "Overview" ? "" : `?tab=${tab.toLowerCase()}`}${section ? `#${section}` : ""}`;
 }
 
+export type WorkspaceUsageFilters = { from: string; through: string; model?: string; source?: string };
+
+export function readWorkspaceUsageFilters(search: AuthSearch): WorkspaceUsageFilters | undefined {
+  const { from, through, model, source } = search;
+  if (typeof from !== "string" || typeof through !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(through) || from > through) return undefined;
+  return {
+    from, through,
+    ...(typeof model === "string" && model.trim() && model.length <= 200 ? { model: model.trim() } : {}),
+    ...(typeof source === "string" && source.trim() && source.length <= 80 ? { source: source.trim() } : {}),
+  };
+}
+
+export function workspaceUsageHref(filters: WorkspaceUsageFilters): string {
+  const params = new URLSearchParams({ tab: "usage", from: filters.from, through: filters.through });
+  if (filters.model) params.set("model", filters.model);
+  if (filters.source) params.set("source", filters.source);
+  return `/workspace?${params}#usage-history`;
+}
+
+export function workspaceRoute(search: AuthSearch) {
+  const tab = readWorkspaceTab(search.tab);
+  const usageFilters = tab === "Usage" ? readWorkspaceUsageFilters(search) : undefined;
+  return { tab, usageFilters, href: usageFilters ? workspaceUsageHref(usageFilters) : workspaceHref(tab) };
+}
+
 export const connectComputerHref = "/account?setup=computer#link-computer";
 export const connectTelemetryHref = "/account?setup=telemetry#custom-telemetry";
 

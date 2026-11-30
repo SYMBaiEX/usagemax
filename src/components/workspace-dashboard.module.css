@@ -1,0 +1,369 @@
+.dashboard {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+}
+
+.heading, .panelHeader, .periodNote, .actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.heading {
+  min-height: 53px;
+}
+
+.heading h2, .panelHeader h3, .empty h3 {
+  margin: 0;
+  color: var(--ink);
+  font-weight: var(--weight-heading);
+  letter-spacing: -.024em;
+  line-height: 1.2;
+}
+
+.heading h2 {
+  font-size: 1.625rem;
+}
+
+.heading p, .panelHeader p, .periodNote {
+  margin: 3px 0 0;
+  color: var(--ink-faint);
+  font-size: .75rem;
+}
+
+.actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.ranges {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--paper-deep);
+}
+
+.ranges button, .export {
+  min-height: 34px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+  font: 600 .75rem/1 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.ranges button[aria-pressed="true"] {
+  background: var(--paper-raised);
+  color: var(--ink);
+  box-shadow: var(--shadow-control);
+}
+
+.ranges button:hover:not([aria-pressed="true"]), .export:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.export {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  white-space: nowrap;
+}
+
+.metrics, .skeletonMetrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper-raised);
+}
+
+.metrics > div, .skeletonMetrics > i {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  padding: 14px 16px 12px;
+}
+
+.metrics > div + div, .skeletonMetrics > i + i {
+  border-inline-start: 1px solid var(--line);
+}
+
+.metrics dt {
+  color: var(--ink-soft);
+  font-size: .75rem;
+  font-weight: 600;
+}
+
+.metrics dd {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  margin: 0;
+  gap: 4px 10px;
+}
+
+.metricValue {
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  font: 620 1.5rem/1.2 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.03em;
+}
+
+.metricChange {
+  color: var(--ink-faint);
+  font: 550 .6875rem/1.4 var(--font-mono);
+  white-space: nowrap;
+}
+
+.metricChange[data-available="true"] {
+  color: var(--ink-soft);
+}
+
+.periodNote {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: -7px 1px 0;
+}
+
+.panelLink {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  gap: 5px;
+  color: var(--ink-soft);
+  font-size: .75rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.panelLink:hover, .breakdown a:hover {
+  color: var(--orange-dark);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.analysisGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(290px, 1fr);
+  align-items: stretch;
+  gap: 14px;
+  min-width: 0;
+}
+
+.panel, .skeletonPanel {
+  min-width: 0;
+  padding: 0 16px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper-raised);
+}
+
+.panelHeader {
+  min-height: 52px;
+}
+
+.panelHeader h3, .empty h3 {
+  font-size: 1rem;
+}
+
+.panelHeader p {
+  margin: 0;
+  text-align: right;
+}
+
+.breakdown {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  text-align: left;
+}
+
+.breakdown th, .breakdown td {
+  border-top: 1px solid var(--line);
+  padding: 8px 0 8px 8px;
+  vertical-align: middle;
+}
+
+.breakdown tr > :first-child {
+  padding-inline-start: 0;
+}
+
+.breakdown :is(th, td):not(:first-child) {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.breakdown thead th {
+  padding-block: 7px;
+  color: var(--ink-faint);
+  font-size: .6875rem;
+  font-weight: 600;
+}
+
+.breakdown tbody th {
+  color: var(--ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.breakdown small {
+  display: block;
+  margin-top: 2px;
+  color: var(--ink-faint);
+  font-size: .6875rem;
+  font-weight: 400;
+}
+
+.share {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 2px;
+  color: var(--ink-faint);
+  font-size: .625rem;
+}
+
+.shareTrack {
+  width: 20px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--paper-deep);
+}
+
+.shareTrack > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--chart-token);
+}
+
+.coverage {
+  margin: 0;
+  font-size: .8125rem;
+}
+
+.coverage > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.coverage dt, .coverageNote, .panelEmpty, .empty p {
+  color: var(--ink-soft);
+}
+
+.coverage dd {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.coverageNote {
+  margin: 9px 0 0;
+  color: var(--ink-faint);
+  font-size: .75rem;
+  line-height: 1.5;
+}
+
+.panelEmpty, .empty p {
+  margin: 0;
+  font-size: .8125rem;
+}
+
+.empty {
+  display: grid;
+  gap: 8px;
+  padding-top: 18px;
+}
+
+.empty .actions {
+  margin-top: 12px;
+}
+
+.skeletonMetrics > i {
+  min-height: 75px;
+}
+
+.skeletonMetrics > i::before, .skeletonMetrics > i::after, .skeletonPanel::after {
+  content: "";
+  width: 70%;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--paper-deep);
+}
+
+.skeletonMetrics > i::after {
+  width: 45%;
+  height: 18px;
+}
+
+.skeletonPanel {
+  display: grid;
+  align-content: start;
+  padding-top: 22px;
+  min-height: 290px;
+}
+
+.skeletonPanel::after {
+  width: 36%;
+}
+
+@media (max-width: 870px) {
+  .analysisGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .heading h2 {
+    font-size: 1.375rem;
+  }
+  .actions {
+    gap: 8px;
+  }
+  .metrics, .skeletonMetrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .metrics > div:nth-child(3), .skeletonMetrics > i:nth-child(3) {
+    border-inline-start: 0;
+  }
+  .metrics > div:nth-child(n+3), .skeletonMetrics > i:nth-child(n+3) {
+    border-top: 1px solid var(--line);
+  }
+  .metrics > div, .skeletonMetrics > i, .panel {
+    padding-inline: 11px;
+  }
+  .metricValue {
+    font-size: 1.375rem;
+  }
+  .ranges button {
+    min-height: 39px;
+  }
+  .panelLink {
+    min-height: 30px;
+  }
+}
