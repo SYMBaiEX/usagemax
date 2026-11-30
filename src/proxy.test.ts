@@ -6,8 +6,10 @@ import { requestsMarkdown, requestsMachineReadable } from "./lib/markdown-negoti
 
 vi.mock("@workos-inc/authkit-nextjs", () => ({
   authkit: vi.fn().mockResolvedValue({ session: { user: null }, headers: new Headers() }),
-  handleAuthkitHeaders: (request: NextRequest, headers: Headers, options: { redirect: string }) =>
-    NextResponse.redirect(new URL(options.redirect, request.url), { headers, status: 307 }),
+  handleAuthkitHeaders: (request: NextRequest, headers: Headers, options?: { redirect: string }) =>
+    options ? NextResponse.redirect(new URL(options.redirect, request.url), { headers, status: 307 }) : NextResponse.next(),
+  partitionAuthkitHeaders: () => ({ requestHeaders: new Headers(), responseHeaders: new Headers() }),
+  applyResponseHeaders: (response: NextResponse) => response,
 }));
 
 describe("signed-out product redirects", () => {
@@ -59,6 +61,31 @@ describe("public markdown negotiation", () => {
   it("keeps generic fetch clients eligible for machine-readable recovery", () => {
     expect(requestsMachineReadable(request({ accept: "*/*" }))).toBe(true);
     expect(requestsMachineReadable(request({ accept: "text/html" }))).toBe(false);
+  });
+
+  it.each([
+    { mode: "prefetch", headers: new Headers({ rsc: "1", accept: "*/*", "next-router-prefetch": "1" }) },
+    { mode: "navigation", headers: new Headers({ rsc: "1", accept: "*/*" }) },
+    { mode: "an explicit markdown request from a bot", headers: new Headers({ rsc: "1", accept: "text/markdown", "user-agent": "GPTBot/1.0" }) },
+  ])("keeps the React Server Component route for $mode", async ({ headers }) => {
+    const response = await proxy(new NextRequest("https://usagemax.com/sample-builder?_rsc=fixture", { headers }));
+    expect(response.headers.get("x-middleware-rewrite")).toBeNull();
+    expect(response.headers.get("x-middleware-next")).toBe("1");
+  });
+
+  it("continues to route HTML, explicit markdown, and generic recovery requests", async () => {
+    const html = await proxy(new NextRequest("https://usagemax.com/sample-builder", { headers: { accept: "text/html" } }));
+    expect(html.headers.get("x-middleware-next")).toBe("1");
+    const markdown = await proxy(new NextRequest("https://usagemax.com/leaderboard", { headers: { accept: "text/markdown" } }));
+    expect(markdown.headers.get("x-middleware-rewrite")).toBe("https://usagemax.com/leaderboard.md");
+    const recovery = await proxy(new NextRequest("https://usagemax.com/missing/route", { headers: { accept: "*/*" } }));
+    expect(recovery.headers.get("x-middleware-rewrite")).toBe("https://usagemax.com/not-found.md");
+  });
+
+  it("keeps signed-out workspace navigation behind the auth gate", async () => {
+    const response = await proxy(new NextRequest("https://usagemax.com/workspace?tab=usage&_rsc=fixture", { headers: { rsc: "1", accept: "*/*" } }));
+    expect(response.status).toBe(307);
+    expect(new URL(response.headers.get("location")!).searchParams.get("returnTo")).toBe("/workspace?tab=usage");
   });
 });
 

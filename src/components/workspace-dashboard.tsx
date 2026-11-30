@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useQueries } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
@@ -12,6 +12,7 @@ import { WorkspaceUsageTrend } from "./workspace-usage-trend";
 import styles from "./workspace-dashboard.module.css";
 
 const ranges = [7, 30, 90] as const;
+const summaryQueries = { summary: { query: api.personal.summary, args: {} } };
 type Range = typeof ranges[number];
 type Dashboard = FunctionReturnType<typeof api.personal.dashboard>;
 type Period = Dashboard["current"];
@@ -166,7 +167,7 @@ function LoadingDashboard() {
 }
 
 function UnavailableDashboard() {
-  const { summary } = useQueries({ summary: { query: api.personal.summary, args: {} } }) as {
+  const { summary } = useQueries(summaryQueries) as {
     summary: PersonalSummary | Error | undefined;
   };
   const stats = summary instanceof Error ? undefined : summary?.stats;
@@ -195,7 +196,9 @@ export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canE
   const [range, setRange] = useState<Range | null>(null);
   const days = range ?? (defaultRange === "7d" ? 7 : defaultRange === "90d" ? 90 : 30);
   const endDay = useUtcDay();
-  const { dashboard: result } = useQueries({ dashboard: { query: api.personal.dashboard, args: { days, endDay } } }) as {
+  // Convex uses the request object's identity to track the subscription.
+  const dashboardQueries = useMemo(() => ({ dashboard: { query: api.personal.dashboard, args: { days, endDay } } }), [days, endDay]);
+  const { dashboard: result } = useQueries(dashboardQueries) as {
     dashboard: Dashboard | Error | undefined;
   };
   const unavailable = result instanceof Error;
