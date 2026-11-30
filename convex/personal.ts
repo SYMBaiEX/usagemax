@@ -1,13 +1,13 @@
 import { ConvexError, v } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { mutation, query, type QueryCtx } from "./_generated/server";
-import type { Id } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import {
   requireWorkspaceMembership,
   requireWorkspaceAccess,
   audit,
 } from "./account";
-import { cleanText, isValidHistoricalDay } from "./lib";
+import { cleanText, DAY_MS, dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME } from "./lib";
 import { productPolicy } from "./productPolicy";
 import { gatewayExportRange, gatewayReceiptExportPage } from "./gatewayReceipts";
 import { providerHistoryPage } from "./providerUsage";
@@ -167,6 +167,201 @@ export const summary = query({
       models: models.slice(0, 100),
       moreModels: models.length > 100,
       personal: !workspace.workosOrganizationId,
+    };
+  },
+});
+
+const dashboardDetailLimit = 3_000;
+const dashboardBreakdownLimit = 8;
+const dashboardNumber = v.union(v.number(), v.null());
+const dashboardUsage = v.object({
+  totalTokens: v.number(),
+  costMicros: dashboardNumber,
+  requests: v.number(),
+});
+const dashboardDay = v.object({
+  day: v.string(),
+  totalTokens: dashboardNumber,
+  costMicros: dashboardNumber,
+  requests: dashboardNumber,
+});
+const dashboardPeriod = dashboardUsage.extend({
+  startDay: v.string(),
+  endDay: v.string(),
+  activeDays: v.number(),
+  recordedDays: v.number(),
+  costTrackedDays: v.number(),
+  recordedRows: dashboardNumber,
+  costTrackedRows: dashboardNumber,
+  uncertainCostRows: dashboardNumber,
+  truncated: v.boolean(),
+});
+const dashboardModel = dashboardUsage.extend({ model: v.string(), provider: v.union(v.string(), v.null()) });
+const dashboardSource = dashboardUsage.extend({ source: v.string() });
+
+type DashboardUsage = typeof dashboardUsage.type;
+type DashboardPeriod = typeof dashboardPeriod.type;
+type DashboardDay = typeof dashboardDay.type;
+type UsageRow = Pick<Doc<"dailyUsage">, "costBasis" | "costMicros" | "totalTokens" | "requests">;
+
+function trackedUsage(row: UsageRow): DashboardUsage {
+  const { costBasis, costMicros, totalTokens, requests } = row;
+  return {
+    totalTokens,
+    costMicros: costMicros > 0 || (costBasis && costBasis !== "unknown") ? costMicros : null,
+    requests,
+  };
+}
+
+function emptyDashboardUsage(): DashboardUsage {
+  return { totalTokens: 0, costMicros: null, requests: 0 };
+}
+
+function addDashboardUsage(total: DashboardUsage, usage: DashboardUsage) {
+  total.totalTokens += usage.totalTokens;
+  total.requests += usage.requests;
+  if (usage.costMicros !== null) total.costMicros = (total.costMicros ?? 0) + usage.costMicros;
+}
+
+function rollupDashboardPeriod(
+  end: number,
+  days: number,
+  totals: Doc<"profileDailyTotals">[],
+  detail: Doc<"dailyUsage">[],
+) {
+  const start = end - (days - 1) * DAY_MS;
+  const detailCutoff = detail[dashboardDetailLimit]?.day;
+  const rows = detail.slice(0, dashboardDetailLimit);
+  const byDay = new Map(totals.map((row) => [row.day, row]));
+  const detailByDay = new Map<string, DashboardUsage>();
+  let costTrackedRows = 0;
+  let uncertainCostRows = 0;
+  for (const row of rows) {
+    const usage = trackedUsage(row);
+    const daily = detailByDay.get(row.day) ?? emptyDashboardUsage();
+    addDashboardUsage(daily, usage);
+    detailByDay.set(row.day, daily);
+    if (usage.costMicros !== null) {
+      costTrackedRows++;
+      if (!row.costBasis || row.costBasis === "unknown" || row.costBasis === "mixed") uncertainCostRows++;
+    }
+  }
+
+  const period: DashboardPeriod = {
+    ...emptyDashboardUsage(),
+    startDay: dayFromTimestamp(start),
+    endDay: dayFromTimestamp(end),
+    activeDays: 0,
+    recordedDays: 0,
+    costTrackedDays: 0,
+    recordedRows: null,
+    costTrackedRows: null,
+    uncertainCostRows: null,
+    truncated: false,
+  };
+  let completeEvidence = detailCutoff === undefined;
+  const trend: DashboardDay[] = [];
+  for (let offset = 0; offset < days; offset++) {
+    const day = dayFromTimestamp(start + offset * DAY_MS);
+    const total = byDay.get(day);
+    // The next unread row can only affect its own day and earlier days in the descending scan.
+    const completeDay = detailCutoff === undefined || day > detailCutoff;
+    const detailed = completeDay ? detailByDay.get(day) : undefined;
+    const usage = total ? trackedUsage(total) : detailed;
+    if (!total && !completeDay) period.truncated = true;
+    if (total && usage?.costMicros === null && detailed?.costMicros === 0) {
+      // Old daily rollups can lack basis even when the underlying rows report a zero.
+      usage.costMicros = 0;
+    }
+    trend.push(usage ? { day, ...usage } : { day, totalTokens: null, costMicros: null, requests: null });
+    if (!usage) continue;
+    addDashboardUsage(period, usage);
+    period.recordedDays++;
+    if (usage.costMicros !== null) period.costTrackedDays++;
+    if (usage.totalTokens > 0 || usage.requests > 0 || (usage.costMicros ?? 0) > 0) period.activeDays++;
+    if (total && (!detailed || total.totalTokens !== detailed.totalTokens || total.requests !== detailed.requests
+      || total.costMicros !== (detailed.costMicros ?? 0))) completeEvidence = false;
+  }
+  if (completeEvidence) {
+    period.recordedRows = rows.length;
+    period.costTrackedRows = costTrackedRows;
+    period.uncertainCostRows = uncertainCostRows;
+  }
+  return { period, trend, rows };
+}
+
+function dashboardBreakdowns(rows: Doc<"dailyUsage">[]) {
+  const models = new Map<string, typeof dashboardModel.type>();
+  const sources = new Map<string, typeof dashboardSource.type>();
+  for (const row of rows) {
+    const model = models.get(row.model) ?? { model: row.model, provider: row.provider, ...emptyDashboardUsage() };
+    if (model.provider !== row.provider) model.provider = null;
+    const source = sources.get(row.source) ?? { source: row.source, ...emptyDashboardUsage() };
+    const usage = trackedUsage(row);
+    addDashboardUsage(model, usage);
+    addDashboardUsage(source, usage);
+    models.set(row.model, model);
+    sources.set(row.source, source);
+  }
+  const rank = <Value extends DashboardUsage>(groups: Map<string, Value>) => [...groups]
+    .sort(([leftKey, left], [rightKey, right]) => right.totalTokens - left.totalTokens || leftKey.localeCompare(rightKey))
+    .slice(0, dashboardBreakdownLimit)
+    .map(([, value]) => value);
+  return { models: rank(models), sources: rank(sources), modelCount: models.size, sourceCount: sources.size };
+}
+
+export const dashboard = query({
+  args: { days: v.union(v.literal(7), v.literal(30), v.literal(90)), endDay: v.string() },
+  returns: v.object({
+    current: dashboardPeriod,
+    previous: dashboardPeriod,
+    trend: v.array(dashboardDay),
+    models: v.array(dashboardModel),
+    sources: v.array(dashboardSource),
+    modelCount: v.number(),
+    sourceCount: v.number(),
+    breakdownTruncated: v.boolean(),
+    collection: v.object({
+      deviceCount: v.number(),
+      firstDay: v.union(v.string(), v.null()),
+      lastDay: v.union(v.string(), v.null()),
+    }),
+  }),
+  handler: async (ctx, { days, endDay }) => {
+    const { profile } = await requireWorkspaceAccess(ctx, "finance:read");
+    const end = Date.parse(`${endDay}T00:00:00.000Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(endDay) || !Number.isFinite(end) || end < MIN_EVENT_TIME || dayFromTimestamp(end) !== endDay) {
+      throw new ConvexError("INVALID_RANGE");
+    }
+    const startDay = dayFromTimestamp(end - (days - 1) * DAY_MS);
+    const comparisonEnd = end - days * DAY_MS;
+    const comparisonEndDay = dayFromTimestamp(comparisonEnd);
+    const comparisonStartDay = dayFromTimestamp(comparisonEnd - (days - 1) * DAY_MS);
+    const detailFor = (start: string, through: string) => ctx.db
+      .query("dailyUsage")
+      .withIndex("by_profileId_and_day", (q) => q.eq("profileId", profile._id).gte("day", start).lte("day", through))
+      .order("desc")
+      .take(dashboardDetailLimit + 1);
+    const [totals, currentRows, previousRows, stats] = await Promise.all([
+      ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", (q) =>
+        q.eq("profileId", profile._id).gte("day", comparisonStartDay).lte("day", endDay)).take(days * 2),
+      detailFor(startDay, endDay),
+      detailFor(comparisonStartDay, comparisonEndDay),
+      ctx.db.query("profileStats").withIndex("by_profileId", (q) => q.eq("profileId", profile._id)).unique(),
+    ]);
+    const current = rollupDashboardPeriod(end, days, totals.filter((row) => row.day >= startDay), currentRows);
+    const previous = rollupDashboardPeriod(comparisonEnd, days, totals.filter((row) => row.day < startDay), previousRows);
+    return {
+      current: current.period,
+      previous: previous.period,
+      trend: current.trend,
+      ...dashboardBreakdowns(current.rows),
+      breakdownTruncated: current.period.recordedRows === null,
+      collection: {
+        deviceCount: stats?.deviceCount ?? 0,
+        firstDay: stats?.firstDay ?? null,
+        lastDay: stats?.lastDay ?? null,
+      },
     };
   },
 });

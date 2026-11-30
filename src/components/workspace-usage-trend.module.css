@@ -1,0 +1,243 @@
+.timeline {
+  min-width: 0;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 18px;
+  min-height: 32px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-inset);
+  color: var(--ink-soft);
+  font-size: .75rem;
+}
+
+.readout time,
+.readout strong {
+  color: var(--ink);
+  font-weight: 640;
+}
+
+.readout time span {
+  color: var(--ink-soft);
+  font-size: .6875rem;
+  font-weight: 500;
+}
+
+.readout > span {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.tokenKey,
+.spendKey {
+  width: 7px;
+  height: 7px;
+  align-self: center;
+  background: var(--chart-token);
+}
+
+.spendKey {
+  height: 2px;
+  border-radius: 1px;
+  background: var(--chart-cost);
+}
+
+.chart {
+  --axis-width: 4rem;
+  --tokens-height: 76px;
+  --spend-height: 61px;
+  --track-gap: 27px;
+  position: relative;
+  margin-top: 23px;
+}
+
+@media (min-width: 1024px) {
+  .chart {
+    --tokens-height: 109px;
+    --spend-height: 87px;
+  }
+}
+
+.tracks {
+  display: grid;
+  grid-template-columns: var(--axis-width) minmax(0, 1fr);
+  grid-template-rows: var(--tokens-height) var(--spend-height);
+  row-gap: var(--track-gap);
+}
+
+.trackAxis {
+  position: relative;
+  color: var(--chart-axis);
+  font-size: .6875rem;
+}
+
+.trackAxis strong {
+  position: absolute;
+  top: -18px;
+  color: var(--ink);
+  font-size: .6875rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.axisTop,
+.axisMiddle,
+.axisBottom {
+  position: absolute;
+  right: 7px;
+  white-space: nowrap;
+}
+
+.axisTop { top: 0; }
+.axisMiddle { top: 50%; transform: translateY(-50%); }
+.axisBottom { bottom: -3px; }
+
+.track {
+  position: relative;
+  border-block: 1px solid var(--line);
+}
+
+.track::before {
+  position: absolute;
+  inset: 50% 0 auto;
+  border-top: 1px solid var(--line);
+  content: "";
+}
+
+.tokens {
+  display: grid;
+  grid-template-columns: repeat(var(--days), minmax(0, 1fr));
+}
+
+.tokenColumn {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  min-width: 0;
+}
+
+.tokenColumn i {
+  width: clamp(1px, 68%, 30px);
+  min-height: 1px;
+  border-radius: 1px 1px 0 0;
+  background: var(--chart-token);
+  opacity: .84;
+}
+
+.spend svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.spend path {
+  stroke: var(--chart-cost);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.spendDot {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  transform: translate(-50%, 50%);
+  border-radius: 50%;
+  background: var(--chart-cost);
+}
+
+.spendDot[data-dense] { display: none; }
+
+.noSpend {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 0 6px;
+  background: var(--surface-card);
+  color: var(--ink-soft);
+  font-size: .6875rem;
+  white-space: nowrap;
+}
+
+.interaction {
+  position: absolute;
+  inset: 0 0 auto var(--axis-width);
+  height: calc(var(--tokens-height) + var(--track-gap) + var(--spend-height));
+}
+
+.interaction:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+.selection {
+  position: absolute;
+  z-index: 1;
+  inset-block: 0;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--line-strong);
+  pointer-events: none;
+}
+
+.selection::before {
+  position: absolute;
+  inset: -2px -2px auto;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  content: "";
+}
+
+.interaction input {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+
+.dates {
+  position: relative;
+  height: 21px;
+  margin: 5px 0 0 var(--axis-width);
+  color: var(--chart-axis);
+  font-size: .6875rem;
+}
+
+.dates span { position: absolute; white-space: nowrap; }
+.firstDate { left: 0; }
+.centerDate { transform: translateX(-50%); }
+.lastDate { right: 0; }
+
+.instructions {
+  margin: 2px 0 0;
+  color: var(--ink-soft);
+  font-size: .6875rem;
+  line-height: 1.4;
+}
+
+@media (max-width: 480px) {
+  .readout { column-gap: 12px; }
+  .readout time { flex-basis: 100%; }
+}

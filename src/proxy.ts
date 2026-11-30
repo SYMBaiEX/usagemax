@@ -2,7 +2,7 @@ import { applyResponseHeaders, authkit, handleAuthkitHeaders, partitionAuthkitHe
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import type { AuthSearch } from "@/lib/auth-flow";
-import { accountRoute, gatewayRoute, readWorkspaceTab, signInHref, workspaceHref } from "@/lib/product-navigation";
+import { accountRoute, gatewayRoute, signInHref, workspaceRoute } from "@/lib/product-navigation";
 import { agentHomepage } from "@/lib/agent-index";
 import { requestsMachineReadable, requestsMarkdown } from "@/lib/markdown-negotiation";
 
@@ -182,7 +182,7 @@ export default async function proxy(request: NextRequest) {
   const { pathname, searchParams } = request.nextUrl;
   if (!session.user && (pathname === "/account" || pathname === "/workspace" || pathname === "/workspace/gateway")) {
     const search: AuthSearch = Object.fromEntries(
-      ["setup", "next", "billing", "tab", "projectId", "requestId"].map((name) => {
+      ["setup", "next", "billing", "tab", "projectId", "requestId", "from", "through", "model", "source", "section"].map((name) => {
         const values = searchParams.getAll(name);
         return [name, values.length === 1 ? values[0] : values];
       }),
@@ -191,7 +191,7 @@ export default async function proxy(request: NextRequest) {
       ? accountRoute(search).href
       : pathname === "/workspace/gateway"
         ? gatewayRoute(search).href
-        : workspaceHref(readWorkspaceTab(search.tab));
+        : workspaceRoute(search).href;
     return handleAuthkitHeaders(request, headers, { redirect: signInHref(destination) });
   }
 

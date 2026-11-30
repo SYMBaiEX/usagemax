@@ -4,8 +4,8 @@
 /* eslint-disable @next/next/no-html-link-for-pages */
 
 import Link from "next/link";
-import { accountOnboardingHref, connectComputerHref, connectTelemetryHref, gatewayHref, signInHref, workspaceHref, type WorkspaceTab } from "@/lib/product-navigation";
-import { createContext, useContext, useDeferredValue, useEffect, useRef, useState } from "react";
+import { accountOnboardingHref, connectComputerHref, connectTelemetryHref, gatewayHref, signInHref, workspaceHref, workspaceUsageHref, type WorkspaceTab, type WorkspaceUsageFilters } from "@/lib/product-navigation";
+import { createContext, useContext, useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Authenticated,
@@ -20,8 +20,11 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
-import { DAY_MS, dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trailingDayCutoff } from "../../convex/lib";
+import { dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trailingDayCutoff } from "../../convex/lib";
 import { AuthNavigation } from "./auth-navigation";
+import { useUtcDay } from "./use-utc-day";
+import { WorkspaceDashboard } from "./workspace-dashboard";
+import { getWorkspaceNavigation, WorkspaceNavigation } from "./workspace-navigation";
 import styles from "./workspace.module.css";
 
 type Overview = FunctionReturnType<typeof api.workspaces.overview>;
@@ -225,55 +228,76 @@ function More({ status, load }: { status: string; load: (n: number) => void }) {
 function Table({
   headings,
   children,
-  label = "Scrollable data table",
+  label,
 }: {
   headings: string[];
   children: ReactNode;
-  label?: string;
+  label: string;
 }) {
+  const scroll = useRef<HTMLDivElement>(null);
+  const hintId = useId();
+  const [overflowing, setOverflowing] = useState(false);
+
+  useEffect(() => {
+    const region = scroll.current;
+    const table = region?.firstElementChild;
+    if (!region || !table) return;
+    const observer = new ResizeObserver(() => {
+      setOverflowing(region.clientWidth > 0 && region.scrollWidth > region.clientWidth);
+    });
+    observer.observe(region);
+    observer.observe(table);
+    return () => observer.disconnect();
+  }, []);
+
   return (
-    <div
-      className={styles.scroll}
-      tabIndex={0}
-      role="region"
-      aria-label={label}
-    >
-      <table className={styles.table}>
-        <thead>
-          <tr>
-            {headings.map((h) => (
-              <th scope="col" key={h}>
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>{children}</tbody>
-      </table>
+    <div className={styles.tableFrame}>
+      {overflowing && <p id={hintId} className={styles.scrollHint}>Scroll for more columns</p>}
+      <div
+        className={styles.scroll}
+        ref={scroll}
+        tabIndex={overflowing ? 0 : undefined}
+        role="region"
+        aria-label={label}
+        aria-describedby={overflowing ? hintId : undefined}
+      >
+        <table className={styles.table}>
+          <thead>
+            <tr>
+              {headings.map((h) => (
+                <th scope="col" key={h}>
+                  {h}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>{children}</tbody>
+        </table>
+      </div>
     </div>
   );
 }
 
-type WorkspaceSelection = { tab?: WorkspaceTab; billingStatus?: string };
+type WorkspaceSelection = { tab?: WorkspaceTab; billingStatus?: string; usageFilters?: WorkspaceUsageFilters };
 
-export function WorkspaceView({ tab = "Overview", billingStatus }: WorkspaceSelection) {
+export function WorkspaceView({ tab = "Overview", billingStatus, usageFilters }: WorkspaceSelection) {
   return (
-    <div className={`shell ${styles.workspace}`}>
+    <div className={`shell ${styles.workspace} ${styles.appWorkspace}`}>
       <AuthLoading>
         <LoadingState label="Opening your workspace…" />
       </AuthLoading>
       <Unauthenticated>
-        <AuthNavigation href={signInHref(workspaceHref(tab))} className="button button-primary">
+        <AuthNavigation href={signInHref(usageFilters ? workspaceUsageHref(usageFilters) : workspaceHref(tab))} className="button button-primary">
           Sign in
         </AuthNavigation>
       </Unauthenticated>
       <Authenticated>
-        <WorkspaceGate tab={tab} billingStatus={billingStatus} />
+        <WorkspaceGate tab={tab} billingStatus={billingStatus} usageFilters={usageFilters} />
       </Authenticated>
     </div>
   );
 }
-function WorkspaceGate({ tab = "Overview", billingStatus }: WorkspaceSelection) {
+function WorkspaceGate({ tab = "Overview", billingStatus, usageFilters }: WorkspaceSelection) {
   const account = useQuery(api.account.current, {});
   const bootstrap = useMutation(api.workspaces.bootstrap);
   const [error, setError] = useState("");
@@ -294,8 +318,9 @@ function WorkspaceGate({ tab = "Overview", billingStatus }: WorkspaceSelection) 
         <span />
       </div>
     );
+  const destination = usageFilters ? workspaceUsageHref(usageFilters) : workspaceHref(tab);
   if (account === null)
-    return <p role="alert">Workspace access could not be confirmed. <Link href={accountOnboardingHref(workspaceHref(tab))}>Open your account</Link></p>;
+    return <p role="alert">Workspace access could not be confirmed. <Link href={accountOnboardingHref(destination)}>Open your account</Link></p>;
   if (!account.profile)
     return (
       <Panel title="Your private workspace">
@@ -303,14 +328,14 @@ function WorkspaceGate({ tab = "Overview", billingStatus }: WorkspaceSelection) 
           Choose a profile handle to start. Your history and devices remain
           free.
         </p>
-        <Link className="button button-primary" href={accountOnboardingHref(workspaceHref(tab))}>
+        <Link className="button button-primary" href={accountOnboardingHref(destination)}>
           Set up your account
         </Link>
       </Panel>
     );
-  return <Workspace tab={tab} billingStatus={billingStatus} />;
+  return <Workspace tab={tab} billingStatus={billingStatus} usageFilters={usageFilters} />;
 }
-export function Workspace({ tab = "Overview", billingStatus }: WorkspaceSelection) {
+export function Workspace({ tab = "Overview", billingStatus, usageFilters }: WorkspaceSelection) {
   const preferences = useQuery(api.personal.preferences, {});
   const overview = useQuery(api.workspaces.overview, {});
   const workspaces = useQuery(api.workspaces.list, {});
@@ -357,34 +382,18 @@ export function Workspace({ tab = "Overview", billingStatus }: WorkspaceSelectio
     .slice(0, 2)
     .map((part) => part[0]?.toUpperCase())
     .join("") || "U";
-  const tabs: WorkspaceTab[] = [
-    "Overview",
-    cap["finance:read"] && "Usage",
-    cap["finance:read"] && "Activity",
-    "Teams",
-    cap["finance:read"] && "Ledger",
-    cap["finance:read"] && "Budgets",
-    cap["finance:read"] && "Savings",
-    overview.policy.enterprise && cap["integrations:manage"] && "Connections",
-    cap["billing:read"] && "Billing",
-    "Settings",
-  ].filter((item): item is WorkspaceTab => Boolean(item));
-  const selected = tabs.includes(tab) ? tab : "Overview";
+  const navigation = getWorkspaceNavigation(overview);
+  const selected = navigation.tabs.includes(tab) ? tab : "Overview";
   return (
     <Timezone.Provider value={preferences?.timezone ?? "UTC"}>
       <Operations.Provider value={{ run, busy }}>
-        <header className={styles.header}>
+        <header className={`${styles.header} ${styles.appHeader}`}>
           <div className={styles.headerCopy}>
-            <div className={styles.headerKicker}>
-              <span className={styles.statusDot} aria-hidden="true" />
-              <span>Workspace</span>
-              <span className={styles.headerSlash}>/</span>
-              <span>{tierLabel}</span>
-            </div>
             <div className={styles.titleLine}>
               <span className={styles.workspaceAvatar} aria-hidden="true">{initials}</span>
               <div>
                 <h1>{overview.workspace.name}</h1>
+                <p>{overview.workspace.organizationId ? "Company workspace" : "Personal workspace"} · {tierLabel}</p>
               </div>
             </div>
           </div>
@@ -402,7 +411,7 @@ export function Workspace({ tab = "Overview", billingStatus }: WorkspaceSelectio
                         await selectPersonal({ personal: id === "personal" });
                         if (id !== "personal")
                           await switchToOrganization(id, {
-                            returnTo: workspaceHref(selected),
+                            returnTo: usageFilters ? workspaceUsageHref(usageFilters) : workspaceHref(selected),
                           });
                       }, "Workspace switched.");
                   }}
@@ -417,14 +426,6 @@ export function Workspace({ tab = "Overview", billingStatus }: WorkspaceSelectio
                     ))}
                 </select>
               </label>
-            )}
-            <Link className="button button-outline" href="/account">
-              Profile & devices
-            </Link>
-            {(cap["finance:read"] || cap["collectors:manage"]) && (
-              <Link className="button button-outline" href="/workspace/gateway">
-                Inference gateway
-              </Link>
             )}
             {cap["workspace:manage"] && (
               <button
@@ -464,257 +465,119 @@ export function Workspace({ tab = "Overview", billingStatus }: WorkspaceSelectio
             </Form>
           </Panel>
         )}
-        <div className={styles.navigationBlock}>
-          <div className={styles.navigationLabel}>
-            <span>Workspace view</span>
-          </div>
-          <nav className={styles.tabs} aria-label="Workspace sections">
-            {tabs.map((item) => (
-              <Link
-                key={item}
-                href={workspaceHref(item)}
-                scroll={false}
-                onClick={() => setMessage("")}
-                aria-current={selected === item ? "page" : undefined}
+        <div className={styles.appLayout}>
+          <WorkspaceNavigation {...navigation} selected={selected} onNavigate={() => setMessage("")} />
+          <div className={styles.appContent}>
+            {tab !== selected && (
+              <p className={styles.notice} role="status">
+                {tab} is unavailable for your current workspace plan or role.
+                {tab === "Connections" && <> <Link href="/enterprise">Explore enterprise connections</Link>.</>}
+              </p>
+            )}
+            {message && (
+              <p
+                className={styles.notice}
+                data-error={error}
+                role={error ? "alert" : "status"}
               >
-                {item}
-              </Link>
-            ))}
-          </nav>
-        </div>
-        {tab !== selected && (
-          <p className={styles.notice} role="status">
-            {tab} is unavailable for your current workspace plan or role.
-            {tab === "Connections" && <> <Link href="/enterprise">Explore enterprise connections</Link>.</>}
-          </p>
-        )}
-        {message && (
-          <p
-            className={styles.notice}
-            data-error={error}
-            role={error ? "alert" : "status"}
-          >
-            {message}
-          </p>
-        )}
-        <div
-          className={styles.body}
-          key={`${overview.workspace.id}:${selected}`}
-        >
-          {selected === "Usage" && <Usage canExport={cap["data:export"]} />}
-          {selected === "Overview" && (
-            <WorkspaceOverview overview={overview} />
-          )}
-          {selected === "Activity" && <Activity />}
-          {selected === "Teams" && <Teams overview={overview} />}
-          {selected === "Ledger" && <Ledger overview={overview} />}
-          {selected === "Budgets" && (
-            <Budgets editable={cap["finance:manage"]} />
-          )}
-          {selected === "Savings" && (
-            <Savings editable={cap["finance:manage"]} />
-          )}
-          {selected === "Connections" && <Connections />}
-          {selected === "Billing" && <Billing overview={overview} status={billingStatus} />}
-          {selected === "Settings" && <Settings overview={overview} />}
+                {message}
+              </p>
+            )}
+            <div
+              className={styles.body}
+              key={`${overview.workspace.id}:${selected}:${usageFilters ? workspaceUsageHref(usageFilters) : ""}`}
+            >
+              {selected === "Usage" && <Usage canExport={cap["data:export"]} initialFilters={usageFilters} />}
+              {selected === "Overview" && (
+                cap["finance:read"] ? (
+                  <>
+                    <WorkspaceDashboard
+                      defaultRange={preferences?.defaultRange}
+                      retentionDays={overview.workspace.retentionDays}
+                      personal={!overview.workspace.organizationId}
+                      canExport={cap["data:export"]}
+                    />
+                    <WorkspaceRecentActivity />
+                  </>
+                ) : (
+                  <Panel title="Workspace overview">
+                    <p className={styles.hint}>Usage and spend require a role with finance read access.</p>
+                    <div className={styles.toolbar}>
+                      <Link className="button button-outline" href={workspaceHref("Teams")}>View teams</Link>
+                      <Link className="button button-outline" href={workspaceHref("Settings")}>Preferences</Link>
+                    </div>
+                  </Panel>
+                )
+              )}
+              {selected === "Activity" && <Activity />}
+              {selected === "Teams" && <Teams overview={overview} />}
+              {selected === "Ledger" && <Ledger overview={overview} />}
+              {selected === "Budgets" && (
+                <Budgets editable={cap["finance:manage"]} />
+              )}
+              {selected === "Savings" && (
+                <Savings editable={cap["finance:manage"]} />
+              )}
+              {selected === "Connections" && <Connections />}
+              {selected === "Billing" && <Billing overview={overview} status={billingStatus} />}
+              {selected === "Settings" && <Settings overview={overview} />}
+            </div>
+          </div>
         </div>
       </Operations.Provider>
     </Timezone.Provider>
   );
 }
 
-function WorkspaceOverview({ overview }: { overview: Overview }) {
-  const canReadUsage = overview.capabilities["finance:read"];
-  const summary = useQuery(
-    api.personal.summary,
-    canReadUsage ? {} : "skip",
-  );
-  const agents = usePaginatedQuery(
-    api.activity.agents,
-    canReadUsage ? {} : "skip",
-    { initialNumItems: 4 },
-  );
-  const [since] = useState(() => Date.now() - 7 * 86400000);
-  const outcomes = usePaginatedQuery(
-    api.activity.outcomes,
-    canReadUsage ? { startAt: since } : "skip",
-    { initialNumItems: 4 },
-  );
+function WorkspaceRecentActivity() {
+  const agents = usePaginatedQuery(api.activity.agents, {}, { initialNumItems: 4 });
+  const [since] = useState(() => Date.now() - 7 * 86_400_000);
+  const outcomes = usePaginatedQuery(api.activity.outcomes, { startAt: since }, { initialNumItems: 4 });
   const dateTime = useDateTime();
-  const activeWorkspace = overview.workspace.organizationId
-    ? "Company workspace"
-    : "Personal workspace";
-  const plan = overview.policy.enterprise
-    ? "Enterprise"
-    : overview.policy.tier === "team" ? "Team operations" : "Free workspace";
+  const loading = agents.status === "LoadingFirstPage" || outcomes.status === "LoadingFirstPage";
   return (
-    <>
-      {canReadUsage && (
-        <div className={styles.stats} role="group" aria-label="Your usage summary">
+    <Panel title="Recent telemetry" action={<Link className={styles.textButton} href={workspaceHref("Activity")}>View activity</Link>}>
+      {loading ? <LoadingState label="Loading recent telemetry…" /> : agents.results.length || outcomes.results.length ? (
+        <div className={styles.activityGrid}>
           <div>
-            <span>Lifetime tokens</span>
-            <strong>
-              {summary ? numeric.format(summary.stats?.totalTokens ?? 0) : "—"}
-            </strong>
-          </div>
-          <div>
-            <span>Tracked cost · not an invoice</span>
-            <strong>
-              {summary ? money(summary.stats?.totalCostMicros) : "—"}
-            </strong>
-          </div>
-          <div>
-            <span>Active days</span>
-            <strong>{summary ? summary.stats?.activeDays ?? 0 : "—"}</strong>
-          </div>
-          <div>
-            <span>Connected devices</span>
-            <strong>{summary ? summary.stats?.deviceCount ?? 0 : "—"}</strong>
-          </div>
-        </div>
-      )}
-      {summary && !summary.stats?.totalTokens && (
-        <Panel title="Bring in your first usage">
-          <div className={styles.quickActions}>
-            <Link className="button button-primary" href={connectComputerHref}>Link a computer</Link>
-            <Link className="button button-outline" href={connectTelemetryHref}>Connect an integration</Link>
-            <Link className="button button-outline" href="/workspace/gateway">Set up gateway reporting</Link>
-          </div>
-        </Panel>
-      )}
-      {canReadUsage && !summary && (
-        <LoadingState label="Loading your usage summary…" />
-      )}
-      <div className={styles.split}>
-        <Panel title="Workspace status" eyebrow="OVERVIEW">
-          <div className={styles.workspaceStatus}>
-            <div>
-              <span>Workspace type</span>
-              <strong>{activeWorkspace}</strong>
-            </div>
-            <div>
-              <span>Plan</span>
-              <strong>{plan}</strong>
-            </div>
-            <div>
-              <span>Detailed data retention</span>
-              <strong>{overview.workspace.retentionDays} days</strong>
-            </div>
-          </div>
-          <p className={styles.hint}>
-            Workspace status and retention settings apply to this selected
-            workspace. Usage totals remain separate from provider invoices.
-          </p>
-        </Panel>
-        <Panel title="Quick navigation" eyebrow="SHORTCUTS">
-          <div className={styles.quickActions}>
-            {canReadUsage && (
-              <>
-                <Link className="button button-outline" href={workspaceHref("Usage")}>
-                  Usage reports
-                </Link>
-                <Link className="button button-outline" href={`${workspaceHref("Usage")}#provider-usage`}>
-                  Provider usage
-                </Link>
-              </>
-            )}
-            <Link className="button button-outline" href={workspaceHref("Teams")}>
-              {canReadUsage || overview.capabilities["members:manage"]
-                ? "Teams & projects"
-                : "Your teams"}
-            </Link>
-            {overview.capabilities["finance:read"] && (
-              <Link className="button button-outline" href={workspaceHref("Ledger")}>
-                Cost ledger
-              </Link>
-            )}
-            {overview.capabilities["finance:read"] &&
-              overview.capabilities["finance:manage"] && (
-              <Link className="button button-outline" href={workspaceHref("Budgets")}>
-                Budget controls
-              </Link>
-            )}
-            <Link className="button button-outline" href={workspaceHref("Settings")}>
-              Workspace settings
-            </Link>
-          </div>
-        </Panel>
-      </div>
-      {canReadUsage && (
-        <div className={styles.split}>
-          <Panel
-            title="Recent agents"
-            eyebrow="TELEMETRY"
-            action={
-              <Link className={styles.textButton} href={workspaceHref("Activity")}>
-                View activity
-              </Link>
-            }
-          >
-            {agents.status === "LoadingFirstPage" ? (
-              <LoadingState label="Loading recent agent activity…" />
-            ) : agents.results.length ? (
-              <div className={styles.recentList}>
+            <h3>Agents</h3>
+            {agents.results.length ? (
+              <ul className={styles.recentList}>
                 {agents.results.slice(0, 4).map((agent) => (
-                  <div className={styles.recentRow} key={agent._id}>
-                    <span className={styles.recentMark} aria-hidden="true" />
+                  <li className={styles.recentRow} key={agent._id}>
                     <span className={styles.recentCopy}>
                       <strong>{agent.name}</strong>
                       <small>{agent.task || agent.externalId} · {agent.state}</small>
                     </span>
-                    <time>{dateTime(agent.updatedAt)}</time>
-                  </div>
+                    <time dateTime={new Date(agent.updatedAt).toISOString()}>{dateTime(agent.updatedAt)}</time>
+                  </li>
                 ))}
-              </div>
-            ) : (
-              <Empty>
-                Connect a telemetry source to see live agent activity.{" "}
-                <a href="https://docs.usagemax.com/telemetry#set-up-agent-and-outcome-tracking">Set up telemetry</a>.
-              </Empty>
-            )}
-          </Panel>
-          <Panel title="Recent outcomes" eyebrow="LAST 7 DAYS">
-            {outcomes.status === "LoadingFirstPage" ? (
-              <LoadingState label="Loading recent outcomes…" />
-            ) : outcomes.results.length ? (
-              <div className={styles.recentList}>
+              </ul>
+            ) : <p className={styles.hint}>No agent activity reported.</p>}
+          </div>
+          <div>
+            <h3>Outcomes in the last 7 days</h3>
+            {outcomes.results.length ? (
+              <ul className={styles.recentList}>
                 {outcomes.results.slice(0, 4).map((row) => (
-                  <div className={styles.recentRow} key={row._id}>
-                    <span className={styles.recentMark} aria-hidden="true" />
+                  <li className={styles.recentRow} key={row._id}>
                     <span className={styles.recentCopy}>
                       <strong>{row.outcome}</strong>
                       <small>{row.logicalRequestId}</small>
                     </span>
-                    <time>{dateTime(row.occurredAt)}</time>
-                  </div>
+                    <time dateTime={new Date(row.occurredAt).toISOString()}>{dateTime(row.occurredAt)}</time>
+                  </li>
                 ))}
-              </div>
-            ) : (
-              <Empty>
-                Send outcome events to see results here.{" "}
-                <a href="https://docs.usagemax.com/telemetry#set-up-agent-and-outcome-tracking">See outcome events</a>.
-              </Empty>
-            )}
-          </Panel>
-        </div>
-      )}
-      {!canReadUsage && (
-        <Panel title="Workspace overview" eyebrow="GETTING STARTED">
-          <p className={styles.hint}>
-            You can view your teams and workspace preferences. Usage and
-            financial summaries are available to roles with finance read access.
-          </p>
-          <div className={styles.quickActions}>
-            <Link className="button button-outline" href={workspaceHref("Teams")}>
-              View teams
-            </Link>
-            <Link className="button button-outline" href={workspaceHref("Settings")}>
-              Preferences
-            </Link>
+              </ul>
+            ) : <p className={styles.hint}>No recent outcomes reported.</p>}
           </div>
-        </Panel>
+        </div>
+      ) : (
+        <p className={styles.hint}>
+          <a href="https://docs.usagemax.com/telemetry#set-up-agent-and-outcome-tracking">Set up telemetry</a> to see agent states and request outcomes here.
+        </p>
       )}
-    </>
+    </Panel>
   );
 }
 
@@ -784,10 +647,10 @@ function Billing({ overview, status }: { overview: Overview; status?: string }) 
   );
 }
 
-function Usage({ canExport }: { canExport: boolean }) {
+function Usage({ canExport, initialFilters }: { canExport: boolean; initialFilters?: WorkspaceUsageFilters }) {
   const preferences = useQuery(api.personal.preferences, {});
   if (!preferences) return <LoadingState label="Loading preferences…" />;
-  return <UsageHistory defaultRange={preferences.defaultRange} canExport={canExport} />;
+  return <UsageHistory defaultRange={preferences.defaultRange} canExport={canExport} initialFilters={initialFilters} />;
 }
 
 const providerReportLabels = {
@@ -883,33 +746,20 @@ function ProviderUsage({ from, through, validRange, canExport }: { from: string;
 function UsageHistory({
   defaultRange,
   canExport,
+  initialFilters,
 }: {
   canExport: boolean;
   defaultRange: "7d" | "30d" | "90d" | "all";
+  initialFilters?: WorkspaceUsageFilters;
 }) {
   const summary = useQuery(api.personal.summary, {});
-  const [today, setToday] = useState(() => dayFromTimestamp(Date.now()));
+  const today = useUtcDay();
   const defaultStart = defaultRange === "all" ? firstSupportedDay : trailingDayCutoff(Date.parse(today), Number.parseInt(defaultRange, 10));
-  const [start, setStart] = useState(defaultStart);
-  const [end, setEnd] = useState(today);
-  useEffect(() => {
-    let midnight: number;
-    function refreshDay() {
-      window.clearTimeout(midnight);
-      const now = Date.now();
-      setToday(dayFromTimestamp(now));
-      midnight = window.setTimeout(refreshDay, DAY_MS - (now % DAY_MS));
-    }
-    refreshDay();
-    window.addEventListener("focus", refreshDay);
-    return () => {
-      window.clearTimeout(midnight);
-      window.removeEventListener("focus", refreshDay);
-    };
-  }, []);
-  const [modelInput, setModel] = useState("");
+  const [start, setStart] = useState(initialFilters?.from ?? defaultStart);
+  const [end, setEnd] = useState(initialFilters?.through ?? today);
+  const [modelInput, setModel] = useState(initialFilters?.model ?? "");
   const model = useDeferredValue(modelInput.trim());
-  const [source, setSource] = useState("");
+  const [source, setSource] = useState(initialFilters?.source ?? "");
   const validRange = isValidHistoricalDay(start) && isValidHistoricalDay(end) && start <= end && end <= today;
   const updating = model !== modelInput.trim();
   const rows = usePaginatedQuery(
@@ -1133,6 +983,7 @@ function Activity() {
           parent ID; these counts are not added to lifetime totals.
         </p>
         <Table
+          label="Agent activity"
           headings={[
             "Agent",
             "Parent",
@@ -1169,7 +1020,7 @@ function Activity() {
         <More status={agents.status} load={agents.loadMore} />
       </Panel>
       <Panel title="Outcomes · last 30 days" eyebrow="SIGNALS">
-        <Table headings={["Request", "Outcome", "Observed"]}>
+        <Table label="Request outcomes" headings={["Request", "Outcome", "Observed"]}>
           {outcomes.results.map((row) => (
             <tr key={row._id}>
               <td>{row.logicalRequestId}</td>
@@ -1436,7 +1287,7 @@ export function Teams({ overview }: { overview: Overview }) {
           {members.status === "LoadingFirstPage" ? (
             <LoadingState label="Loading workspace members…" />
           ) : members.results.length ? (
-          <Table headings={["Member", "Role", "Status", "Access"]}>
+          <Table label="Workspace members" headings={["Member", "Role", "Status", "Access"]}>
             {members.results.map((m) => (
               <tr key={m.id}>
                 <td>
@@ -1688,7 +1539,7 @@ function TeamMembers({
       {rows.status === "LoadingFirstPage" ? (
         <LoadingState label="Loading team members…" />
       ) : rows.results.length ? (
-      <Table headings={["Name", "Team role", "Joined", ""]}>
+      <Table label={`${team?.name ?? "Team"} members`} headings={["Name", "Team role", "Joined", ""]}>
         {rows.results.map((row) => (
           <tr key={row._id}>
             <td>{row.name}</td>
@@ -1824,6 +1675,7 @@ export function Ledger({ overview }: { overview: Overview }) {
           ))}
         </div>
         <Table
+          label="Ledger entries"
           headings={[
             "Date",
             "Provider / account",
@@ -2130,7 +1982,7 @@ function Savings({ editable }: { editable: boolean }) {
         Propose a change, approve it, measure it, then record the result.
         Potential savings never masquerade as measured savings.
       </p>
-      <Table headings={["Action", "State", "Potential", "Observed", ""]}>
+      <Table label="Savings actions" headings={["Action", "State", "Potential", "Observed", ""]}>
         {rows.results.map((row) => (
           <tr key={row._id}>
             <td>

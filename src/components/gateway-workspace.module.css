@@ -68,18 +68,57 @@
   overflow-wrap: anywhere;
 }
 
-.receiptsList tbody button {
+.facts dd code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.receiptsTable tbody button {
   max-width: min(60vw, 360px);
   overflow-wrap: anywhere;
   text-align: start;
 }
 
-.receiptsList tbody button[aria-pressed="true"] {
+.receiptsTable tbody button[aria-pressed="true"],
+.mobileRecords .receiptButton[aria-pressed="true"] {
   background: var(--accent-soft, var(--paper-deep));
+}
+
+.mobileRecords {
+  display: none;
+}
+
+.desktopTable td:first-child,
+.metricsTable th[scope="row"],
+.metricsTable td:first-of-type,
+.metricsTable td:nth-of-type(2) {
+  max-width: 30ch;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.detailHeader > div {
+  min-width: 0;
+}
+
+.analytics {
+  margin-top: 16px;
+}
+
+.analytics,
+.detail > article,
+.disclosure {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.scrollRegion {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .secret {
   width: 100%;
+  min-width: 0;
   min-height: 42px;
   padding: 12px;
   border: 1px solid var(--line);
@@ -93,4 +132,167 @@
 .scrollRegion:focus-visible {
   outline: 2px solid var(--focus-ring, var(--orange-dark));
   outline-offset: 3px;
+}
+
+@media (max-width: 850px) {
+  .desktopTable {
+    display: none;
+  }
+
+  .mobileRecords {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    min-width: 0;
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .mobileRecords > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    padding: 10px 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .mobileRecords .receiptButton {
+    justify-self: start;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 5px 7px;
+    border: 0;
+    border-radius: var(--radius-control);
+    color: var(--orange-dark);
+    background: transparent;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    text-align: start;
+  }
+
+  .recordMeta,
+  .receiptStatus {
+    margin: 0;
+    color: var(--ink-soft);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  .receiptStatus {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    justify-content: space-between;
+  }
+
+  .recordFacts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin: 5px 0 8px;
+  }
+
+  .recordFacts dt {
+    color: var(--ink-soft);
+    font-size: 12px;
+  }
+
+  .recordFacts dd {
+    margin: 0;
+    font-size: 13px;
+  }
+
+  .keyActions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .keyActions button {
+    min-height: 44px;
+    padding: 8px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .keyActions button:hover:not(:disabled),
+  .mobileRecords .receiptButton:hover {
+    background: var(--surface-hover);
+  }
+
+  .keyActions button:disabled {
+    color: var(--ink-faint);
+    cursor: not-allowed;
+  }
+
+  .sectionNav a,
+  .touchForm button,
+  .detailHeader a,
+  .appliedRange a,
+  .disclosure summary {
+    min-height: 44px;
+  }
+
+  .disclosure {
+    padding-block: 5px;
+  }
+
+  .disclosure summary {
+    align-content: center;
+    cursor: pointer;
+  }
+
+  .metricsTable :is(th, td) {
+    padding-inline: 8px;
+  }
+}
+
+@media (max-width: 600px) {
+  .header {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .touchForm :is(input, select) {
+    font-size: 16px;
+  }
+
+  .dates label {
+    flex-basis: 132px;
+  }
+
+  .dates button {
+    flex-basis: 100%;
+  }
+
+  .facts {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 98px), 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .stackForm label {
+    flex-basis: 100%;
+  }
+}
+
+@media (max-width: 360px) {
+  .header h1 {
+    font-size: 1.125rem;
+  }
+
+  .header a {
+    min-height: 44px;
+    padding-inline: 8px;
+  }
 }
