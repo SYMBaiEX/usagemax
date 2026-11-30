@@ -3,6 +3,41 @@
   margin-top: 16px;
 }
 
+.header {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.section {
+  scroll-margin-block-start: 96px;
+}
+
+.sectionNav,
+.appliedRange {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 10px;
+}
+
+.sectionNav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  color: var(--orange-dark);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.appliedRange p {
+  margin: 0;
+}
+
+.section .rangeHeading {
+  margin-top: 20px;
+}
+
 .detailHeader {
   display: flex;
   flex-wrap: wrap;
@@ -54,7 +89,8 @@
 }
 
 .secret:focus-visible,
-.detail:focus-visible {
+.detail:focus-visible,
+.scrollRegion:focus-visible {
   outline: 2px solid var(--focus-ring, var(--orange-dark));
   outline-offset: 3px;
 }

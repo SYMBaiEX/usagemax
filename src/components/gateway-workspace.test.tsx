@@ -33,6 +33,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock("next/link", () => ({
   default: (props: AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...props} />,
 }));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock("./workspace.module.css", () => ({
   default: new Proxy({}, { get: (_, key) => String(key) }),
 }));
@@ -80,8 +81,8 @@ beforeEach(() => {
   fixture.calls.length = 0;
 });
 
-function render(projectHint = "project1") {
-  return renderToStaticMarkup(<GatewayWorkspace projectHint={projectHint} receiptHint="request:123" today="2026-11-21" />);
+function render(projectHint = "project1", receiptHint: string | null = "request:123") {
+  return renderToStaticMarkup(<GatewayWorkspace projectHint={projectHint} receiptHint={receiptHint} today="2026-11-21" />);
 }
 
 describe("private gateway workspace", () => {
@@ -100,7 +101,7 @@ describe("private gateway workspace", () => {
     });
     expect(view).toContain("Showing the latest 50 receipts");
     expect(view).toContain("Apply dates");
-    expect(view).not.toContain("Export receipts");
+    expect(view).not.toContain("Export these dates");
     expect(view).toContain("Provider breakdown");
     expect(view).toContain("Model breakdown");
     expect(view).toContain("Operational alerts");
@@ -114,7 +115,20 @@ describe("private gateway workspace", () => {
 
   test("links the applied project and UTC dates for users with export access", () => {
     fixture.capabilities["data:export"] = true;
-    expect(render()).toContain("dataset=gateway-receipts&amp;projectId=project1&amp;from=2026-11-15&amp;through=2026-11-21");
+    const view = render();
+    expect(view).toContain('href="#gateway-receipts">Receipts</a>');
+    expect(view).toContain('href="#gateway-evals">Evaluations</a>');
+    expect(view).toContain('dataset=gateway-receipts&amp;projectId=project1&amp;from=2026-11-15&amp;through=2026-11-21">Export these dates</a>');
+    expect(view.indexOf("Settlements from 2026-11-15 through 2026-11-21 UTC.")).toBeLessThan(view.indexOf("Export these dates"));
+  });
+
+  test("puts the receipt lookup ahead of date filters and reporting", () => {
+    const view = render("project1", null);
+    expect(view).toContain('placeholder="Paste a request ID"');
+    expect(view).toContain('type="submit">Find receipt</button>');
+    expect(view.indexOf("Find receipt")).toBeLessThan(view.indexOf("Apply dates"));
+    expect(view.indexOf("Find receipt")).toBeLessThan(view.indexOf("Gateway analytics"));
+    expect(view.indexOf("Find receipt")).toBeLessThan(view.indexOf("Hosted eval runs"));
   });
 
   test("does not look up a receipt in another project when the linked project is unavailable", () => {
@@ -164,6 +178,8 @@ describe("private gateway workspace", () => {
     fixture.capabilities["collectors:manage"] = true;
     const view = render();
     expect(view).toContain("Create key");
+    expect(view).toContain('href="#gateway-keys">Keys</a>');
+    expect(view).not.toContain('href="#gateway-receipts">Receipts</a>');
     expect(view).not.toContain('value="report"');
     expect(view).not.toContain("Hosted eval runs");
     expect(fixture.calls.some(({ name }) => name === "gatewayEvals:list")).toBe(false);
