@@ -42,15 +42,17 @@ test("separate live events render without requiring an internal database id", ()
   expect(html).not.toContain("Loading recent public events");
 });
 
-test("public model totals distinguish unpriced models from reported zero", () => {
+test("public model totals distinguish unpriced usage, reported zero, and costs with unknown basis", () => {
   state.models = [
     { model: "swe-2.1", provider: "cognition", totalTokens: 20, costMicros: 0, costBasis: "unknown" },
     { model: "other-model", provider: "fixture", totalTokens: 10, costMicros: 0, costBasis: "reported" },
+    { model: "legacy-model", provider: "fixture", totalTokens: 30, costMicros: 125_000, costBasis: "unknown" },
   ];
   const html = renderToStaticMarkup(<ProfileView handle="public" />);
   expect(html).toContain("<strong>SWE-2.1</strong>");
   expect(html).toContain('<span class="model-value"><strong>20</strong><small>Unpriced</small></span>');
   expect(html).toContain('<span class="model-value"><strong>10</strong><small>$0</small></span>');
+  expect(html).toContain('<span class="model-value"><strong>30</strong><small>$0.125</small><small>Basis unknown</small></span>');
 });
 
 test("leaderboard offers one profile link per row and labels each filter", () => {

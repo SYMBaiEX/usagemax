@@ -203,6 +203,15 @@ vi.mock("convex/react", () => ({
             costMicros: 0,
             costBasis: "reported",
             requests: 1,
+          }, {
+            _id: "legacy-row",
+            day: "2026-09-14",
+            model: "legacy-example",
+            source: "telemetry",
+            totalTokens: 28,
+            costMicros: 750,
+            costBasis: "unknown",
+            requests: 2,
           }, ...[
             "claude-opus-4-6",
             "gpt-5.6-sol",
@@ -533,11 +542,13 @@ describe("workspace product surfaces", () => {
     expect(markup).toContain("Devin CLI and Local setup");
   });
 
-  test("shows Devin model counts and distinguishes unknown and reported zero cost on both layouts", () => {
+  test("shows Devin model counts, reported zero, and amounts with an unknown basis", () => {
     const markup = renderToStaticMarkup(<Workspace tab="Usage" />);
     expect(markup).toContain('<option value="devin">Devin CLI / Local</option>');
     expect(markup).toMatch(/swe-2\.1<small>Devin CLI \/ Local<\/small><\/td><td>12,345<\/td><td>—<\/td><td>Unknown<\/td>/);
     expect(markup).toMatch(/included-example<small>codex<\/small><\/td><td>67<\/td><td>\$0\.00<\/td><td>Reported<\/td>/);
+    expect(markup).toMatch(/legacy-example<small>telemetry<\/small><\/td><td>28<\/td><td>\$0\.00075<\/td><td>Unknown<\/td>/);
+    expect(markup).toContain("<dd>$0.00075<small>Unknown</small></dd>");
     expect(markup).toMatch(/<strong>swe-2\.1<\/strong>.*?<dt>Tokens<\/dt><dd>12,345<\/dd>.*?<dt>Tracked cost<\/dt><dd>Unknown<\/dd>/);
   });
 });

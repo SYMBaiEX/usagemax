@@ -139,7 +139,34 @@ function ModelTable({ models, totalTokens, dailyModels, moreModels }: { models: 
   const sorted = [...models].sort((a, b) => b.costMicros - a.costMicros);
   const shown = expanded ? sorted : sorted.slice(0, 6);
   const colors = useMemo(() => new Map(modelSeries(dailyModels, 30).models.map(model => [model.id, model.color])), [dailyModels]);
-  return <div className="model-panel" id="models"><div className="panel-title"><div><h3>Model totals</h3></div><small>All time · ordered by spend{moreModels ? " · top 100 shown" : ""}</small></div><div className="model-table">{shown.map((model, index) => { const share = totalTokens ? (model.totalTokens / totalTokens) * 100 : 0; return <div key={`${model.provider}-${model.model}`}><span className="model-index">{String(index + 1).padStart(2, "0")}</span><span><strong>{formatModel(model.model)}</strong><small>{model.provider} · {share.toFixed(1)}% of all-time tokens</small></span><i aria-hidden="true"><b style={{ background: colors.get(`${model.provider}\u001f${model.model}`) ?? otherColor, width: `${Math.min(100, share)}%` }} /></i><span className="model-value"><strong>{compactNumber(model.totalTokens, 2)}</strong><small>{model.costBasis === "unknown" ? "Unpriced" : currencyFromMicros(model.costMicros)}</small></span></div>; })}</div>{moreModels ? <p className="feed-empty">Showing the top 100 models by spend.</p> : null}{!models.length ? <p className="feed-empty">No model totals reported yet.</p> : null}{models.length > 6 ? <button type="button" className="model-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer models ↑" : `Show all ${models.length} listed models ↓`}</button> : null}</div>;
+  return (
+    <div className="model-panel" id="models">
+      <div className="panel-title"><div><h3>Model totals</h3></div><small>All time · ordered by spend{moreModels ? " · top 100 shown" : ""}</small></div>
+      <div className="model-table">
+        {shown.map((model, index) => {
+          const share = totalTokens ? (model.totalTokens / totalTokens) * 100 : 0;
+          const basisUnknown = model.costBasis === "unknown";
+          const unpriced = basisUnknown && model.costMicros === 0;
+          const precision = model.costMicros > 0 && model.costMicros < 1_000_000 ? 6 : 0;
+          return (
+            <div key={`${model.provider}-${model.model}`}>
+              <span className="model-index">{String(index + 1).padStart(2, "0")}</span>
+              <span><strong>{formatModel(model.model)}</strong><small>{model.provider} · {share.toFixed(1)}% of all-time tokens</small></span>
+              <i aria-hidden="true"><b style={{ background: colors.get(`${model.provider}\u001f${model.model}`) ?? otherColor, width: `${Math.min(100, share)}%` }} /></i>
+              <span className="model-value">
+                <strong>{compactNumber(model.totalTokens, 2)}</strong>
+                <small>{unpriced ? "Unpriced" : currencyFromMicros(model.costMicros, precision)}</small>
+                {basisUnknown && !unpriced && <small>Basis unknown</small>}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      {moreModels ? <p className="feed-empty">Showing the top 100 models by spend.</p> : null}
+      {!models.length ? <p className="feed-empty">No model totals reported yet.</p> : null}
+      {models.length > 6 ? <button type="button" className="model-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer models ↑" : `Show all ${models.length} listed models ↓`}</button> : null}
+    </div>
+  );
 }
 
 function DimensionPanel({ title, rows }: { title: string; rows: BreakdownRow[] }) {

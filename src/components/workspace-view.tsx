@@ -20,7 +20,7 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
-import { dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trailingDayCutoff } from "../../convex/lib";
+import { DAY_MS, dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trailingDayCutoff } from "../../convex/lib";
 import { AuthNavigation } from "./auth-navigation";
 import styles from "./workspace.module.css";
 
@@ -888,15 +888,25 @@ function UsageHistory({
   defaultRange: "7d" | "30d" | "90d" | "all";
 }) {
   const summary = useQuery(api.personal.summary, {});
-  const [{ initialStart, today }] = useState(() => {
-    const now = Date.now();
-    return {
-      initialStart: defaultRange === "all" ? firstSupportedDay : trailingDayCutoff(now, Number.parseInt(defaultRange, 10)),
-      today: dayFromTimestamp(now),
-    };
-  });
-  const [start, setStart] = useState(initialStart);
+  const [today, setToday] = useState(() => dayFromTimestamp(Date.now()));
+  const defaultStart = defaultRange === "all" ? firstSupportedDay : trailingDayCutoff(Date.parse(today), Number.parseInt(defaultRange, 10));
+  const [start, setStart] = useState(defaultStart);
   const [end, setEnd] = useState(today);
+  useEffect(() => {
+    let midnight: number;
+    function refreshDay() {
+      window.clearTimeout(midnight);
+      const now = Date.now();
+      setToday(dayFromTimestamp(now));
+      midnight = window.setTimeout(refreshDay, DAY_MS - (now % DAY_MS));
+    }
+    refreshDay();
+    window.addEventListener("focus", refreshDay);
+    return () => {
+      window.clearTimeout(midnight);
+      window.removeEventListener("focus", refreshDay);
+    };
+  }, []);
   const [modelInput, setModel] = useState("");
   const model = useDeferredValue(modelInput.trim());
   const [source, setSource] = useState("");
@@ -920,12 +930,12 @@ function UsageHistory({
   const { run } = useContext(Operations);
   const stats = summary?.stats;
   const sources = [...new Set([...(stats?.sources ?? []), source].filter(Boolean))];
-  const hasFilters = start !== initialStart || end !== today || Boolean(modelInput || source);
+  const hasFilters = start !== defaultStart || end !== today || Boolean(modelInput || source);
   const entries = rows.results.map((row) => ({
     ...row,
     sourceLabel: historySource(row.source),
     tokensLabel: meterNumber.format(row.totalTokens),
-    costLabel: row.costBasis === "unknown" || (!row.costBasis && row.costMicros === 0) ? "—" : usageCharge(row.costMicros),
+    costLabel: row.costMicros === 0 && (!row.costBasis || row.costBasis === "unknown") ? "—" : usageCharge(row.costMicros),
     basisLabel: row.costBasis ? historyCostBasis[row.costBasis] : "Unspecified",
     requestsLabel: row.requests === 0 && row.totalTokens > 0 ? "—" : meterNumber.format(row.requests),
   }));
@@ -934,7 +944,7 @@ function UsageHistory({
   if (source) exportSearch.set("source", source);
 
   function resetFilters() {
-    setStart(initialStart);
+    setStart(defaultStart);
     setEnd(today);
     setModel("");
     setSource("");
