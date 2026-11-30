@@ -274,6 +274,15 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
   const report = useQuery(api.gatewayOperations.workspaceReport, { projectId, from, through });
   if (!report) return <p className={styles.hint} role="status">Loading gateway analytics…</p>;
   const { overall, alerts } = report;
+  const { chargeCovered, requests } = overall;
+  const legacyChargeTotal = chargeCovered === undefined && overall.customerChargeNanos !== "0";
+  let customerCharge = "—";
+  if (requests > 0) {
+    if (chargeCovered === 0) customerCharge = "Unreported";
+    else if (chargeCovered === undefined && !legacyChargeTotal) customerCharge = "Coverage unavailable";
+    else customerCharge = usdNanos(overall.customerChargeNanos);
+  }
+  const partialChargeCoverage = chargeCovered !== undefined && chargeCovered > 0 && chargeCovered < requests;
   const rules = { provider_errors: "Provider errors", slow_provider: "Slow provider", billing_pending: "Pending billing" };
   return <section className={styles.item} aria-label="Gateway analytics">
     <h3>Gateway analytics</h3>
@@ -287,7 +296,14 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
       <div><dt>Cached input tokens</dt><dd>{integer.format(overall.cachedTokens)}</dd></div>
       <div><dt>P95 time to settlement</dt><dd>{milliseconds(overall.latency)}</dd></div>
       <div><dt>P95 time to first token</dt><dd>{milliseconds(overall.firstToken)}</dd></div>
-      <div><dt>Recorded customer charges</dt><dd>{overall.requests ? usdNanos(overall.customerChargeNanos) : "—"}</dd></div>
+      <div>
+        <dt>Recorded customer charges</dt>
+        <dd>
+          {customerCharge}
+          {partialChargeCoverage && <small className={styles.hint}> ({integer.format(chargeCovered)} of {integer.format(requests)} receipts)</small>}
+          {legacyChargeTotal && <small className={styles.hint}> (coverage unavailable)</small>}
+        </dd>
+      </div>
       <div><dt>Known provider cost</dt><dd>{overall.costCovered ? usdNanos(overall.knownProviderCostNanos) : "—"}</dd></div>
       <div><dt>Margin on covered requests</dt><dd>{overall.marginCovered ? usdNanos(overall.coveredMarginNanos) : "—"}</dd></div>
       <div><dt>Invoice-confirmed receipts</dt><dd>{integer.format(overall.invoiceConfirmed)}</dd></div>

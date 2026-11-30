@@ -52,6 +52,8 @@ Include an optional `trace` on a receipt with a 32-character lowercase hexadecim
 
 `GET /api/v1/gateway/operations?from=2026-11-21&through=2026-11-21` returns totals and UTC day, provider and model breakdowns over the newest 2,000 retained receipts in the selected period. It includes p50, p95 and p99 plus sample counts, exact decimal integer monetary sums, cost evidence coverage, and recent trace links. Covered margin includes only receipts with a known customer charge and provider-reported or invoice-confirmed cost. If the report hits the cap, it labels the coverage.
 
+Each breakdown includes `chargeCovered`, the number of receipts that report a customer charge. This count includes an explicit zero. A positive count below `requests` marks a partial charge total. A zero count with receipts means the charges are unreported. Older gateway responses may omit the count.
+
 Gateway alerts evaluate every five minutes. A provider triggers an error alert at a 20% attempt error rate, or a latency alert at 5 seconds p95, over at least five measured attempts in the previous hour. Pending billing alerts remain open while pending receipts exist within retention. The response includes open and resolved incidents and the last evaluation time.
 
 Workspace members with finance and data export access can use **Export receipts** in the Gateway dashboard. The NDJSON download contains the latest retained revision of each request for the selected project and applied UTC dates. A completion marker at the end confirms that the live export finished.

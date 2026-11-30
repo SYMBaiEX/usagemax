@@ -13,6 +13,8 @@ const fixture = vi.hoisted(() => ({
   projects: [{ _id: "project1", name: "Production gateway" }],
   linkedProject: null as { _id: string; name: string } | null,
   evals: { runs: [] } as FunctionReturnType<typeof api.gatewayEvals.list>,
+  reportCharges: [1] as Array<number | null>,
+  omitChargeCoverage: false,
   receipt: {
     requestId: "request:123",
     revision: 1,
@@ -60,11 +62,17 @@ vi.mock("convex/react", () => ({
       case "gatewayCredentials:project": return fixture.linkedProject;
       case "gatewayReceipts:list": return { receipts: [fixture.receipt], truncated: true };
       case "gatewayReceipts:get": return fixture.receipt;
-      case "gatewayOperations:workspaceReport": return {
-        limit: 2000,
-        ...aggregateGateway([{ ...fixture.receipt, status: "ok", providerCostBasis: "provider_reported" }]),
-        alerts: { items: [], evaluatedAt: null, truncated: false },
-      };
+      case "gatewayOperations:workspaceReport": {
+        const report = aggregateGateway(fixture.reportCharges.map((customerChargeNanos) => ({
+          ...fixture.receipt, customerChargeNanos, status: "ok", providerCostBasis: "provider_reported",
+        })));
+        return {
+          limit: 2000,
+          ...report,
+          overall: { ...report.overall, chargeCovered: fixture.omitChargeCoverage ? undefined : report.overall.chargeCovered },
+          alerts: { items: [], evaluatedAt: null, truncated: false },
+        };
+      }
       case "gatewayEvals:list": return fixture.evals;
       case "gatewayCredentials:list": return { credentials: [], truncated: false };
       default: throw new Error(`Unexpected query ${name}`);
@@ -78,6 +86,8 @@ beforeEach(() => {
   fixture.capabilities["data:export"] = false;
   fixture.linkedProject = null;
   fixture.evals = { runs: [] };
+  fixture.reportCharges = [1];
+  fixture.omitChargeCoverage = false;
   fixture.calls.length = 0;
 });
 
@@ -120,6 +130,21 @@ describe("private gateway workspace", () => {
     expect(view).toContain('href="#gateway-evals">Evaluations</a>');
     expect(view).toContain('dataset=gateway-receipts&amp;projectId=project1&amp;from=2026-11-15&amp;through=2026-11-21">Export these dates</a>');
     expect(view.indexOf("Settlements from 2026-11-15 through 2026-11-21 UTC.")).toBeLessThan(view.indexOf("Export these dates"));
+  });
+
+  test("distinguishes an empty date range, missing charges, reported zero, and partial coverage", () => {
+    fixture.reportCharges = [];
+    expect(render()).toContain("<dt>Recorded customer charges</dt><dd>—</dd>");
+    fixture.reportCharges = [null];
+    expect(render()).toContain("<dt>Recorded customer charges</dt><dd>Unreported</dd>");
+    fixture.reportCharges = [0];
+    expect(render()).toContain("<dt>Recorded customer charges</dt><dd>$0.00</dd>");
+    fixture.reportCharges = [0, null];
+    expect(render()).toContain('<dt>Recorded customer charges</dt><dd>$0.00<small class="hint"> (1 of 2 receipts)</small></dd>');
+    fixture.omitChargeCoverage = true;
+    expect(render()).toContain("<dt>Recorded customer charges</dt><dd>Coverage unavailable</dd>");
+    fixture.reportCharges = [1_000_000_000, null];
+    expect(render()).toContain('<dt>Recorded customer charges</dt><dd>$1.00<small class="hint"> (coverage unavailable)</small></dd>');
   });
 
   test("puts the receipt lookup ahead of date filters and reporting", () => {

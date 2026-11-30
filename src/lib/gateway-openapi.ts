@@ -256,7 +256,12 @@ export const gatewaySchemas = {
     properties: {
       ...Object.fromEntries(counters.map((name) => [name, count])),
       key: { type: "string" },
-      customerChargeNanos: decimalNanos, knownProviderCostNanos: decimalNanos, coveredMarginNanos: decimalNanos,
+      customerChargeNanos: {
+        ...decimalNanos,
+        description: "Sum of reported customer charges in integer USD nanodollars. Use chargeCovered to interpret coverage.",
+      },
+      chargeCovered: { ...count, description: "Receipts with a recorded customer charge, including a reported zero." },
+      knownProviderCostNanos: decimalNanos, coveredMarginNanos: decimalNanos,
       latency: quantiles, firstToken: quantiles, providerLatency: quantiles,
     },
   },
