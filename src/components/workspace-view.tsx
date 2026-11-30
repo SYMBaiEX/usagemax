@@ -25,6 +25,9 @@ import { AuthNavigation } from "./auth-navigation";
 import { useUtcDay } from "./use-utc-day";
 import { WorkspaceDashboard } from "./workspace-dashboard";
 import { getWorkspaceNavigation, WorkspaceNavigation } from "./workspace-navigation";
+import { WorkspacePageHeader } from "./workspace-page-header";
+import financeStyles from "./workspace-finance.module.css";
+import settings from "./workspace-settings.module.css";
 import styles from "./workspace.module.css";
 
 type Overview = FunctionReturnType<typeof api.workspaces.overview>;
@@ -581,6 +584,28 @@ function WorkspaceRecentActivity() {
   );
 }
 
+function FinanceMetrics({ label, items }: {
+  label: string;
+  items: readonly { label: string; value: ReactNode; detail?: string }[];
+}) {
+  return (
+    <dl className={financeStyles.metrics} aria-label={label}>
+      {items.map((item) => (
+        <div key={item.label}>
+          <dt>{item.label}</dt>
+          <dd><strong>{item.value}</strong></dd>
+          {item.detail && <dd className={financeStyles.metricDetail}>{item.detail}</dd>}
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function financeMoney(value: number | null | undefined, currency = "USD") {
+  if (value == null) return "Unavailable";
+  return new Intl.NumberFormat("en", { style: "currency", currency, maximumFractionDigits: 6 }).format(value / 1e6);
+}
+
 function Billing({ overview, status }: { overview: Overview; status?: string }) {
   const canManage = overview.capabilities["billing:manage"];
   const billing = overview.billing;
@@ -600,57 +625,72 @@ function Billing({ overview, status }: { overview: Overview; status?: string }) 
   ]);
   const notice = status ? messages.get(status) : undefined;
   const canStart = !team && !checkoutPending && (!billing || billing.status === "inactive" || billing.status === "canceled");
+  const canOpenPortal = canManage && Boolean(billing?.stripeCustomerId);
+  const canStartCheckout = canManage && canStart && !overview.policy.enterprise;
   const period = billing?.currentPeriodEnd
-    ? new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(billing.currentPeriodEnd)
-    : null;
+    ? new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" }).format(billing.currentPeriodEnd)
+    : "Unavailable";
+  const billingState = checkoutPending
+    ? "Awaiting confirmation"
+    : billing
+      ? billing.status.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase())
+      : "Not started";
   return (
-    <Panel title="Plan & billing" eyebrow="ACCOUNT">
-      {notice && <p className={styles.notice} role="status">{notice}</p>}
+    <>
+      <WorkspacePageHeader title="Billing" description="Review your plan, renewal, and subscription status." action={canOpenPortal || canStartCheckout ? (
+        <>
+          {canOpenPortal && (
+            <form method="post" action="/api/billing/portal?flow=workspace">
+              <button className={`button ${canStartCheckout ? "button-outline" : "button-primary"}`} type="submit">Manage billing</button>
+            </form>
+          )}
+          {canStartCheckout && (
+            <form method="post" action="/api/billing/checkout?plan=team&flow=workspace">
+              <button className="button button-primary" type="submit">Start Team plan</button>
+            </form>
+          )}
+        </>
+      ) : undefined} />
+      {notice && <p className={financeStyles.status} data-tone={status === "success" ? "neutral" : "attention"} role="status">{notice}</p>}
       {billing?.status === "past_due" && (
-        <p className={styles.notice} role="status">Payment failed. Use Manage billing to review or update your payment method.</p>
+        <p className={financeStyles.status} data-tone="attention" role="status">
+          {canOpenPortal ? "Payment failed. Use Manage billing to review or update your payment method." : "Payment failed. A workspace billing administrator can update the payment method."}
+        </p>
       )}
-      <div className={styles.stats}>
-        <div>
-          <span>Workspace plan</span>
-          <strong>{overview.policy.enterprise ? "Enterprise" : team ? "Team" : "Free"}</strong>
+      <FinanceMetrics label="Subscription details" items={[
+        { label: "Workspace plan", value: overview.policy.enterprise ? "Enterprise" : team ? "Team" : "Free" },
+        { label: "Billing status", value: billingState },
+        { label: billing?.cancelAtPeriodEnd ? "Access ends" : "Renewal", value: period },
+        ...(billing?.seatQuantity == null ? [] : [{ label: "Billed seats", value: billing.seatQuantity }]),
+      ]} />
+      <Panel title="Billing resources">
+        <p className={styles.hint}>{canManage
+          ? "Open the Stripe billing portal to view invoices or update your payment method when a billing account is available."
+          : "A workspace owner or billing administrator can access invoices and payment settings."}</p>
+        <div className={styles.toolbar}>
+          <Link className="button button-outline" href="/enterprise">Enterprise controls</Link>
+          <a className="button button-outline" href="mailto:hello@usagemax.com">Billing support</a>
         </div>
-        <div>
-          <span>Billing status</span>
-          <strong>{billing?.status === "past_due" ? "Past due" : billing?.status ?? "Not started"}</strong>
-        </div>
-        <div>
-          <span>{billing?.cancelAtPeriodEnd ? "Access ends" : "Renewal"}</span>
-          <strong>{period ?? "—"}</strong>
-        </div>
-      </div>
-      <div className={styles.toolbar}>
-        {canManage && canStart && !overview.policy.enterprise && (
-          <form method="post" action="/api/billing/checkout?plan=team&flow=workspace">
-            <button className="button button-primary" type="submit">
-              Start Team plan
-            </button>
-          </form>
-        )}
-        {canManage && billing?.stripeCustomerId && (
-          <form method="post" action="/api/billing/portal?flow=workspace">
-            <button className="button button-outline" type="submit">
-              Manage billing
-            </button>
-          </form>
-        )}
-        <Link className="button button-outline" href="/enterprise">
-          Enterprise controls
-        </Link>
-        <a className="button button-outline" href="mailto:hello@usagemax.com">Billing support</a>
-      </div>
-    </Panel>
+      </Panel>
+    </>
   );
 }
 
 function Usage({ canExport, initialFilters }: { canExport: boolean; initialFilters?: WorkspaceUsageFilters }) {
   const preferences = useQuery(api.personal.preferences, {});
-  if (!preferences) return <LoadingState label="Loading preferences…" />;
-  return <UsageHistory defaultRange={preferences.defaultRange} canExport={canExport} initialFilters={initialFilters} />;
+  return (
+    <>
+      <WorkspacePageHeader title="Usage" description="Filter recorded model usage and review provider-reported meters." action={
+        <>
+          <a className={styles.usageAction} href="#usage-history">History</a>
+          <a className={styles.usageAction} href="#provider-usage">Provider usage</a>
+          <a className={styles.usageAction} href="#saved-usage-views">Saved views</a>
+        </>
+      } />
+      {preferences ? <UsageHistory defaultRange={preferences.defaultRange} canExport={canExport} initialFilters={initialFilters} />
+        : <LoadingState label="Loading preferences…" />}
+    </>
+  );
 }
 
 const providerReportLabels = {
@@ -670,6 +710,7 @@ const smallCharge = new Intl.NumberFormat("en", {
   maximumFractionDigits: 6,
 });
 const firstSupportedDay = dayFromTimestamp(MIN_EVENT_TIME);
+const usagePeriods = [7, 30, 90, "all"] as const;
 const devinGuide = "https://docs.usagemax.com/supported-agents#devin-local-and-cli";
 const historyCostBasis = {
   estimated: "Estimated",
@@ -700,7 +741,7 @@ function ProviderUsage({ from, through, validRange, canExport }: { from: string;
   return (
     <Panel title="Provider usage" id="provider-usage"
       action={canExport && validRange ? <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export provider usage</a> : undefined}>
-      <p className={styles.hint}>These reports follow the dates selected in History. Devin Cloud session charges show on-demand spend. Find local SWE model usage in History after syncing your computer. <a href={devinGuide}>Devin CLI and Local setup</a></p>
+      <p className={styles.hint}>Provider reports follow the dates in History. Devin Cloud charges cover on-demand sessions. Local SWE model tokens are in <a href="#usage-history">History</a>. <a href={devinGuide}>Devin CLI and Local setup</a></p>
       {!validRange ? <Empty>Choose a valid date range in History above.</Empty>
         : rows.status === "LoadingFirstPage" ? <LoadingState label="Loading provider usage…" />
           : entries.length === 0 ? (
@@ -807,13 +848,20 @@ function UsageHistory({
         id="usage-history"
         action={
           <div className={styles.toolbar}>
-            <a className={styles.usageAction} href="#provider-usage">Provider usage</a>
             {canExport && validRange && !updating && (
               <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export filtered history</a>
             )}
           </div>
         }
       >
+        <div className={styles.historyPresets} role="group" aria-label="History date range">
+          {usagePeriods.map((period) => {
+            const from = period === "all" ? firstSupportedDay : trailingDayCutoff(Date.parse(today), period);
+            return <button type="button" key={period} aria-pressed={start === from && end === today} onClick={() => { setStart(from); setEnd(today); }}>
+              {period === "all" ? "All dates" : `Last ${period} days`}
+            </button>;
+          })}
+        </div>
         <div className={`${styles.form} ${styles.historyFilters}`}>
           <Field label="From (UTC)">
             <input
@@ -915,7 +963,7 @@ function UsageHistory({
         </p>
       </Panel>
       <ProviderUsage from={start} through={end} validRange={validRange} canExport={canExport} />
-      <Panel title="Saved views">
+      <Panel title="Saved views" id="saved-usage-views">
         {views?.length ? <div className={styles.toolbar}>
           {views?.map((view) => (
             <span key={view._id}>
@@ -975,14 +1023,14 @@ function Activity() {
     { startAt: since },
     { initialNumItems: 30 },
   );
+  const docs = "https://docs.usagemax.com/telemetry#set-up-agent-and-outcome-tracking";
   return (
     <>
-      <Panel title="Agents" eyebrow="TELEMETRY">
-        <p className={styles.hint}>
-          Observed metadata only. Parent links require a collector-supplied
-          parent ID; these counts are not added to lifetime totals.
-        </p>
-        <Table
+      <WorkspacePageHeader title="Activity" description="Review reported agent states and request outcomes." action={<a className={styles.usageAction} href={docs}>Telemetry setup</a>} />
+      <Panel title="Agents" id="activity-agents" action={agents.results.length > 0 ? <span className={styles.panelMeta}>{agents.results.length} shown</span> : undefined}>
+        {agents.status === "LoadingFirstPage" ? <LoadingState label="Loading agent activity…" /> : !agents.results.length ? (
+          <Empty>No agent telemetry received. <a href={docs}>Set up agent tracking</a>.</Empty>
+        ) : <Table
           label="Agent activity"
           headings={[
             "Agent",
@@ -1004,34 +1052,30 @@ function Activity() {
               <td>{agent.model}</td>
               <td>
                 {agent.state}
-                <small>Last reported; not a liveness guarantee</small>
               </td>
               <td>{numeric.format(agent.totalTokens)}</td>
               <td>
                 {agent.toolCalls} / {agent.errorCount}
               </td>
-              <td>{dateTime(agent.updatedAt)}</td>
+              <td><time dateTime={new Date(agent.updatedAt).toISOString()}>{dateTime(agent.updatedAt)}</time></td>
             </tr>
           ))}
-        </Table>
-        {agents.status === "LoadingFirstPage" ? <LoadingState label="Loading agent activity…" /> : !agents.results.length && (
-          <Empty>No agent telemetry received. <a href="https://docs.usagemax.com/telemetry#set-up-agent-and-outcome-tracking">Set up agent tracking</a>.</Empty>
-        )}
+        </Table>}
+        {agents.results.length > 0 && <p className={styles.hint}>States reflect the last observation. Agent token counts are separate from workspace totals.</p>}
         <More status={agents.status} load={agents.loadMore} />
       </Panel>
-      <Panel title="Outcomes · last 30 days" eyebrow="SIGNALS">
-        <Table label="Request outcomes" headings={["Request", "Outcome", "Observed"]}>
+      <Panel title="Outcomes" id="activity-outcomes" action={<span className={styles.panelMeta}>Last 30 days</span>}>
+        {outcomes.status === "LoadingFirstPage" ? <LoadingState label="Loading outcomes…" /> : !outcomes.results.length ? (
+          <Empty>No outcomes received in the last 30 days. <a href={docs}>Send outcome events</a>.</Empty>
+        ) : <Table label="Request outcomes" headings={["Request", "Outcome", "Observed"]}>
           {outcomes.results.map((row) => (
             <tr key={row._id}>
               <td>{row.logicalRequestId}</td>
               <td>{row.outcome}</td>
-              <td>{dateTime(row.occurredAt)}</td>
+              <td><time dateTime={new Date(row.occurredAt).toISOString()}>{dateTime(row.occurredAt)}</time></td>
             </tr>
           ))}
-        </Table>
-        {outcomes.status === "LoadingFirstPage" ? <LoadingState label="Loading outcomes…" /> : !outcomes.results.length && (
-          <Empty>No outcomes received in the last 30 days. <a href="https://docs.usagemax.com/telemetry#set-up-agent-and-outcome-tracking">Send outcome events</a>.</Empty>
-        )}
+        </Table>}
         <More status={outcomes.status} load={outcomes.loadMore} />
       </Panel>
     </>
@@ -1066,20 +1110,26 @@ export function Teams({ overview }: { overview: Overview }) {
       ? teamSelection.teamId
       : overview.teams.find((team) => !team.archivedAt)?._id ?? null;
   const activeTeams = overview.teams.filter((team) => !team.archivedAt);
+  const canReadProjects = canManage || overview.capabilities["finance:read"];
   const projectRows = usePaginatedQuery(
     api.workspaces.projects,
-    canManage || overview.capabilities["finance:read"] ? {} : "skip",
+    canReadProjects ? {} : "skip",
     { initialNumItems: 40 },
   );
   return (
     <>
+      <WorkspacePageHeader title="Teams" description="Organize workspace members, project assignments, and cost centers." action={
+        <>
+          {canReadProjects && <a className={styles.usageAction} href="#projects">Projects</a>}
+          {canManage && <a className={styles.usageAction} href="#workspace-people">People</a>}
+        </>
+      } />
       <div className={styles.split}>
         <Panel
-          title="Teams"
-          eyebrow="PEOPLE"
+          title="Team directory"
           action={
             <span className={styles.panelMeta}>
-              {overview.teams.length} of {overview.policy.teams} teams
+              {canManage ? `${overview.teams.length} of ${overview.policy.teams} team slots used` : `${activeTeams.length} active`}
             </span>
           }
         >
@@ -1104,7 +1154,7 @@ export function Teams({ overview }: { overview: Overview }) {
                     <span className={styles.teamCardCopy}>
                       <span className={styles.teamName}>{team.name}</span>
                       <span className={styles.teamDescription}>
-                        {team.description || "No description"}
+                        {team.description}
                       </span>
                     </span>
                   </span>
@@ -1138,8 +1188,8 @@ export function Teams({ overview }: { overview: Overview }) {
             </Form>
           )}
         </Panel>
-        {(canManage || overview.capabilities["finance:read"]) && (
-          <Panel id="projects" title="Projects & cost centers" eyebrow="ALLOCATION">
+        {canReadProjects && (
+          <Panel id="projects" title="Projects & cost centers">
             {projectRows.status === "LoadingFirstPage" ? (
               <LoadingState label="Loading projects…" />
             ) : !projectRows.results.length ? (
@@ -1275,7 +1325,7 @@ export function Teams({ overview }: { overview: Overview }) {
       {canManage && (
         <Panel
           title="People"
-          eyebrow="WORKSPACE ACCESS"
+          id="workspace-people"
           action={
             <span className={styles.panelMeta}>
               {members.status === "LoadingFirstPage"
@@ -1642,16 +1692,23 @@ export function Ledger({ overview }: { overview: Overview }) {
   const remove = useMutation(api.finance.remove);
   const allocate = useMutation(api.finance.allocate);
   const { run } = useContext(Operations);
+  const editable = overview.capabilities["finance:manage"];
+  const exportable = overview.capabilities["data:export"];
+  const reconciliationStatus = {
+    missing_evidence: "Missing evidence",
+    needs_review: "Difference needs review",
+    totals_match: "Monthly totals match",
+  };
   return (
     <>
-      <Panel
-        title="Financial ledger"
-        eyebrow="RECONCILIATION"
-        action={
-          overview.capabilities["data:export"] ? <a href="/api/workspace/export?dataset=ledger">Export full ledger ↗</a> : undefined
-        }
-      >
-        <div className={styles.form}>
+      <WorkspacePageHeader title="Ledger" description="Review financial records by month, currency, and evidence basis." action={editable || exportable ? (
+        <>
+          {exportable && <a className="button button-outline" href="/api/workspace/export?dataset=ledger">Export full ledger</a>}
+          {editable && <a className="button button-primary" href="#ledger-record">Record a charge</a>}
+        </>
+      ) : undefined} />
+      <Panel title="Ledger entries" action={
+        <div className={`${styles.form} ${financeStyles.monthFilter}`}>
           <Field label="Month (UTC)">
             <input
               type="month"
@@ -1663,43 +1720,43 @@ export function Ledger({ overview }: { overview: Overview }) {
             />
           </Field>
         </div>
-        <p className={styles.hint}>{summary?.explanation}</p>
-        <div className={styles.toolbar}>
-          {summary?.totals.map((total) => (
-            <div className={styles.item} key={total._id}>
-              <span className={styles.badge}>
-                {total.basis} · {total.currency}
-              </span>
-              <strong>{money(total.amountMicros, total.currency)}</strong>
-            </div>
-          ))}
-        </div>
-        <Table
+      }>
+        {summary ? (
+          <>
+            {summary.totals.length > 0 && <FinanceMetrics label="Monthly ledger totals by basis and currency" items={summary.totals.map((total) => ({
+              label: `${total.basis[0].toUpperCase()}${total.basis.slice(1)} · ${total.currency}`,
+              value: financeMoney(total.amountMicros, total.currency),
+            }))} />}
+            <p className={styles.hint}>{summary.explanation}</p>
+            {summary.truncated && <p className={financeStyles.status} data-tone="attention" role="status">The summary shows up to 600 currency and evidence groups.</p>}
+          </>
+        ) : <LoadingState label="Loading monthly totals…" />}
+        {rows.status === "LoadingFirstPage" ? <LoadingState label="Loading ledger entries…" /> : rows.results.length > 0 ? <Table
           label="Ledger entries"
           headings={[
-            "Date",
             "Provider / account",
-            "Basis",
             "Amount",
+            "Basis",
+            "Date",
             "Kind",
             "Project",
-            "",
+            ...(editable ? ["Actions"] : []),
           ]}
         >
           {rows.results.map((row) => (
             <tr key={row._id}>
-              <td>{row.day}</td>
               <td>
                 {row.provider}
                 <small>
                   {row.account} {row.invoiceId && `· ${row.invoiceId}`}
                 </small>
               </td>
+              <td className={financeStyles.tableAmount}>{financeMoney(row.amountMicros, row.currency)}</td>
               <td>{row.basis}</td>
-              <td>{money(row.amountMicros, row.currency)}</td>
+              <td><time dateTime={row.day}>{row.day}</time></td>
               <td>{row.kind}</td>
               <td>
-                {overview.capabilities["finance:manage"] ? (
+                {editable ? (
                   <select
                     aria-label={`Project for ${row.provider} on ${row.day}`}
                     value={row.projectId ?? ""}
@@ -1728,44 +1785,46 @@ export function Ledger({ overview }: { overview: Overview }) {
                     ?.name ?? "—")
                 )}
               </td>
-              <td>
-                {row.source === "manual" &&
-                  overview.capabilities["finance:manage"] && (
-                    <button
-                      onClick={() => {
-                        if (confirm("Remove this manual financial record?"))
-                          void run(() => remove({ entryId: row._id }));
-                      }}
-                    >
-                      Remove
-                    </button>
-                  )}
-              </td>
+              {editable && <td>
+                {row.source === "manual" && (
+                  <button
+                    aria-label={`Remove ${row.provider} record on ${row.day}`}
+                    onClick={() => {
+                      if (confirm("Remove this manual financial record?"))
+                        void run(() => remove({ entryId: row._id }));
+                    }}
+                  >
+                    Remove
+                  </button>
+                )}
+              </td>}
             </tr>
           ))}
-        </Table>
-        {!rows.results.length && (
+        </Table> : (
           <Empty>
-            No financial records this month. Import provider reports or record
-            invoices below.
+            {editable
+              ? "No financial records for this month. Try another month or record a charge."
+              : "No financial records for this month. Try another month."}
           </Empty>
         )}
         <More status={rows.status} load={rows.loadMore} />
       </Panel>
       <div className={styles.split}>
-        <Panel title="Reconciliation · USD" eyebrow="CONTROL">
-          <span className={styles.badge}>
-            {reconciliation?.status?.replaceAll("_", " ") ?? "Pending"}
-          </span>
-          <p>
-            Billed {money(reconciliation?.billedMicros)} · Reported{" "}
-            {money(reconciliation?.reportedMicros)}
-          </p>
-          <p>Difference {money(reconciliation?.differenceMicros)}</p>
-          <p className={styles.hint}>{reconciliation?.note}</p>
+        <Panel title="Reconciliation · USD">
+          {reconciliation ? <div className={financeStyles.reconciliation}>
+            <p className={financeStyles.status} data-tone={reconciliation.status === "needs_review" ? "attention" : "neutral"}>
+              {reconciliationStatus[reconciliation.status]}
+            </p>
+            <dl>
+              <div><dt>Billed</dt><dd>{financeMoney(reconciliation.billedMicros)}</dd></div>
+              <div><dt>Reported</dt><dd>{financeMoney(reconciliation.reportedMicros)}</dd></div>
+              <div><dt>Difference</dt><dd>{financeMoney(reconciliation.differenceMicros)}</dd></div>
+            </dl>
+            <p className={styles.hint}>{reconciliation.note}</p>
+          </div> : <LoadingState label="Loading reconciliation…" />}
         </Panel>
-        {overview.capabilities["finance:manage"] && (
-          <Panel title="Record a charge or invoice" eyebrow="MANUAL ENTRY">
+        {editable && (
+          <Panel title="Record a charge or invoice" id="ledger-record">
             <Form
               submit={(data) =>
                 record({
@@ -1842,173 +1901,220 @@ export function Ledger({ overview }: { overview: Overview }) {
 
 export function Budgets({ editable }: { editable: boolean }) {
   const dateTime = useDateTime();
+  const month = useUtcDay().slice(0, 7);
   const rows = useQuery(api.budgets.list, {});
   const save = useMutation(api.budgets.save);
   const remove = useMutation(api.budgets.remove);
-  const { run } = useContext(Operations);
-  if (!rows)
-    return (
-      <Panel title="Monthly budgets" eyebrow="GUARDRAILS">
-        <LoadingState label="Loading budgets…" />
-      </Panel>
-    );
+  const { run, busy } = useContext(Operations);
+  const enabled = rows?.filter((row) => row.enabled) ?? [];
+  const currentEvidence = (row: Doc<"budgets">) => row.lastEvaluatedMonth === month ? row.observedMicros : undefined;
+  const trackedThresholds = enabled.flatMap((row) => {
+    const observed = currentEvidence(row);
+    return observed === undefined ? [] : [observed >= (row.limitMicros * row.thresholdPercent) / 100];
+  });
   return (
-    <Panel title="Monthly budgets" eyebrow="GUARDRAILS">
-      <p className={styles.hint}>
-        In-app alerts at your threshold, checked every 30 minutes. These do not
-        block provider spending.
-      </p>
-      <div className={styles.list}>
-        {rows?.map((row) => (
-          <div className={styles.item} key={row._id}>
-            <div className={styles.sectionHeader}>
-              <strong>{row.name}</strong>
-              <span>
-                {money(row.observedMicros, row.currency)} /{" "}
-                {money(row.limitMicros, row.currency)}
-              </span>
-            </div>
-            <progress
-              aria-label={`${row.name} budget used`}
-              max={row.limitMicros}
-              value={Math.max(0, row.observedMicros ?? 0)}
-            />
-            <small>
-              {row.source === "tracked"
-                ? "Tracked cost"
-                : `${row.basis} ledger`}{" "}
-              · Alert at {row.thresholdPercent}% ·{" "}
-              {row.enabled ? "Enabled" : "Paused"} · {dateTime(row.evaluatedAt)}
-            </small>
-            {editable && (
-              <div>
-                <button
-                  className={styles.textButton}
-                  onClick={() =>
-                    void run(() =>
-                      save({
-                        id: row._id,
-                        name: row.name,
-                        limitMicros: row.limitMicros,
-                        currency: row.currency,
-                        source: row.source,
-                        basis: row.basis,
-                        thresholdPercent: row.thresholdPercent,
-                        enabled: !row.enabled,
-                      }),
-                    )
-                  }
-                >
-                  {row.enabled ? "Pause" : "Resume"}
-                </button>
-                <button
-                  className={styles.textButton}
-                  onClick={() => void run(() => remove({ id: row._id }))}
-                >
-                  Delete
-                </button>
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-      {!rows?.length && (
-        <Empty>
-          Set a monthly target without putting your history behind a paywall.
-        </Empty>
-      )}
+    <>
+      <WorkspacePageHeader title="Budgets" description="Track monthly spending targets with in-app threshold alerts." action={editable ? (
+        <a className="button button-primary" href="#budget-create">Create budget</a>
+      ) : undefined} />
+      {rows && rows.length > 0 && <FinanceMetrics label="Budget status" items={[
+        { label: "Enabled", value: enabled.length },
+        { label: "Paused", value: rows.length - enabled.length },
+        {
+          label: "At threshold this month",
+          value: trackedThresholds.length || enabled.length === 0 ? trackedThresholds.filter(Boolean).length : "Unavailable",
+          detail: trackedThresholds.length < enabled.length ? `${trackedThresholds.length} of ${enabled.length} have current evidence` : undefined,
+        },
+      ]} />}
+      <Panel title="Monthly budgets">
+        <p className={styles.hint}>UsageMax checks thresholds every 30 minutes. Alerts are informational.</p>
+        {rows === undefined ? <LoadingState label="Loading budgets…" /> : rows.length > 0 ? (
+          <ul className={financeStyles.budgetList}>
+            {rows.map((row) => {
+              const observed = currentEvidence(row);
+              return (
+                  <li className={financeStyles.budgetRow} key={row._id} data-enabled={row.enabled}>
+                    <div className={financeStyles.budgetHeader}>
+                      <strong>{row.name}</strong>
+                      <span className={financeStyles.budgetAmount}>
+                        {observed !== undefined ? `${financeMoney(observed, row.currency)} of ` : "Monthly limit "}
+                        {financeMoney(row.limitMicros, row.currency)}
+                      </span>
+                    </div>
+                    {observed !== undefined && <progress
+                      aria-label={`${row.name} budget used`}
+                      max={row.limitMicros}
+                      value={Math.max(0, observed)}
+                    />}
+                    <div className={financeStyles.budgetMeta}>
+                      <span>{row.source === "tracked" ? "Tracked usage" : `${row.basis[0].toUpperCase()}${row.basis.slice(1)} ledger`}</span>
+                      <span>Alert at {row.thresholdPercent}%</span>
+                      <span>{row.enabled ? "Enabled" : "Paused"}</span>
+                      {row.evaluatedAt ? <time dateTime={new Date(row.evaluatedAt).toISOString()}>Last checked {dateTime(row.evaluatedAt)}</time> : null}
+                    </div>
+                    {observed === undefined && <p className={financeStyles.budgetMeta}>Spending evidence for this month is unavailable.</p>}
+                    {editable && (
+                      <div className={financeStyles.budgetActions}>
+                        <button
+                          type="button"
+                          className={styles.textButton}
+                          aria-label={`${row.enabled ? "Pause" : "Resume"} ${row.name}`}
+                          disabled={busy}
+                          onClick={() =>
+                            void run(() =>
+                              save({
+                                id: row._id,
+                                name: row.name,
+                                limitMicros: row.limitMicros,
+                                currency: row.currency,
+                                source: row.source,
+                                basis: row.basis,
+                                thresholdPercent: row.thresholdPercent,
+                                enabled: !row.enabled,
+                              }),
+                            )
+                          }
+                        >
+                          {row.enabled ? "Pause" : "Resume"}
+                        </button>
+                        <button
+                          type="button"
+                          className={styles.textButton}
+                          aria-label={`Delete ${row.name}`}
+                          disabled={busy}
+                          onClick={() => void run(() => remove({ id: row._id }))}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    )}
+                  </li>
+              );
+            })}
+          </ul>
+        ) : <Empty>{editable ? "Create a budget to track a monthly target and set an alert threshold." : "No monthly budgets have been set for this workspace."}</Empty>}
+      </Panel>
       {editable && (
-        <Form
-          submit={(data) => {
-            const source = text(data, "source");
-            return save({
-              name: text(data, "name"),
-              limitMicros: micros(data.get("amount")),
-              currency: text(data, "currency"),
-              source: source === "tracked" ? "tracked" : "ledger",
-              basis:
-                source === "tracked" ? "estimated" : (source as "reported"),
-              thresholdPercent: Number(data.get("threshold")),
-              enabled: true,
-            });
-          }}
-        >
-          <Field label="Budget name">
-            <input name="name" required maxLength={80} />
-          </Field>
-          <Field label="Monthly amount">
-            <input name="amount" required inputMode="decimal" />
-          </Field>
-          <Field label="Currency">
-            <input
-              name="currency"
-              defaultValue="USD"
-              required
-              pattern="[A-Z]{3}"
-            />
-          </Field>
-          <Field label="Cost source">
-            <select name="source">
-              <option value="tracked">Tracked usage (USD)</option>
-              <option value="reported">Provider-reported ledger</option>
-              <option value="billed">Billed ledger</option>
-              <option value="estimated">Estimated ledger</option>
-            </select>
-          </Field>
-          <Field label="Alert at (%)">
-            <input
-              name="threshold"
-              type="number"
-              min={1}
-              max={100}
-              defaultValue={80}
-              required
-            />
-          </Field>
-          <Button>Create budget</Button>
-        </Form>
+        <Panel title="Create a budget" id="budget-create">
+          <Form
+            submit={(data) => {
+              const source = text(data, "source");
+              return save({
+                name: text(data, "name"),
+                limitMicros: micros(data.get("amount")),
+                currency: text(data, "currency"),
+                source: source === "tracked" ? "tracked" : "ledger",
+                basis:
+                  source === "tracked" ? "estimated" : (source as "reported"),
+                thresholdPercent: Number(data.get("threshold")),
+                enabled: true,
+              });
+            }}
+          >
+            <Field label="Budget name">
+              <input name="name" required maxLength={80} />
+            </Field>
+            <Field label="Monthly amount">
+              <input name="amount" required inputMode="decimal" />
+            </Field>
+            <Field label="Currency">
+              <input
+                name="currency"
+                defaultValue="USD"
+                required
+                pattern="[A-Z]{3}"
+              />
+            </Field>
+            <Field label="Cost source">
+              <select className={financeStyles.budgetSource} name="source">
+                <option value="tracked">Tracked usage (USD)</option>
+                <option value="reported">Provider-reported ledger</option>
+                <option value="billed">Billed ledger</option>
+                <option value="estimated">Estimated ledger</option>
+              </select>
+            </Field>
+            <Field label="Alert at (%)">
+              <input
+                name="threshold"
+                type="number"
+                min={1}
+                max={100}
+                defaultValue={80}
+                required
+              />
+            </Field>
+            <Button>Create budget</Button>
+          </Form>
+        </Panel>
       )}
-    </Panel>
+    </>
   );
 }
 
 function Savings({ editable }: { editable: boolean }) {
   const rows = usePaginatedQuery(api.savings.list, {}, { initialNumItems: 30 });
   const save = useMutation(api.savings.save);
+  const { busy } = useContext(Operations);
   const [editing, setEditing] = useState<Doc<"savingsActions"> | null>(null);
+  const editTrigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (editing) document.getElementById("savings-editor-heading")?.focus();
+  }, [editing]);
+  useEffect(() => {
+    if (!editing && !busy && editTrigger.current) {
+      editTrigger.current.focus();
+      editTrigger.current = null;
+    }
+  }, [busy, editing]);
+  const stateLabel = {
+    proposed: "Proposed",
+    approved: "Approved",
+    measuring: "Measuring",
+    verified: "Verified",
+    dismissed: "Dismissed",
+  };
   return (
-    <Panel title="Savings register" eyebrow="OPTIMIZATION">
-      <p className={styles.hint}>
-        Propose a change, approve it, measure it, then record the result.
-        Potential savings never masquerade as measured savings.
-      </p>
-      <Table label="Savings actions" headings={["Action", "State", "Potential", "Observed", ""]}>
-        {rows.results.map((row) => (
-          <tr key={row._id}>
-            <td>
-              {row.title}
-              <small>{row.evidence}</small>
-            </td>
-            <td>{row.state}</td>
-            <td>{money(row.potentialMicros, row.currency)}</td>
-            <td>
-              {row.state === "verified"
-                ? money(row.observedMicros, row.currency)
-                : "Not verified"}
-            </td>
-            <td>
-              {editable && (
-                <button onClick={() => setEditing(row)}>Update</button>
-              )}
-            </td>
-          </tr>
-        ))}
-      </Table>
-      <More status={rows.status} load={rows.loadMore} />
+    <>
+      <WorkspacePageHeader title="Savings" description="Track proposed improvements and verify measured savings against a baseline." action={editable && !editing ? (
+        <a className="button button-primary" href="#savings-editor">New proposal</a>
+      ) : undefined} />
+      {rows.results.length > 0 && <FinanceMetrics label="Loaded savings actions" items={[
+        { label: rows.status === "Exhausted" ? "Actions" : "Loaded actions", value: rows.results.length },
+        { label: "Measuring", value: rows.results.filter((row) => row.state === "measuring").length },
+        { label: "Verified", value: rows.results.filter((row) => row.state === "verified").length },
+      ]} />}
+      <Panel title="Savings register">
+        {rows.status === "LoadingFirstPage" ? <LoadingState label="Loading savings actions…" /> : rows.results.length ? (
+          <Table label="Savings actions" headings={["Action", "State", "Potential", "Observed", ...(editable ? ["Actions"] : [])]}>
+            {rows.results.map((row) => (
+              <tr key={row._id}>
+                <td>
+                  {row.title}
+                  <small>{row.evidence}</small>
+                </td>
+                <td>{stateLabel[row.state]}</td>
+                <td>{financeMoney(row.potentialMicros, row.currency)}</td>
+                <td>
+                  {row.state === "verified"
+                    ? financeMoney(row.observedMicros, row.currency)
+                    : "Awaiting verification"}
+                </td>
+                {editable && <td>
+                  <button type="button" disabled={busy} aria-label={`Update ${row.title}`} onClick={(event) => {
+                    editTrigger.current = event.currentTarget;
+                    setEditing(row);
+                  }}>Update</button>
+                </td>}
+              </tr>
+            ))}
+          </Table>
+        ) : <Empty>{editable ? "Add a proposal to begin tracking an improvement." : "No savings actions have been recorded for this workspace."}</Empty>}
+        <More status={rows.status} load={rows.loadMore} />
+      </Panel>
       {editable && (
-        <div key={editing?._id ?? "new"}>
-          <h3>{editing ? "Update measurement" : "Propose an improvement"}</h3>
+        <Panel title={editing ? "Update measurement" : "Propose an improvement"} id="savings-editor">
           <Form
+            key={editing?._id ?? "new"}
             submit={async (data) => {
               await save({
                 id: editing?._id,
@@ -2116,15 +2222,16 @@ function Savings({ editable }: { editable: boolean }) {
               <button
                 type="button"
                 className="button button-outline"
+                disabled={busy}
                 onClick={() => setEditing(null)}
               >
                 Cancel
               </button>
             )}
           </Form>
-        </div>
+        </Panel>
       )}
-    </Panel>
+    </>
   );
 }
 
@@ -2246,222 +2353,170 @@ function Settings({ overview }: { overview: Overview }) {
   const savePreferences = useMutation(api.personal.savePreferences);
   const configure = useMutation(api.workspaces.configureWorkspace);
   const admin = useAction(api.organizationActions.adminPortal);
-  const notices = usePaginatedQuery(
-    api.personal.notifications,
-    {},
-    { initialNumItems: 20 },
-  );
+  const notices = usePaginatedQuery(api.personal.notifications, {}, { initialNumItems: 20 });
   const read = useMutation(api.personal.readNotification);
-  const { run } = useContext(Operations);
+  const { run, busy } = useContext(Operations);
+  const { capabilities, policy, workspace } = overview;
+  const exports = capabilities["data:export"] ? [
+    ...(capabilities["finance:read"] ? [
+      { key: "daily", title: "Daily usage", detail: "Tokens and tracked cost by UTC day" },
+      { key: "provider-usage", title: "Provider usage", detail: "Meter readings imported from providers" },
+      { key: "models", title: "Models", detail: "Usage totals grouped by model" },
+      { key: "ledger", title: "Ledger", detail: "Recorded financial entries" },
+      { key: "telemetry", title: "Telemetry", detail: "Retained request and usage events" },
+      { key: "agents", title: "Agents", detail: "Reported agent states" },
+      { key: "outcomes", title: "Outcomes", detail: "Reported request outcomes" },
+    ] : []),
+    ...(capabilities["audit:read"] ? [
+      { key: "audit", title: "Audit log", detail: "Recorded workspace administrative activity" },
+    ] : []),
+  ] : [];
   return (
     <>
-      <div className={styles.split}>
-        <Panel title="Preferences" eyebrow="PERSONAL">
-          {preferences ? (
-            <Form
-              submit={(data) =>
-                savePreferences({
-                  timezone: text(data, "timezone"),
-                  weekStartsOn: preferences.weekStartsOn,
-                  defaultRange: text(data, "range") as "30d",
-                  notificationBudgets: text(data, "budgets") === "on",
-                  notificationCoverage: text(data, "coverage") === "on",
-                })
-              }
-            >
-              <Field label="Timezone (IANA)">
-                <input
-                  name="timezone"
-                  defaultValue={preferences.timezone}
-                  required
-                  maxLength={80}
-                />
-              </Field>
-              <Field label="Default history range">
-                <select name="range" defaultValue={preferences.defaultRange}>
-                  <option value="7d">7 days</option>
-                  <option value="30d">30 days</option>
-                  <option value="90d">90 days</option>
-                  <option value="all">All history</option>
-                </select>
-              </Field>
-              <Field label="Budget notifications">
-                <input
-                  type="checkbox"
-                  name="budgets"
-                  defaultChecked={preferences.notificationBudgets}
-                />
-              </Field>
-              <Field label="Coverage notifications">
-                <input
-                  type="checkbox"
-                  name="coverage"
-                  defaultChecked={preferences.notificationCoverage}
-                />
-              </Field>
-              <Button>Save preferences</Button>
-            </Form>
-          ) : (
-            <LoadingState label="Loading preferences…" />
+      <WorkspacePageHeader title="Settings" description="Manage display preferences, workspace data, and notifications." />
+      <div className={settings.columns}>
+        <div className={settings.column}>
+          <Panel title="Preferences" id="settings-preferences">
+            {preferences ? (
+              <Form
+                resetOnSuccess={false}
+                submit={(data) =>
+                  savePreferences({
+                    timezone: text(data, "timezone").trim(),
+                    weekStartsOn: preferences.weekStartsOn,
+                    defaultRange: text(data, "range") as typeof preferences.defaultRange,
+                    notificationBudgets: text(data, "budgets") === "on",
+                    notificationCoverage: text(data, "coverage") === "on",
+                  })
+                }
+              >
+                <Field label="Timezone (IANA)">
+                  <input name="timezone" defaultValue={preferences.timezone} required maxLength={80} spellCheck={false} />
+                </Field>
+                <Field label="Default history range">
+                  <select name="range" defaultValue={preferences.defaultRange}>
+                    <option value="7d">7 days</option>
+                    <option value="30d">30 days</option>
+                    <option value="90d">90 days</option>
+                    <option value="all">All history</option>
+                  </select>
+                </Field>
+                <p className={settings.formHelp}>History and budget dates use UTC. Other timestamps use your selected timezone.</p>
+                <fieldset className={settings.alertPreferences}>
+                  <legend>Notify me about</legend>
+                  <label className={settings.notificationPreference}>
+                    <span>Budget notifications</span>
+                    <input type="checkbox" name="budgets" defaultChecked={preferences.notificationBudgets} />
+                  </label>
+                  <label className={settings.notificationPreference}>
+                    <span>Coverage notifications</span>
+                    <input type="checkbox" name="coverage" defaultChecked={preferences.notificationCoverage} />
+                  </label>
+                </fieldset>
+                <Button>Save preferences</Button>
+              </Form>
+            ) : (
+              <LoadingState label="Loading preferences…" />
+            )}
+          </Panel>
+          {capabilities["workspace:manage"] && (
+            <Panel title="Workspace settings" id="settings-workspace">
+              <Form
+                resetOnSuccess={false}
+                submit={(data) =>
+                  configure({
+                    name: text(data, "name"),
+                    retentionDays: Number(data.get("days")),
+                  })
+                }
+              >
+                <Field label="Workspace name">
+                  <input name="name" defaultValue={workspace.name} maxLength={80} required />
+                </Field>
+                <Field label="Detailed telemetry retention (days)">
+                  <input name="days" type="number" min={1} max={policy.enterprise ? 365 : 30} defaultValue={workspace.retentionDays} required />
+                </Field>
+                <p className={settings.formHelp}>Historical daily totals are kept separately from detailed telemetry.</p>
+                <Button>Save settings</Button>
+              </Form>
+              {policy.enterprise && (
+                <div className={settings.identity}>
+                  <h3>Identity and access</h3>
+                  <div className={styles.toolbar}>
+                    {(["sso", "dsync", "domain_verification"] as const).map((intent) => (
+                      <button
+                        className="button button-outline"
+                        key={intent}
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void run(async () => {
+                            const result = await admin({ intent });
+                            window.location.assign(result.url);
+                          }, "Opening secure administration…")
+                        }
+                      >
+                        {intent === "sso" ? "Configure SSO" : intent === "dsync" ? "Directory sync" : "Verify domains"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </Panel>
           )}
-          <p className={styles.hint}>
-            Timestamps use your selected timezone. History and budgets retain
-            UTC accounting boundaries so totals agree across devices.
-          </p>
-        </Panel>
-        <Panel title="Your data, without a paywall" eyebrow="EXPORTS">
-          <div className={styles.toolbar}>
-            {overview.capabilities["data:export"] &&
-              overview.capabilities["finance:read"] && (
-                <>
-                  <a
-                    className="button button-outline"
-                    href="/api/workspace/export?dataset=daily"
-                  >
-                    Daily usage
-                  </a>
-                  <a
-                    className="button button-outline"
-                    href="/api/workspace/export?dataset=provider-usage"
-                  >
-                    Provider usage
-                  </a>
-                  <a
-                    className="button button-outline"
-                    href="/api/workspace/export?dataset=models"
-                  >
-                    Models
-                  </a>
-                <a
-                  className="button button-outline"
-                  href="/api/workspace/export?dataset=ledger"
-                >
-                  Ledger
-                </a>
-                <a
-                  className="button button-outline"
-                  href="/api/workspace/export?dataset=telemetry"
-                >
-                  Telemetry
-                </a>
-                <a
-                  className="button button-outline"
-                  href="/api/workspace/export?dataset=agents"
-                >
-                  Agents
-                </a>
-                <a
-                  className="button button-outline"
-                  href="/api/workspace/export?dataset=outcomes"
-                >
-                  Outcomes
-                </a>
-                </>
-              )}
-            {overview.capabilities["data:export"] &&
-              overview.capabilities["audit:read"] && (
-                <a
-                  className="button button-outline"
-                  href="/api/workspace/export?dataset=audit"
-                >
-                  Audit log
-                </a>
-              )}
-            <Link className="button button-outline" href="/account">
-              Privacy & deletion
-            </Link>
-          </div>
-          <p className={styles.hint}>
-            {overview.capabilities["data:export"]
-              ? "Available datasets stream as paginated NDJSON and end with a completion marker. They reflect live data, not a frozen accounting snapshot."
-              : "Workspace dataset exports are not available to your current role."}
-          </p>
-        </Panel>
-      </div>
-      {overview.capabilities["workspace:manage"] && (
-        <Panel title="Workspace settings" eyebrow="GOVERNANCE">
-          <Form
-            submit={(data) =>
-              configure({
-                name: text(data, "name"),
-                retentionDays: Number(data.get("days")),
-              })
-            }
-          >
-            <Field label="Name">
-              <input
-                name="name"
-                defaultValue={overview.workspace.name}
-                maxLength={80}
-                required
-              />
-            </Field>
-            <Field label="Detailed telemetry retention (days)">
-              <input
-                name="days"
-                type="number"
-                min={1}
-                max={overview.policy.enterprise ? 365 : 30}
-                defaultValue={overview.workspace.retentionDays}
-                required
-              />
-            </Field>
-            <Button>Save settings</Button>
-          </Form>
-          <p className={styles.hint}>
-            Retention applies to detailed telemetry. Historical daily totals are
-            not deleted by this setting. Free: 10 members, 5 teams, 25 devices.
-            Enterprise capacity is contracted.
-          </p>
-          {overview.policy.enterprise && (
-            <div className={styles.toolbar}>
-              {(["sso", "dsync", "domain_verification"] as const).map(
-                (intent) => (
-                  <button
-                    className="button button-outline"
-                    key={intent}
-                    onClick={() =>
-                      void run(async () => {
-                        const result = await admin({ intent });
-                        window.location.assign(result.url);
-                      }, "Opening secure administration…")
-                    }
-                  >
-                    {intent === "sso"
-                      ? "Configure SSO"
-                      : intent === "dsync"
-                        ? "Directory sync"
-                        : "Verify domains"}
-                  </button>
-                ),
-              )}
-            </div>
-          )}
-        </Panel>
-      )}
-      <Panel title="Notifications" eyebrow="INBOX">
-        <div className={styles.list}>
-          {notices.results.map((notice) => (
-            <div className={styles.item} key={notice._id}>
-              <strong>{notice.title}</strong>
-              <p>{notice.detail}</p>
-              <small>{dateTime(notice.createdAt)}</small>
-              {!notice.readAt && (
-                <button
-                  className={styles.textButton}
-                  onClick={() =>
-                    void run(() => read({ id: notice._id }), "Marked as read.")
-                  }
-                >
-                  Mark as read
-                </button>
-              )}
-            </div>
-          ))}
         </div>
-        {!notices.results.length && <Empty>You’re all caught up.</Empty>}
-        <More status={notices.status} load={notices.loadMore} />
-      </Panel>
+        <div className={settings.column}>
+          <Panel title="Data exports" id="settings-exports">
+            {exports.length ? (
+              <>
+                <p className={settings.description}>Downloads contain live data in NDJSON format. The final record marks the export complete.</p>
+                <ul className={settings.exportList}>
+                  {exports.map(({ key, title, detail }) => (
+                    <li key={key}>
+                      <a href={`/api/workspace/export?dataset=${key}`} aria-label={`Download ${title}`}>
+                        <span><strong>{title}</strong><small>{detail}</small></span>
+                        <span className={settings.exportAction}>Download</span>
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : <Empty>Your role has no available workspace exports.</Empty>}
+            <div className={settings.privacy}>
+              <Link className="button button-outline" href="/account">Privacy &amp; deletion</Link>
+            </div>
+          </Panel>
+          <Panel title="Notifications" id="settings-notifications">
+            {notices.status === "LoadingFirstPage" ? (
+              <LoadingState label="Loading notifications…" />
+            ) : notices.results.length ? (
+              <ul className={settings.inbox}>
+                {notices.results.map((notice) => (
+                  <li className={settings.notification} key={notice._id}>
+                    <div>
+                      <strong>{notice.title}</strong>
+                      <p>{notice.detail}</p>
+                      <time dateTime={new Date(notice.createdAt).toISOString()}>{dateTime(notice.createdAt)}</time>
+                    </div>
+                    {!notice.readAt && (
+                      <button
+                        className={styles.textButton}
+                        type="button"
+                        disabled={busy}
+                        aria-label={`Mark ${notice.title} as read`}
+                        onClick={() => void run(() => read({ id: notice._id }), "Marked as read.")}
+                      >
+                        Mark as read
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : <Empty>You’re all caught up.</Empty>}
+            <More status={notices.status} load={notices.loadMore} />
+          </Panel>
+        </div>
+      </div>
     </>
   );
 }

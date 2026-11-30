@@ -5,18 +5,14 @@
   container: usage-overview / inline-size;
 }
 
-.heading, .panelHeader, .periodNote, .actions {
+.panelHeader, .periodNote, .actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px 16px;
 }
 
-.heading {
-  min-height: 53px;
-}
-
-.heading h2, .panelHeader h3, .empty h3 {
+.panelHeader h3, .empty h3 {
   margin: 0;
   color: var(--ink);
   font-weight: var(--weight-heading);
@@ -24,11 +20,7 @@
   line-height: 1.2;
 }
 
-.heading h2 {
-  font-size: 1.625rem;
-}
-
-.heading p, .panelHeader p, .periodNote {
+.panelHeader p, .periodNote {
   margin: 3px 0 0;
   color: var(--ink-faint);
   font-size: .75rem;
@@ -184,6 +176,8 @@
   text-align: right;
 }
 
+.breakdownActions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 0 8px; }
+
 .breakdown {
   width: 100%;
   border-collapse: collapse;
@@ -221,6 +215,8 @@
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+
+.breakdown tbody tr:is(:hover, :focus-within) { background: var(--surface-tint); }
 
 .breakdown small {
   display: block;
@@ -336,13 +332,6 @@
 }
 
 @container usage-overview (max-width: 520px) {
-  .heading {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-  .heading h2 {
-    font-size: 1.375rem;
-  }
   .actions {
     gap: 8px;
   }

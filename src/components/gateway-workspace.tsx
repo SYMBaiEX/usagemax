@@ -13,6 +13,7 @@ import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { CopyButton } from "./copy-button";
 import { getWorkspaceNavigation, WorkspaceNavigation } from "./workspace-navigation";
+import { WorkspacePageHeader } from "./workspace-page-header";
 import styles from "./workspace.module.css";
 import gateway from "./gateway-workspace.module.css";
 
@@ -138,23 +139,27 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
 
   return (
     <div className={styles.body}>
-      <section className={styles.panel} aria-label="Gateway project">
-        <h2>{overview.workspace.name}</h2>
+      <section className={`${styles.panel} ${gateway.projectPanel}`} aria-labelledby="gateway-project-title">
+        <WorkspacePageHeader
+          id="gateway-project-title"
+          title="Gateway project"
+          description={overview.workspace.name}
+          action={!loading && options.length > 0 && (
+            <div className={`${styles.form} ${gateway.touchForm} ${gateway.projectPicker}`}>
+              <label>
+                Project
+                <select value={project?._id ?? ""} onChange={(event) => selectProject(event.target.value)} disabled={locked}>
+                  <option value="" disabled>Select a project</option>
+                  {options.map((item) => <option key={item._id} value={item._id}>{item.name}</option>)}
+                </select>
+              </label>
+            </div>
+          )}
+        />
         {loading ? (
           <p role="status" className={styles.hint}>Loading projects…</p>
         ) : (
           <>
-            {options.length > 0 && (
-              <div className={`${styles.form} ${gateway.touchForm}`}>
-                <label>
-                  Project
-                  <select value={project?._id ?? ""} onChange={(event) => selectProject(event.target.value)} disabled={locked}>
-                    <option value="" disabled>Select a project</option>
-                    {options.map((item) => <option key={item._id} value={item._id}>{item.name}</option>)}
-                  </select>
-                </label>
-              </div>
-            )}
             {navigating && <p className={styles.hint} role="status">Switching projects…</p>}
             {projectHint && !project && (
               <p className={styles.hint} role="status">
@@ -181,7 +186,11 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
             )}
             {project && (
               <nav className={gateway.sectionNav} aria-label="Gateway project sections">
-                {canReport && <><a href="#gateway-receipts">Receipts</a><a href="#gateway-evals">Evaluations</a></>}
+                {canReport && <>
+                  <a href="#gateway-receipts">Receipts</a>
+                  <a href="#gateway-analytics">Analytics</a>
+                  <a href="#gateway-evals">Evaluations</a>
+                </>}
                 {canManageKeys && <a href="#gateway-keys">Keys</a>}
               </nav>
             )}
@@ -282,7 +291,12 @@ function GatewayEvalRun({ run }: { run: FunctionReturnType<typeof api.gatewayEva
 
 function GatewayOperations({ projectId, from, through }: { projectId: Id<"projects">; from: string; through: string }) {
   const report = useQuery(api.gatewayOperations.workspaceReport, { projectId, from, through });
-  if (!report) return <p className={styles.hint} role="status">Loading gateway analytics…</p>;
+  if (!report) return (
+    <section className={`${styles.panel} ${gateway.section}`} id="gateway-analytics" aria-labelledby="gateway-analytics-title" tabIndex={-1}>
+      <h2 id="gateway-analytics-title">Gateway analytics</h2>
+      <p className={styles.hint} role="status">Loading gateway analytics…</p>
+    </section>
+  );
   const { overall, alerts } = report;
   const { chargeCovered, requests } = overall;
   const legacyChargeTotal = chargeCovered === undefined && overall.customerChargeNanos !== "0";
@@ -294,18 +308,22 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
   }
   const partialChargeCoverage = chargeCovered !== undefined && chargeCovered > 0 && chargeCovered < requests;
   const rules = { provider_errors: "Provider errors", slow_provider: "Slow provider", billing_pending: "Pending billing" };
-  return <section className={`${styles.item} ${gateway.analytics}`} aria-label="Gateway analytics">
-    <h3>Gateway analytics</h3>
-    <p className={styles.hint}>Based on up to {integer.format(report.limit)} of the most recent retained receipts.</p>
-    <dl className={gateway.facts}>
+  return <section className={`${styles.panel} ${gateway.section}`} id="gateway-analytics" aria-labelledby="gateway-analytics-title" tabIndex={-1}>
+    <div className={gateway.analyticsHeading}>
+      <h2 id="gateway-analytics-title">Gateway analytics</h2>
+      <p className={styles.hint}>{from} to {through} UTC</p>
+    </div>
+    <dl className={gateway.analyticsMetrics}>
       <div><dt>Requests</dt><dd>{integer.format(overall.requests)}</dd></div>
       <div><dt>Failed requests</dt><dd>{integer.format(overall.errors)}</dd></div>
+      <div><dt>P95 time to settlement</dt><dd>{milliseconds(overall.latency)}</dd></div>
+      <div><dt>P95 time to first token</dt><dd>{milliseconds(overall.firstToken)}</dd></div>
+    </dl>
+    <dl className={`${gateway.facts} ${gateway.analyticsFacts}`}>
       <div><dt>Provider attempts</dt><dd>{integer.format(overall.providerAttempts)}</dd></div>
       <div><dt>Traced requests</dt><dd>{integer.format(overall.traces)}</dd></div>
       <div><dt>Input / output tokens</dt><dd>{integer.format(overall.inputTokens)} / {integer.format(overall.outputTokens)}</dd></div>
       <div><dt>Cached input tokens</dt><dd>{integer.format(overall.cachedTokens)}</dd></div>
-      <div><dt>P95 time to settlement</dt><dd>{milliseconds(overall.latency)}</dd></div>
-      <div><dt>P95 time to first token</dt><dd>{milliseconds(overall.firstToken)}</dd></div>
       <div>
         <dt>Recorded customer charges</dt>
         <dd>
@@ -318,24 +336,29 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
       <div><dt>Margin on covered requests</dt><dd>{overall.marginCovered ? usdNanos(overall.coveredMarginNanos) : "—"}</dd></div>
       <div><dt>Invoice-confirmed receipts</dt><dd>{integer.format(overall.invoiceConfirmed)}</dd></div>
     </dl>
-    <p className={styles.hint}>Provider cost is available for {overall.costCovered} of {overall.requests} receipts. Latency percentiles use receipts that include timestamps.</p>
+    <p className={styles.hint}>
+      Provider cost is available for {integer.format(overall.costCovered)} of {integer.format(overall.requests)} receipts.
+      The report covers up to {integer.format(report.limit)} recent retained receipts. Latency percentiles use receipts with timestamps.
+    </p>
     {report.truncated && <p className={styles.hint}>This report reached its receipt limit. Choose a shorter date range to see more detail.</p>}
     {report.groupsTruncated && <p className={styles.hint}>Showing up to 100 providers and 100 models.</p>}
-    <GatewayBreakdown label="Daily activity" rows={report.daily} />
-    <GatewayBreakdown label="Provider breakdown" rows={report.providers} />
-    <GatewayBreakdown label="Model breakdown" rows={report.models} />
-    <details className={`${styles.item} ${gateway.disclosure}`}>
-      <summary>Operational alerts</summary>
-      <p className={styles.hint}>{alerts.evaluatedAt === null
-        ? "Alert evaluation pending."
-        : `Last evaluated ${utc(alerts.evaluatedAt)}.`}</p>
-      {alerts.items.length ? <ul>{alerts.items.map((alert) => (
-        <li key={`${alert.key}:${alert.openedAt}`}>
-          {rules[alert.rule]} · {alert.provider} · {alert.resolvedAt === undefined ? "Open" : "Resolved"} · {utc(alert.updatedAt)}
-        </li>
-      ))}</ul> : alerts.evaluatedAt !== null ? <p>No alerts have been recorded for this project.</p> : null}
-      {alerts.truncated && <p className={styles.hint}>Alert coverage is limited to the recent evaluation window.</p>}
-    </details>
+    <div className={gateway.breakdowns}>
+      <GatewayBreakdown label="Daily activity" rows={report.daily} />
+      <GatewayBreakdown label="Provider breakdown" rows={report.providers} />
+      <GatewayBreakdown label="Model breakdown" rows={report.models} />
+      <details className={`${styles.item} ${gateway.disclosure}`}>
+        <summary>Operational alerts</summary>
+        <p className={styles.hint}>{alerts.evaluatedAt === null
+          ? "Alert evaluation pending."
+          : `Last evaluated ${utc(alerts.evaluatedAt)}.`}</p>
+        {alerts.items.length ? <ul>{alerts.items.map((alert) => (
+          <li key={`${alert.key}:${alert.openedAt}`}>
+            {rules[alert.rule]} · {alert.provider} · {alert.resolvedAt === undefined ? "Open" : "Resolved"} · {utc(alert.updatedAt)}
+          </li>
+        ))}</ul> : alerts.evaluatedAt !== null ? <p>No alerts have been recorded for this project.</p> : null}
+        {alerts.truncated && <p className={styles.hint}>Alert coverage is limited to the recent evaluation window.</p>}
+      </details>
+    </div>
   </section>;
 }
 
@@ -427,7 +450,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
     openReceipt(requestId);
   }
 
-  return (
+  return <>
     <section className={`${styles.panel} ${gateway.section}`} id="gateway-receipts" aria-labelledby="gateway-receipts-title">
       <h2 id="gateway-receipts-title">Request receipts</h2>
       <form className={`${styles.form} ${gateway.touchForm} ${gateway.stackForm}`} onSubmit={findReceipt}>
@@ -468,7 +491,6 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
         <p className={styles.hint} role="status">Settlements from {from} through {through} UTC.</p>
         {canExport && <a className="button button-outline" href={`/api/workspace/export?${exportSearch}`}>Export these dates</a>}
       </div>
-      <GatewayOperations projectId={projectId} from={from} through={through} />
       <h3 className={gateway.rangeHeading}>Recent receipts</h3>
       {page === undefined ? (
         <p className={styles.hint} role="status">Loading settlements…</p>
@@ -517,7 +539,8 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
         </>
       )}
     </section>
-  );
+    <GatewayOperations projectId={projectId} from={from} through={through} />
+  </>;
 }
 
 function ReceiptButton({ requestId, selected, onSelect }: { requestId: string; selected: boolean; onSelect: (requestId: string) => void }) {
