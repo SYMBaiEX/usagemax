@@ -16,6 +16,7 @@ const fixture = vi.hoisted(() => ({
   evals: { runs: [] } as FunctionReturnType<typeof api.gatewayEvals.list>,
   reportCharges: [1] as Array<number | null>,
   omitChargeCoverage: false,
+  credentials: [] as { _id: string; name: string; keyPrefix: string; revokedAt: number | null; scope: "ingest" | "report"; lastSuccessAt: number | null }[],
   receipt: {
     requestId: "request:123",
     revision: 1,
@@ -66,7 +67,7 @@ vi.mock("convex/react", () => ({
     fixture.calls.push({ name, args });
     switch (name) {
       case "account:current": return { profile: {} };
-      case "workspaces:overview": return { capabilities: fixture.capabilities, workspace: { id: "workspace1", name: "Platform" } };
+      case "workspaces:overview": return { capabilities: fixture.capabilities, policy: { enterprise: false }, workspace: { id: "workspace1", name: "Platform" } };
       case "gatewayCredentials:project": return fixture.linkedProject;
       case "gatewayReceipts:list": return { receipts: [fixture.receipt], truncated: true };
       case "gatewayReceipts:get": return fixture.receipt;
@@ -82,7 +83,7 @@ vi.mock("convex/react", () => ({
         };
       }
       case "gatewayEvals:list": return fixture.evals;
-      case "gatewayCredentials:list": return { credentials: [], truncated: false };
+      case "gatewayCredentials:list": return { credentials: fixture.credentials, truncated: false };
       default: throw new Error(`Unexpected query ${name}`);
     }
   },
@@ -97,6 +98,7 @@ beforeEach(() => {
   fixture.evals = { runs: [] };
   fixture.reportCharges = [1];
   fixture.omitChargeCoverage = false;
+  fixture.credentials = [];
   fixture.calls.length = 0;
 });
 
@@ -139,6 +141,22 @@ describe("private gateway workspace", () => {
     expect(view).toContain('href="#gateway-evals">Evaluations</a>');
     expect(view).toContain('dataset=gateway-receipts&amp;projectId=project1&amp;from=2026-11-15&amp;through=2026-11-21">Export these dates</a>');
     expect(view.indexOf("Settlements from 2026-11-15 through 2026-11-21 UTC.")).toBeLessThan(view.indexOf("Export these dates"));
+  });
+
+  test("keeps receipt and active key actions available in the narrow layouts", () => {
+    fixture.capabilities["collectors:manage"] = true;
+    fixture.credentials = [
+      { _id: "active", name: "Production", keyPrefix: "ugw_active", revokedAt: null, scope: "ingest", lastSuccessAt: null },
+      { _id: "revoked", name: "Retired", keyPrefix: "ugw_retired", revokedAt: Date.UTC(2026, 10, 20), scope: "ingest", lastSuccessAt: null },
+    ];
+    const view = render();
+    const mobileReceipts = view.match(/<ul[^>]*aria-label="Recent gateway receipts"[\s\S]*?<\/ul>/)?.[0];
+    const mobileKeys = view.match(/<ul[^>]*aria-label="Project gateway keys"[\s\S]*?<\/ul>/)?.[0];
+    expect(mobileReceipts).toContain('aria-label="View receipt request:123"');
+    expect(mobileKeys).toContain('aria-label="Rotate Production"');
+    expect(mobileKeys).toContain('aria-label="Revoke Production"');
+    expect(mobileKeys).not.toContain('aria-label="Rotate Retired"');
+    expect(view).toContain('aria-current="page" aria-label="Gateway"');
   });
 
   test("distinguishes an empty date range, missing charges, reported zero, and partial coverage", () => {

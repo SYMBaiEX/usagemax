@@ -12,6 +12,7 @@ import type { FunctionReturnType } from "convex/server";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { CopyButton } from "./copy-button";
+import { getWorkspaceNavigation, WorkspaceNavigation } from "./workspace-navigation";
 import styles from "./workspace.module.css";
 import gateway from "./gateway-workspace.module.css";
 
@@ -67,8 +68,8 @@ function isRequestId(value: string) {
 
 export function GatewayWorkspace(props: GatewayProps) {
   return (
-    <div className={`shell ${styles.workspace}`}>
-      <header className={`${styles.header} ${gateway.header}`}>
+    <div className={`shell ${styles.workspace} ${styles.appWorkspace}`}>
+      <header className={`${styles.header} ${styles.appHeader} ${gateway.header}`}>
         <h1>Inference gateway</h1>
         <Link className="button button-outline" href="/workspace">Back to workspace</Link>
       </header>
@@ -105,7 +106,14 @@ function GatewayAccess(props: GatewayProps) {
       </section>
     );
   }
-  return <GatewayProjects key={overview.workspace.id} overview={overview} {...props} />;
+  return (
+    <div className={styles.appLayout}>
+      <WorkspaceNavigation {...getWorkspaceNavigation(overview)} selected="Gateway" />
+      <div className={styles.appContent}>
+        <GatewayProjects key={overview.workspace.id} overview={overview} {...props} />
+      </div>
+    </div>
+  );
 }
 
 function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayProps & { overview: Overview }) {
@@ -137,7 +145,7 @@ function GatewayProjects({ overview, projectHint, receiptHint, today }: GatewayP
         ) : (
           <>
             {options.length > 0 && (
-              <div className={styles.form}>
+              <div className={`${styles.form} ${gateway.touchForm}`}>
                 <label>
                   Project
                   <select value={project?._id ?? ""} onChange={(event) => selectProject(event.target.value)} disabled={locked}>
@@ -245,7 +253,7 @@ function GatewayEvalRun({ run }: { run: FunctionReturnType<typeof api.gatewayEva
   const comparison = gate === null ? "Baseline comparison skipped" : gate.passed ? "Baseline passed" : "Quality regression";
 
   return (
-    <details className={styles.item}>
+    <details className={`${styles.item} ${gateway.disclosure}`}>
       <summary>{run.runId} · {fixture ? "Fixture" : "Live Sonnely"} · {passed}/{results.length} cases passed · {comparison}</summary>
       <p className={styles.hint}>{report.dataset} {report.datasetVersion} · {report.evaluator} · <time dateTime={new Date(run.createdAt).toISOString()}>{utc(run.createdAt)}</time></p>
       <dl className={gateway.facts}>
@@ -254,8 +262,8 @@ function GatewayEvalRun({ run }: { run: FunctionReturnType<typeof api.gatewayEva
         <div><dt>P95 latency</dt><dd>{p95 === undefined ? "—" : `${integer.format(p95)} ms`}</dd></div>
         {run.baselineRunId && <div><dt>Baseline run</dt><dd>{run.baselineRunId}</dd></div>}
       </dl>
-      <div className={styles.scroll} role="region" aria-label="Evaluation routes" tabIndex={0}>
-        <table className={styles.table}>
+      <div className={`${styles.scroll} ${gateway.scrollRegion}`} role="region" aria-label="Evaluation routes" tabIndex={0}>
+        <table className={`${styles.table} ${gateway.metricsTable}`}>
           <thead><tr><th scope="col">Route</th><th scope="col">Provider</th><th scope="col">Model</th><th scope="col">Cases passed</th></tr></thead>
           <tbody>{report.routes.map((route) => (
             <tr key={route.id}>
@@ -286,7 +294,7 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
   }
   const partialChargeCoverage = chargeCovered !== undefined && chargeCovered > 0 && chargeCovered < requests;
   const rules = { provider_errors: "Provider errors", slow_provider: "Slow provider", billing_pending: "Pending billing" };
-  return <section className={styles.item} aria-label="Gateway analytics">
+  return <section className={`${styles.item} ${gateway.analytics}`} aria-label="Gateway analytics">
     <h3>Gateway analytics</h3>
     <p className={styles.hint}>Based on up to {integer.format(report.limit)} of the most recent retained receipts.</p>
     <dl className={gateway.facts}>
@@ -316,7 +324,7 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
     <GatewayBreakdown label="Daily activity" rows={report.daily} />
     <GatewayBreakdown label="Provider breakdown" rows={report.providers} />
     <GatewayBreakdown label="Model breakdown" rows={report.models} />
-    <details className={styles.item}>
+    <details className={`${styles.item} ${gateway.disclosure}`}>
       <summary>Operational alerts</summary>
       <p className={styles.hint}>{alerts.evaluatedAt === null
         ? "Alert evaluation pending."
@@ -338,10 +346,10 @@ function milliseconds(sample: Report["overall"]["latency"]) {
 function GatewayBreakdown({ label, rows }: { label: string; rows: Report["daily"] }) {
   if (!rows.length) return null;
   return (
-    <details className={styles.item}>
+    <details className={`${styles.item} ${gateway.disclosure}`}>
       <summary>{label}</summary>
-      <div className={styles.scroll} role="region" aria-label={label} tabIndex={0}>
-        <table className={styles.table}>
+      <div className={`${styles.scroll} ${gateway.scrollRegion}`} role="region" aria-label={label} tabIndex={0}>
+        <table className={`${styles.table} ${gateway.metricsTable}`}>
           <thead><tr>
             <th scope="col">Name</th><th scope="col">Requests</th><th scope="col">Attempts</th>
             <th scope="col">P95 settlement</th><th scope="col">Known provider cost</th>
@@ -414,10 +422,15 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
     openReceipt(requestId);
   }
 
+  function chooseRecentReceipt(requestId: string) {
+    setSearch(requestId);
+    openReceipt(requestId);
+  }
+
   return (
     <section className={`${styles.panel} ${gateway.section}`} id="gateway-receipts" aria-labelledby="gateway-receipts-title">
       <h2 id="gateway-receipts-title">Request receipts</h2>
-      <form className={styles.form} onSubmit={findReceipt}>
+      <form className={`${styles.form} ${gateway.touchForm} ${gateway.stackForm}`} onSubmit={findReceipt}>
         <label>
           Request ID
           <input
@@ -443,7 +456,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
         </div>
       )}
       <h3 className={gateway.rangeHeading}>Settlement dates</h3>
-      <form className={styles.form} aria-label="Settlement dates" onSubmit={applyRange} onChange={(event) => {
+      <form className={`${styles.form} ${gateway.touchForm} ${gateway.dates}`} aria-label="Settlement dates" onSubmit={applyRange} onChange={(event) => {
         const field = event.currentTarget.elements.namedItem("gateway-through") as HTMLInputElement;
         field.setCustomValidity("");
       }}>
@@ -464,7 +477,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
       ) : (
         <>
           {page.truncated && <p className={styles.hint}>Showing the latest 50 receipts. Find an older receipt by request ID.</p>}
-          <div className={`${styles.scroll} ${gateway.receiptsList} ${gateway.scrollRegion}`} role="region" aria-label="Recent gateway receipts" tabIndex={0}>
+          <div className={`${styles.scroll} ${gateway.desktopTable} ${gateway.receiptsTable} ${gateway.scrollRegion}`} role="region" aria-label="Recent gateway receipts" tabIndex={0}>
             <table className={styles.table}>
               <thead>
                 <tr>
@@ -478,9 +491,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
                 {page.receipts.map((row) => (
                   <tr key={row.requestId}>
                     <td>
-                      <button type="button" onClick={() => { setSearch(row.requestId); openReceipt(row.requestId); }} aria-pressed={requested === row.requestId} aria-label={`View receipt ${row.requestId}`}>
-                        {row.requestId}
-                      </button>
+                      <ReceiptButton requestId={row.requestId} selected={requested === row.requestId} onSelect={chooseRecentReceipt} />
                       <small>{row.resolvedModel ?? row.model}</small>
                     </td>
                     <td>{row.provider}</td>
@@ -491,9 +502,29 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
               </tbody>
             </table>
           </div>
+          <ul className={gateway.mobileRecords} role="list" aria-label="Recent gateway receipts">
+            {page.receipts.map((row) => (
+              <li key={row.requestId}>
+                <ReceiptButton requestId={row.requestId} selected={requested === row.requestId} onSelect={chooseRecentReceipt} />
+                <p className={gateway.recordMeta}>{row.resolvedModel ?? row.model} · {row.provider}</p>
+                <p className={gateway.receiptStatus}>
+                  <time dateTime={new Date(row.settledAt).toISOString()}>{utc(row.settledAt)}</time>
+                  <span>{states[row.status]}</span>
+                </p>
+              </li>
+            ))}
+          </ul>
         </>
       )}
     </section>
+  );
+}
+
+function ReceiptButton({ requestId, selected, onSelect }: { requestId: string; selected: boolean; onSelect: (requestId: string) => void }) {
+  return (
+    <button className={gateway.receiptButton} type="button" onClick={() => onSelect(requestId)} aria-pressed={selected} aria-label={`View receipt ${requestId}`}>
+      {requestId}
+    </button>
   );
 }
 
@@ -609,7 +640,7 @@ function GatewayCredentials({ projectId, canReport, locked, setProjectPending }:
   return (
     <section className={`${styles.panel} ${gateway.section}`} id="gateway-keys" aria-labelledby="gateway-keys-title" aria-busy={locked}>
       <h2 id="gateway-keys-title">Gateway keys</h2>
-      <form className={styles.form} onSubmit={createKey}>
+      <form className={`${styles.form} ${gateway.touchForm} ${gateway.stackForm}`} onSubmit={createKey}>
         <label>Key name<input name="name" required maxLength={80} placeholder="Production gateway" disabled={locked} /></label>
         <label>
           Scope
@@ -649,7 +680,7 @@ function GatewayCredentials({ projectId, canReport, locked, setProjectPending }:
       ) : (
         <>
           {page.truncated && <p className={styles.hint}>Key history is truncated.</p>}
-          <div className={styles.scroll} role="region" aria-label="Project gateway keys" tabIndex={0}>
+          <div className={`${styles.scroll} ${gateway.desktopTable} ${gateway.scrollRegion}`} role="region" aria-label="Project gateway keys" tabIndex={0}>
             <table className={styles.table}>
               <thead><tr><th scope="col">Name</th><th scope="col">Scope</th><th scope="col">Last success</th><th scope="col">Actions</th></tr></thead>
               <tbody>
@@ -659,20 +690,41 @@ function GatewayCredentials({ projectId, canReport, locked, setProjectPending }:
                     <td>{scopeLabel(key.scope)}</td>
                     <td>{key.lastSuccessAt === null ? "Never" : utc(key.lastSuccessAt)}</td>
                     <td>
-                      {key.revokedAt === null && (key.scope === "ingest" || canReport) && (
-                        <>
-                          <button type="button" disabled={locked} onClick={() => manageKey(key, "rotate")} aria-label={`Rotate ${key.name}`}>Rotate</button>
-                          <button type="button" disabled={locked} onClick={() => manageKey(key, "revoke")} aria-label={`Revoke ${key.name}`}>Revoke</button>
-                        </>
-                      )}
+                      <CredentialActions credential={key} canReport={canReport} locked={locked} onManage={manageKey} />
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          <ul className={gateway.mobileRecords} role="list" aria-label="Project gateway keys">
+            {page.credentials.map((key) => (
+              <li key={key._id}>
+                <strong className={gateway.recordName}>{key.name}</strong>
+                <p className={gateway.recordMeta}>{key.keyPrefix}… · {key.revokedAt === null ? "Active" : "Revoked"}</p>
+                <dl className={gateway.recordFacts}>
+                  <div><dt>Scope</dt><dd>{scopeLabel(key.scope)}</dd></div>
+                  <div><dt>Last success</dt><dd>{key.lastSuccessAt === null ? "Never" : utc(key.lastSuccessAt)}</dd></div>
+                </dl>
+                <CredentialActions credential={key} canReport={canReport} locked={locked} onManage={manageKey} />
+              </li>
+            ))}
+          </ul>
         </>
       )}
     </section>
+  );
+}
+
+function CredentialActions({ credential, canReport, locked, onManage }: {
+  credential: Credential; canReport: boolean; locked: boolean;
+  onManage: (credential: Credential, operation: "rotate" | "revoke") => void;
+}) {
+  if (credential.revokedAt !== null || (credential.scope === "report" && !canReport)) return null;
+  return (
+    <div className={gateway.keyActions}>
+      <button type="button" disabled={locked} onClick={() => onManage(credential, "rotate")} aria-label={`Rotate ${credential.name}`}>Rotate</button>
+      <button type="button" disabled={locked} onClick={() => onManage(credential, "revoke")} aria-label={`Revoke ${credential.name}`}>Revoke</button>
+    </div>
   );
 }
