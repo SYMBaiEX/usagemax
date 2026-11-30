@@ -214,6 +214,7 @@
   border: 0;
   opacity: 0;
   cursor: crosshair;
+  touch-action: pan-y;
 }
 
 .dates {

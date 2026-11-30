@@ -4,6 +4,7 @@ import { describe, expect, test, vi } from "vitest";
 import { getFunctionName } from "convex/server";
 import { readFileSync, writeFileSync } from "node:fs";
 import type { AnchorHTMLAttributes } from "react";
+import { workspaceRoute } from "@/lib/product-navigation";
 import { Workspace, Ledger, Teams, Budgets } from "./workspace-view";
 
 const fixture = vi.hoisted(() => ({
@@ -337,6 +338,23 @@ describe("workspace product surfaces", () => {
     }} />);
     expect(history).toContain("dataset=daily&amp;from=2026-09-01&amp;through=2026-09-30&amp;model=swe-2.1&amp;source=devin");
     expect(history).toMatch(/<option value="devin" selected="">/);
+    expect(workspaceRoute({ tab: "usage", from: "2026-09-01", through: "2026-09-30", section: "provider-usage" }).href)
+      .toBe("/workspace?tab=usage&from=2026-09-01&through=2026-09-30&section=provider-usage#provider-usage");
+  });
+  test("groups workspace navigation while hiding sections the current role cannot use", () => {
+    const access = fixture.overview.capabilities["finance:read"];
+    try {
+      fixture.overview.capabilities["finance:read"] = false;
+      const html = renderToStaticMarkup(<Workspace />);
+      expect(html).toContain('aria-label="Collapse sidebar"');
+      expect(html).toContain('aria-label="Workspace sections"');
+      expect(html).toContain('aria-label="Analytics"');
+      expect(html).toContain('href="/workspace?tab=teams"');
+      expect(html).not.toContain('href="/workspace?tab=usage"');
+      expect(html).not.toContain('href="/workspace/gateway"');
+    } finally {
+      fixture.overview.capabilities["finance:read"] = access;
+    }
   });
   test("distinguishes pending data, an empty period, and a workspace with no usage source", () => {
     try {

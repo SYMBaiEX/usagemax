@@ -1,0 +1,217 @@
+.sidebar {
+  --sidebar-width: 176px;
+  position: sticky;
+  top: 12px;
+  z-index: 2;
+  display: grid;
+  width: var(--sidebar-width);
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+}
+
+.sidebar[data-collapsed="true"] {
+  --sidebar-width: 56px;
+}
+
+.desktopHeader {
+  display: flex;
+  min-height: 48px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px 5px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sidebarLabel {
+  color: var(--ink);
+  font-size: .8125rem;
+  font-weight: 650;
+}
+
+.collapse {
+  display: grid;
+  width: 35px;
+  height: 35px;
+  flex: 0 0 auto;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.collapse:hover, .link:hover, .mobileToggle:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.collapse:focus-visible, .link:focus-visible, .mobileToggle:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--orange-dark));
+  outline-offset: 2px;
+}
+
+.nav {
+  display: grid;
+  padding: 4px 7px 8px;
+}
+
+.group {
+  min-width: 0;
+  padding: 8px 0 2px;
+}
+
+.group + .group {
+  margin-top: 5px;
+  border-top: 1px solid var(--line);
+}
+
+.groupLabel {
+  padding: 0 8px 5px;
+  color: var(--ink-faint);
+  font-size: .6875rem;
+  font-weight: 600;
+}
+
+.group ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.link {
+  position: relative;
+  display: flex;
+  min-height: 38px;
+  min-width: 0;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  color: var(--ink-soft);
+  font-size: .8125rem;
+  line-height: 1.2;
+}
+
+.link svg, .mobileToggle svg {
+  flex: 0 0 auto;
+}
+
+.link[aria-current="page"] {
+  border-color: color-mix(in srgb, var(--orange) 25%, var(--line));
+  background: var(--accent-soft);
+  color: var(--orange-dark);
+  font-weight: 650;
+}
+
+.mobileToggle {
+  display: none;
+}
+
+@media (min-width: 1024px) {
+  .sidebar[data-collapsed="true"] .desktopHeader {
+    justify-content: center;
+    padding-inline: 0;
+  }
+  .sidebar[data-collapsed="true"] :is(.sidebarLabel, .groupLabel, .linkLabel) {
+    display: none;
+  }
+  .sidebar[data-collapsed="true"] .link {
+    justify-content: center;
+    padding-inline: 0;
+  }
+  .sidebar[data-collapsed="true"] .link:is(:hover, :focus-visible) .linkLabel {
+    position: absolute;
+    z-index: 3;
+    inset-inline-start: calc(100% + 7px);
+    display: block;
+    width: max-content;
+    padding: 7px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--paper-raised);
+    color: var(--ink);
+    pointer-events: none;
+  }
+}
+
+@media (min-width: 1024px) and (max-height: 710px) {
+  .sidebar { position: static; }
+}
+
+@media (max-width: 1023px) {
+  .sidebar, .sidebar[data-collapsed="true"] {
+    position: static;
+    width: 100%;
+  }
+  .desktopHeader {
+    display: none;
+  }
+  .mobileToggle {
+    display: flex;
+    min-width: 0;
+    min-height: 44px;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border: 0;
+    border-radius: 11px;
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+    font: inherit;
+    text-align: start;
+  }
+  .mobileToggle svg {
+    color: var(--ink-soft);
+  }
+  .mobileSection {
+    font-weight: 650;
+  }
+  .mobileLabel {
+    margin-inline-start: auto;
+    color: var(--ink-soft);
+    font-size: .75rem;
+  }
+  .sidebar[data-menu-open="false"] .nav {
+    display: none;
+  }
+  .sidebar[data-menu-open="true"] .mobileChevron {
+    transform: rotate(180deg);
+  }
+  .nav {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+    gap: 8px 12px;
+    padding: 4px 8px 9px;
+    border-top: 1px solid var(--line);
+  }
+  .group + .group {
+    margin-top: 0;
+    border-top: 0;
+  }
+  .group ul {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 115px), 1fr));
+  }
+  .link {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .collapse, .link, .mobileToggle {
+    transition: background-color .16s ease, color .16s ease;
+  }
+  .mobileChevron {
+    transition: transform .16s ease;
+  }
+  :global([data-motion="off"]) .mobileChevron {
+    transition: none;
+  }
+}

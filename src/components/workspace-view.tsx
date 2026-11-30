@@ -5,7 +5,7 @@
 
 import Link from "next/link";
 import { accountOnboardingHref, connectComputerHref, connectTelemetryHref, gatewayHref, signInHref, workspaceHref, workspaceUsageHref, type WorkspaceTab, type WorkspaceUsageFilters } from "@/lib/product-navigation";
-import { createContext, useContext, useDeferredValue, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Authenticated,
@@ -24,6 +24,7 @@ import { dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trailingDayCuto
 import { AuthNavigation } from "./auth-navigation";
 import { useUtcDay } from "./use-utc-day";
 import { WorkspaceDashboard } from "./workspace-dashboard";
+import { getWorkspaceNavigation, WorkspaceNavigation } from "./workspace-navigation";
 import styles from "./workspace.module.css";
 
 type Overview = FunctionReturnType<typeof api.workspaces.overview>;
@@ -227,31 +228,52 @@ function More({ status, load }: { status: string; load: (n: number) => void }) {
 function Table({
   headings,
   children,
-  label = "Scrollable data table",
+  label,
 }: {
   headings: string[];
   children: ReactNode;
-  label?: string;
+  label: string;
 }) {
+  const scroll = useRef<HTMLDivElement>(null);
+  const hintId = useId();
+  const [overflowing, setOverflowing] = useState(false);
+
+  useEffect(() => {
+    const region = scroll.current;
+    const table = region?.firstElementChild;
+    if (!region || !table) return;
+    const observer = new ResizeObserver(() => {
+      setOverflowing(region.clientWidth > 0 && region.scrollWidth > region.clientWidth);
+    });
+    observer.observe(region);
+    observer.observe(table);
+    return () => observer.disconnect();
+  }, []);
+
   return (
-    <div
-      className={styles.scroll}
-      tabIndex={0}
-      role="region"
-      aria-label={label}
-    >
-      <table className={styles.table}>
-        <thead>
-          <tr>
-            {headings.map((h) => (
-              <th scope="col" key={h}>
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>{children}</tbody>
-      </table>
+    <div className={styles.tableFrame}>
+      {overflowing && <p id={hintId} className={styles.scrollHint}>Scroll for more columns</p>}
+      <div
+        className={styles.scroll}
+        ref={scroll}
+        tabIndex={overflowing ? 0 : undefined}
+        role="region"
+        aria-label={label}
+        aria-describedby={overflowing ? hintId : undefined}
+      >
+        <table className={styles.table}>
+          <thead>
+            <tr>
+              {headings.map((h) => (
+                <th scope="col" key={h}>
+                  {h}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>{children}</tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -360,19 +382,8 @@ export function Workspace({ tab = "Overview", billingStatus, usageFilters }: Wor
     .slice(0, 2)
     .map((part) => part[0]?.toUpperCase())
     .join("") || "U";
-  const tabs: WorkspaceTab[] = [
-    "Overview",
-    cap["finance:read"] && "Usage",
-    cap["finance:read"] && "Activity",
-    "Teams",
-    cap["finance:read"] && "Ledger",
-    cap["finance:read"] && "Budgets",
-    cap["finance:read"] && "Savings",
-    overview.policy.enterprise && cap["integrations:manage"] && "Connections",
-    cap["billing:read"] && "Billing",
-    "Settings",
-  ].filter((item): item is WorkspaceTab => Boolean(item));
-  const selected = tabs.includes(tab) ? tab : "Overview";
+  const navigation = getWorkspaceNavigation(overview);
+  const selected = navigation.tabs.includes(tab) ? tab : "Overview";
   return (
     <Timezone.Provider value={preferences?.timezone ?? "UTC"}>
       <Operations.Provider value={{ run, busy }}>
@@ -416,11 +427,6 @@ export function Workspace({ tab = "Overview", billingStatus, usageFilters }: Wor
                 </select>
               </label>
             )}
-            {(cap["finance:read"] || cap["collectors:manage"]) && (
-              <Link className="button button-outline" href="/workspace/gateway">
-                Gateway
-              </Link>
-            )}
             {cap["workspace:manage"] && (
               <button
                 className="button button-outline"
@@ -460,19 +466,7 @@ export function Workspace({ tab = "Overview", billingStatus, usageFilters }: Wor
           </Panel>
         )}
         <div className={styles.appLayout}>
-          <nav className={styles.tabs} aria-label="Workspace sections">
-            {tabs.map((item) => (
-              <Link
-                key={item}
-                href={workspaceHref(item)}
-                scroll={false}
-                onClick={() => setMessage("")}
-                aria-current={selected === item ? "page" : undefined}
-              >
-                {item}
-              </Link>
-            ))}
-          </nav>
+          <WorkspaceNavigation {...navigation} selected={selected} onNavigate={() => setMessage("")} />
           <div className={styles.appContent}>
             {tab !== selected && (
               <p className={styles.notice} role="status">
@@ -989,6 +983,7 @@ function Activity() {
           parent ID; these counts are not added to lifetime totals.
         </p>
         <Table
+          label="Agent activity"
           headings={[
             "Agent",
             "Parent",
@@ -1025,7 +1020,7 @@ function Activity() {
         <More status={agents.status} load={agents.loadMore} />
       </Panel>
       <Panel title="Outcomes · last 30 days" eyebrow="SIGNALS">
-        <Table headings={["Request", "Outcome", "Observed"]}>
+        <Table label="Request outcomes" headings={["Request", "Outcome", "Observed"]}>
           {outcomes.results.map((row) => (
             <tr key={row._id}>
               <td>{row.logicalRequestId}</td>
@@ -1292,7 +1287,7 @@ export function Teams({ overview }: { overview: Overview }) {
           {members.status === "LoadingFirstPage" ? (
             <LoadingState label="Loading workspace members…" />
           ) : members.results.length ? (
-          <Table headings={["Member", "Role", "Status", "Access"]}>
+          <Table label="Workspace members" headings={["Member", "Role", "Status", "Access"]}>
             {members.results.map((m) => (
               <tr key={m.id}>
                 <td>
@@ -1544,7 +1539,7 @@ function TeamMembers({
       {rows.status === "LoadingFirstPage" ? (
         <LoadingState label="Loading team members…" />
       ) : rows.results.length ? (
-      <Table headings={["Name", "Team role", "Joined", ""]}>
+      <Table label={`${team?.name ?? "Team"} members`} headings={["Name", "Team role", "Joined", ""]}>
         {rows.results.map((row) => (
           <tr key={row._id}>
             <td>{row.name}</td>
@@ -1680,6 +1675,7 @@ export function Ledger({ overview }: { overview: Overview }) {
           ))}
         </div>
         <Table
+          label="Ledger entries"
           headings={[
             "Date",
             "Provider / account",
@@ -1986,7 +1982,7 @@ function Savings({ editable }: { editable: boolean }) {
         Propose a change, approve it, measure it, then record the result.
         Potential savings never masquerade as measured savings.
       </p>
-      <Table headings={["Action", "State", "Potential", "Observed", ""]}>
+      <Table label="Savings actions" headings={["Action", "State", "Potential", "Observed", ""]}>
         {rows.results.map((row) => (
           <tr key={row._id}>
             <td>
