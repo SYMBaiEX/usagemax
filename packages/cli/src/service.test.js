@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -51,6 +51,38 @@ test("retains the Devin database override without persisting the provider key", 
     DEVIN_DATA_DIR: "/logs/Devin sessions",
     DEVIN_API_KEY: "secret",
   }), { DEVIN_DATA_DIR: "/logs/Devin sessions" });
+});
+
+test("service install anchors the Devin database override to the interactive paths", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "usagemax-service-devin-"));
+  try {
+    await writeFile(join(directory, "config.json"), "linked");
+    const home = join(directory, "interactive");
+    const settingsPath = join(directory, "service.json");
+    const options = {
+      directory, home: directory, platform: "linux", cli: fileURLToPath(import.meta.url),
+      executeCommand: async () => ({ stdout: "active" }),
+    };
+    for (const [override, expected] of [
+      [" ", " "],
+      ["~/Devin sessions", join(home, "Devin sessions")],
+      ["~\\Devin sessions", join(home, "Devin sessions")],
+      ["~", home],
+      [join(directory, "sessions"), join(directory, "sessions")],
+      [" ./Devin sessions ", resolve("Devin sessions")],
+    ]) {
+      await manageService("install", { ...options, env: {
+        HOME: home, DEVIN_DATA_DIR: override, DEVIN_API_KEY: "secret", CODEX_HOME: "./codex",
+      } });
+      const { env } = JSON.parse(await readFile(settingsPath, "utf8"));
+      assert.deepEqual(env, { DEVIN_DATA_DIR: expected, CODEX_HOME: "./codex" });
+    }
+    const env = {};
+    assert.equal((await runScheduledSync(directory, async () => {}, { env })).status, "ok");
+    assert.deepEqual(env, { DEVIN_DATA_DIR: resolve("Devin sessions"), CODEX_HOME: "./codex" });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("launchd is a low-priority interval job with a branded runtime and no KeepAlive, shell, or log growth", () => {

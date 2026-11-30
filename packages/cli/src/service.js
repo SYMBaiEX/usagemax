@@ -5,6 +5,8 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
+import { ccusageHome, devinDatabases } from "./sources.js";
+
 const execute = promisify(execFile);
 const ENV_KEYS = [
   "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA", "WSL_DISTRO_NAME",
@@ -197,7 +199,12 @@ export async function manageService(action, { directory, cli, minutes, env = pro
     try { await executeCommand(plan.probe); registered = true; } catch { /* Missing registration can be repaired. */ }
     if (registered) for (const command of plan.uninstall) await executeCommand(command);
   }
-  const next = { version: 1, minutes: intervalMinutes(minutes ?? settings?.minutes ?? 15), configHome, env: capturedEnvironment(env), installedAt: new Date().toISOString() };
+  const serviceEnv = capturedEnvironment(env);
+  if (serviceEnv.DEVIN_DATA_DIR?.trim()) {
+    const [database] = devinDatabases({ env, home: ccusageHome(env, home) });
+    serviceEnv.DEVIN_DATA_DIR = dirname(database);
+  }
+  const next = { version: 1, minutes: intervalMinutes(minutes ?? settings?.minutes ?? 15), configHome, env: serviceEnv, installedAt: new Date().toISOString() };
   await atomicWrite(settingsPath, JSON.stringify(next));
   for (const [file, content] of plan.files) await atomicWrite(file, content);
   try {
