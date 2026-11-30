@@ -157,7 +157,10 @@ comma-separated roots that each contain `sessions/` to collect custom paths.
 UsageMax reads Devin CLI and Devin Local token counters from
 `~/.local/share/devin/cli/sessions.db` on macOS and Linux, or
 `%APPDATA%\devin\cli\sessions.db` on Windows. Set `DEVIN_DATA_DIR` to the directory
-containing a custom database. Node 22.13+, Bun, and systems with the `sqlite3`
+containing a custom database. Run `usagemax service install` with that variable
+set to keep the same path on scheduled syncs. In WSL, the collector can use the
+selected Windows user's database when there is no local Devin database.
+Node 22.13+, Bun, and systems with the `sqlite3`
 command can read it. Run `usagemax sync --full` to import retained history.
 Model names and token counts appear in workspace History. UsageMax records an
 unknown dollar cost when Devin provides only token usage.

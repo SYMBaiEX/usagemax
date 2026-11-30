@@ -46,6 +46,13 @@ test("only explicit discovery environment is persisted; no credentials", () => {
   assert.deepEqual(capturedEnvironment({ PATH: "/bin", CODEX_HOME: "/logs", CLAUDE_CONFIG_DIR: "", USAGEMAX_OFFLINE_PRICING: "1", OPENAI_API_KEY: "secret", USAGEMAX_TOKEN: "secret", NODE_OPTIONS: "--import=evil", HOME: "/another-user" }), { PATH: "/bin", CODEX_HOME: "/logs", CLAUDE_CONFIG_DIR: "", USAGEMAX_OFFLINE_PRICING: "1" });
 });
 
+test("retains the Devin database override without persisting the provider key", () => {
+  assert.deepEqual(capturedEnvironment({
+    DEVIN_DATA_DIR: "/logs/Devin sessions",
+    DEVIN_API_KEY: "secret",
+  }), { DEVIN_DATA_DIR: "/logs/Devin sessions" });
+});
+
 test("launchd is a low-priority interval job with a branded runtime and no KeepAlive, shell, or log growth", () => {
   const plan = servicePlan({ ...options, platform: "darwin" });
   const plist = plan.files[0][1];
