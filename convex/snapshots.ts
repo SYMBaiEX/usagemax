@@ -461,7 +461,7 @@ export const commitPartition = internalMutation({
               ? prior.priceCorrection.appliedAt : args.now,
           };
           current = { ...current, costMicros: quote.costMicros };
-          basis = "api-equivalent";
+          basis = quote.costBasis;
         } else if (prior?.priceCorrection && unchangedUsage) {
           // An existing server correction wins over a replay of the same
           // usage counters from an older collector catalog.
@@ -521,6 +521,11 @@ export const commitPartition = internalMutation({
       ).unique();
       if (!isZero(change.delta)) {
         if (!priorDaily && counterFields.some((field) => change.delta[field] < 0)) throw new ConvexError("PROJECTION_UNDERFLOW");
+        const priorSnapshot = change.prior;
+        // The whole prior daily row was unpriced if it matches this collector's snapshot.
+        const fillsMissingEstimate = change.basis === "estimated" && change.priceCorrection !== undefined
+          && priorDaily?.costBasis === "unknown" && priorSnapshot?.costBasis === "unknown"
+          && counterFields.every((field) => (priorDaily[field] ?? 0) === priorSnapshot[field]);
         const dailyUpdate = {
           inputTokens: nextValue(priorDaily?.inputTokens ?? 0, change.delta.inputTokens),
           outputTokens: nextValue(priorDaily?.outputTokens ?? 0, change.delta.outputTokens),
@@ -533,7 +538,7 @@ export const commitPartition = internalMutation({
           requests: nextValue(priorDaily?.requests ?? 0, change.delta.requests),
           errors: nextValue(priorDaily?.errors ?? 0, change.delta.errors),
           sessions: priorDaily?.sessions ?? 0,
-          costBasis: mergeBasis(priorDaily?.costBasis, change.basis),
+          costBasis: fillsMissingEstimate ? change.basis : mergeBasis(priorDaily?.costBasis, change.basis),
           updatedAt: args.now,
         };
         if (priorDaily) {

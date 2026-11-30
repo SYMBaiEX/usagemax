@@ -48,6 +48,21 @@ describe("verified first-party pricing", () => {
     expect(findVerifiedRateCard(provider, model, day)?.standard).toMatchObject({ input, output, cacheRead });
   });
 
+  it.each([
+    ["swe-2.0", "2026-09-10", 603],
+    ["swe-2.0-flash", "2026-11-04", 33],
+    ["swe-2.1", "2026-11-24", 402],
+  ])("estimates %s using separate cache reads and flat cache writes", (model, day, costMicros) => {
+    const usage = { provider: "cognition", model, day, cacheWriteTokens: 100, totalTokens: 230 };
+    expect(quote(usage)).toMatchObject({
+      costMicros,
+      pricingSource: "https://docs.devin.ai/desktop/models",
+    });
+    const beforeLaunch = new Date(Date.parse(day) - 86_400_000).toISOString().slice(0, 10);
+    expect(quote({ ...usage, day: beforeLaunch })).toBeNull();
+    expect(quote({ ...usage, model: `${model}-unverified` })).toBeNull();
+  });
+
   it("leaves launch and price cutover days uncovered", () => {
     expect(findVerifiedRateCard("openai", "gpt-6.2-astra", "2026-11-17")).toBeNull();
     expect(findVerifiedRateCard("openai", "gpt-5.6-sol", "2026-08-20")?.standard.input).toBe(5);
