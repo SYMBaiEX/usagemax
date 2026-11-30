@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { GET, POST } from "@/app/api/v1/gateway/evals/route";
+import { POST as validateReceiptBatch } from "@/app/api/v1/gateway/receipt-validation/route";
 import { createGatewayClient, GatewayError, type GatewayEvalRun } from "../../packages/gateway-client/src/client";
 import { forwardGatewayRequest } from "./gateway-api";
 
@@ -42,6 +43,27 @@ test("the TypeScript client sends a bounded report query and exposes retry guida
   expect(String(url)).toBe("https://usagemax.com/api/v1/gateway/receipts?from=2026-11-21&through=2026-11-21&limit=10");
   expect(new Headers(options?.headers).get("authorization")).toBe(`Bearer ${key}`);
   expect(options?.redirect).toBe("error");
+});
+
+test("the TypeScript client sends receipt candidates through the private validation facade", async () => {
+  vi.stubEnv("NEXT_PUBLIC_CONVEX_SITE_URL", "https://convex.example");
+  const result = {
+    valid: false,
+    results: [{ index: 0, valid: false, error: "invalid_gateway_receipt" }],
+  };
+  const send = vi.fn<(url: URL, init?: RequestInit) => Promise<Response>>(async () => Response.json(result));
+  vi.stubGlobal("fetch", send);
+  const client = createGatewayClient({
+    token: key,
+    fetchImpl: (input, init) => validateReceiptBatch(new Request(input, init)),
+  });
+  const candidates = [null];
+  await expect(client.validateReceipts(candidates)).resolves.toEqual(result);
+  const [[url, init]] = send.mock.calls;
+  expect(url.href).toBe("https://convex.example/v1/gateway/receipt-validation");
+  expect(init?.method).toBe("POST");
+  expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${key}`);
+  expect(JSON.parse(new TextDecoder().decode(init?.body as ArrayBuffer))).toEqual({ receipts: candidates });
 });
 
 test("the TypeScript client publishes and reads hosted evals through the API facade", async () => {

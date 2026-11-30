@@ -173,11 +173,16 @@ class GatewayClient:
 
     def write_receipts(self, receipts: Sequence[Mapping[str, Any]]) -> JsonObject:
         """Send 1–50 settled receipts using an ingest key. Inspect every item result."""
+        return self._receipt_batch("/api/v1/gateway/receipts", receipts)
+
+    def validate_receipts(self, receipts: Sequence[object]) -> JsonObject:
+        """Check 1–50 receipt candidates using an ingest key. Results use zero-based indexes."""
+        return self._receipt_batch("/api/v1/gateway/receipt-validation", receipts)
+
+    def _receipt_batch(self, path: str, receipts: Sequence[object]) -> JsonObject:
         if not 1 <= len(receipts) <= 50:
             raise ValueError("A gateway batch must contain 1 to 50 receipts")
-        return self._http.request(
-            "/api/v1/gateway/receipts", body={"receipts": list(receipts)}, max_bytes=65_536,
-        )
+        return self._http.request(path, body={"receipts": list(receipts)}, max_bytes=65_536)
 
     def receipts(self, *, start: date | str, through: date | str, limit: int = 50) -> JsonObject:
         return self._http.request(

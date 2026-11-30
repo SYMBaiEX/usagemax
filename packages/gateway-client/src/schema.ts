@@ -35,6 +35,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/gateway/receipt-validation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Check candidate receipts against the ingestion contract using an ingest key. Each result identifies the zero-based input position. Ingestion handles retention and revision checks. */
+        post: operations["validateGatewayReceipts"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/gateway/evals": {
         parameters: {
             query?: never;
@@ -91,6 +108,21 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        GatewayReceiptValidation: {
+            /** @description True when every receipt passes validation. */
+            valid: boolean;
+            results: ({
+                index: number;
+                /** @constant */
+                valid: true;
+            } | {
+                index: number;
+                /** @constant */
+                valid: false;
+                /** @constant */
+                error: "invalid_gateway_receipt";
+            })[];
+        };
         GatewayEvalRun: {
             runId: string;
             baselineRunId?: string;
@@ -521,6 +553,81 @@ export interface operations {
             };
             /** @description The request was not found in this project. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project key rate limit reached. Retry with backoff. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The UsageMax gateway service is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    validateGatewayReceipts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    receipts: components["schemas"]["GatewayReceipt"][];
+                };
+            };
+        };
+        responses: {
+            /** @description Validation results in input order. The endpoint does not store receipts or echo input fields. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayReceiptValidation"];
+                };
+            };
+            /** @description Invalid batch envelope or JSON. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid, revoked, or inactive gateway key. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The gateway key lacks the required scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Body exceeds 64 KiB. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Use application/json. */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };

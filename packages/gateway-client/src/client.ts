@@ -4,6 +4,7 @@ export type GatewayReceipt = components["schemas"]["GatewayReceipt"];
 export type GatewayOperations = components["schemas"]["GatewayOperations"];
 export type GatewayReport = components["schemas"]["GatewayReport"];
 export type GatewayWriteResult = components["schemas"]["GatewayWriteResult"];
+export type GatewayReceiptValidation = components["schemas"]["GatewayReceiptValidation"];
 export type GatewayStatus = components["schemas"]["GatewayStatus"];
 export type GatewayEvalRun = components["schemas"]["GatewayEvalRun"];
 export type GatewayEvalReceipt = components["schemas"]["GatewayEvalReceipt"];
@@ -46,6 +47,9 @@ export function createGatewayClient({
   return {
     write(receipts: GatewayReceipt[]) {
       return request<GatewayWriteResult>("/api/v1/gateway/receipts", { receipts });
+    },
+    validateReceipts(receipts: readonly unknown[]) {
+      return request<GatewayReceiptValidation>("/api/v1/gateway/receipt-validation", { receipts });
     },
     report({ from, through, limit }: { from: string; through: string; limit?: number }) {
       const params = new URLSearchParams({ from, through });

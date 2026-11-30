@@ -2,9 +2,9 @@ import { ConvexError } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { httpAction } from "./_generated/server";
-import { gatewayLimits, isGatewayRequestId, parseGatewayBatch, validateGatewayRange } from "./gatewayContract";
+import { gatewayLimits, isGatewayRequestId, parseGatewayBatch, validateGatewayBatch, validateGatewayRange } from "./gatewayContract";
 import { parseEvalRun } from "./gatewayEvalContract";
-import type { GatewayReceipt, GatewayScope } from "./gatewayContract";
+import type { GatewayScope } from "./gatewayContract";
 import { jsonResponse, sha256 } from "./lib";
 
 const DETAIL_PREFIX = "/v1/gateway/receipts/";
@@ -59,25 +59,44 @@ async function readBody(request: Request) {
   }
 }
 
-export const ingestGatewayReceipts = httpAction(async (ctx, request) => {
-  const keyHash = await keyHashFor(request);
-  if (!keyHash) return errorFor();
+async function readReceiptBatch(request: Request): Promise<{ data: unknown } | Response> {
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
     return jsonResponse({ error: "content_type_must_be_application_json" }, 415);
   }
   const body = await readBody(request).catch(() => undefined);
   if (body === null) return jsonResponse({ error: "payload_too_large" }, 413);
-  let receipts: GatewayReceipt[] | null;
   try {
-    receipts = body ? parseGatewayBatch(JSON.parse(body) as unknown, Date.now()) : null;
+    return { data: body ? JSON.parse(body) as unknown : null };
   } catch {
-    receipts = null;
+    return jsonResponse({ error: "invalid_gateway_batch" }, 400);
   }
+}
+
+export const ingestGatewayReceipts = httpAction(async (ctx, request) => {
+  const keyHash = await keyHashFor(request);
+  if (!keyHash) return errorFor();
+  const batch = await readReceiptBatch(request);
+  if (batch instanceof Response) return batch;
+  const receipts = parseGatewayBatch(batch.data, Date.now());
   if (!receipts) return jsonResponse({ error: "invalid_gateway_batch" }, 400);
   try {
     const hashes = await Promise.all(receipts.map(async (receipt) => ({ receipt, payloadHash: await sha256(JSON.stringify(receipt)) })));
     const result = await ctx.runMutation(internal.gatewayReceipts.receive, { keyHash, receipts: hashes });
     return jsonResponse(result);
+  } catch (error) {
+    return errorFor(error);
+  }
+});
+
+export const validateGatewayReceipts = httpAction(async (ctx, request) => {
+  const keyHash = await keyHashFor(request);
+  if (!keyHash) return errorFor();
+  try {
+    await ctx.runMutation(internal.gatewayCredentials.authorizeReceiptValidation, { keyHash });
+    const batch = await readReceiptBatch(request);
+    if (batch instanceof Response) return batch;
+    const result = validateGatewayBatch(batch.data, Date.now());
+    return result ? jsonResponse(result) : jsonResponse({ error: "invalid_gateway_batch" }, 400);
   } catch (error) {
     return errorFor(error);
   }

@@ -15,6 +15,18 @@ const result = (description: string, schema: object) => ({
 const itemId = { type: "string", minLength: 1, maxLength: 120, pattern: "^[A-Za-z0-9_-][A-Za-z0-9_.:-]*$" };
 const slug = { type: "string", minLength: 1, maxLength: 120, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:@/-]*$" };
 const count = { type: "integer", minimum: 0 };
+const receiptBatchBody = {
+  required: true,
+  content: { "application/json": { schema: {
+    type: "object", additionalProperties: false, required: ["receipts"],
+    properties: { receipts: { type: "array", minItems: 1, maxItems: 50, items: receipt } },
+  } } },
+};
+const receiptBatchErrors = {
+  ...errors,
+  "413": { description: "Body exceeds 64 KiB." },
+  "415": { description: "Use application/json." },
+};
 const nanoDollars = { type: ["integer", "null"], minimum: 0, description: "USD nanodollars. A null value means this amount was unavailable." };
 const timestamp = { type: "integer", minimum: 0, description: "Unix epoch in milliseconds." };
 const date = { type: "string", format: "date" };
@@ -82,15 +94,10 @@ export const gatewayPaths = {
       operationId: "writeGatewayReceipts",
       description: "Write settled requests to the project attached to the ingest key. Repeated revisions with identical data are idempotent. Later revisions can add evidence.",
       security: authorization,
-      requestBody: {
-        required: true,
-        content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["receipts"], properties: { receipts: { type: "array", minItems: 1, maxItems: 50, items: receipt } } } } },
-      },
+      requestBody: receiptBatchBody,
       responses: {
-        ...errors,
+        ...receiptBatchErrors,
         "200": result("Per-receipt results.", { $ref: "#/components/schemas/GatewayWriteResult" }),
-        "413": { description: "Body exceeds 64 KiB." },
-        "415": { description: "Use application/json." },
       },
     },
     get: {
@@ -117,6 +124,20 @@ export const gatewayPaths = {
         ...errors,
         "200": result("The latest settled request revision.", { type: "object", required: ["receipt"], properties: { receipt } }),
         "404": { description: "The request was not found in this project." },
+      },
+    },
+  },
+  "/api/v1/gateway/receipt-validation": {
+    post: {
+      tags: ["Private gateway"],
+      operationId: "validateGatewayReceipts",
+      description: "Check candidate receipts against the ingestion contract using an ingest key. Each result identifies the zero-based input position. Ingestion handles retention and revision checks.",
+      security: authorization,
+      requestBody: receiptBatchBody,
+      responses: {
+        ...receiptBatchErrors,
+        "200": result("Validation results in input order. The endpoint does not store receipts or echo input fields.", { $ref: "#/components/schemas/GatewayReceiptValidation" }),
+        "400": { description: "Invalid batch envelope or JSON." },
       },
     },
   },
@@ -177,6 +198,26 @@ export const gatewayPaths = {
 };
 
 export const gatewaySchemas = {
+  GatewayReceiptValidation: {
+    type: "object", additionalProperties: false, required: ["valid", "results"],
+    properties: {
+      valid: { type: "boolean", description: "True when every receipt passes validation." },
+      results: {
+        type: "array", minItems: 1, maxItems: 50, items: { oneOf: [
+          {
+            type: "object", additionalProperties: false, required: ["index", "valid"],
+            properties: { index: { ...count, maximum: 49 }, valid: { const: true } },
+          },
+          {
+            type: "object", additionalProperties: false, required: ["index", "valid", "error"],
+            properties: {
+              index: { ...count, maximum: 49 }, valid: { const: false }, error: { const: "invalid_gateway_receipt" },
+            },
+          },
+        ] },
+      },
+    },
+  },
   GatewayEvalRun: {
     type: "object", additionalProperties: false, required: ["runId", "report"],
     properties: evalRunProperties,

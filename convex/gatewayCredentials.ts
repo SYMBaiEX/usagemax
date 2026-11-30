@@ -197,6 +197,16 @@ export const list = query({
   },
 });
 
+export const authorizeReceiptValidation = internalMutation({
+  args: { keyHash: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { keyHash }) => {
+    const { credential } = await authenticateGateway(ctx, keyHash, "ingest");
+    await consumeGatewayQuota(ctx, credential._id, "ingest");
+    return null;
+  },
+});
+
 export const status = internalQuery({
   args: { keyHash: v.string() },
   returns: v.object({ ok: v.literal(true), scope: gatewayScope, lastSuccessAt: v.union(v.number(), v.null()) }),
