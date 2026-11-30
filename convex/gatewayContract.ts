@@ -162,12 +162,27 @@ function parseReceipt(value: unknown, now: number): GatewayReceipt | null {
   };
 }
 
-export function parseGatewayBatch(data: unknown, now: number) {
+function receiptBatch(data: unknown): unknown[] | null {
   const value = object(data);
   if (!value || Object.keys(value).length !== 1 || !Array.isArray(value.receipts)
     || value.receipts.length < 1 || value.receipts.length > gatewayLimits.batch) return null;
+  return value.receipts;
+}
+
+export function validateGatewayBatch(data: unknown, now: number) {
+  const rows = receiptBatch(data);
+  if (!rows) return null;
+  const results = rows.map((row, index) => parseReceipt(row, now)
+    ? { index, valid: true as const }
+    : { index, valid: false as const, error: "invalid_gateway_receipt" as const });
+  return { valid: results.every((result) => result.valid), results };
+}
+
+export function parseGatewayBatch(data: unknown, now: number) {
+  const rows = receiptBatch(data);
+  if (!rows) return null;
   const receipts: GatewayReceipt[] = [];
-  for (const row of value.receipts) {
+  for (const row of rows) {
     const receipt = parseReceipt(row, now);
     if (!receipt) return null;
     receipts.push(receipt);
