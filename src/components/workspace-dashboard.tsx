@@ -150,7 +150,7 @@ function Collection({ current, collection, days, retentionDays }: {
         <div><dt>Detailed data retention</dt><dd>{retentionDays} days</dd></div>
       </dl>
       <p className={styles.coverageNote}>
-        Tracked spend can include estimates. View provider charges separately.
+        Tracked spend can include list-rate estimates for subscription usage. View provider charges separately.
         {uncertainCostRows ? " Some tracked amounts have mixed or unknown cost basis." : ""}
         {recordedDays > 0 && !hasCostCoverage(current) ? " Full cost coverage is needed to compare spend." : ""}
       </p>

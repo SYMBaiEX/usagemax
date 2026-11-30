@@ -146,6 +146,74 @@ describe("authoritative collector snapshots", () => {
     }
   });
 
+  test("estimates saved and incremental Devin snapshots without changing token counts or reported charges", async () => {
+    vi.useFakeTimers();
+    const now = Date.parse("2026-11-29T12:00:00Z");
+    vi.setSystemTime(now);
+    try {
+      const { profileId } = await seed(t, now);
+      const day = "2026-11-28";
+      const pricingVersion = "ccusage@20.1.2:live-with-bundled-fallback:direct-v1";
+      const devinRow = (model: string, inputTokens: number, costBasis: "unknown" | "reported" = "unknown", costMicros = 0) => ({
+        ...rowForCoverage(model, 0, now),
+        provider: "cognition",
+        costBasis,
+        current: {
+          ...counters(inputTokens + 120, costMicros),
+          inputTokens, outputTokens: 20, cacheReadTokens: 100,
+        },
+      });
+      const swe20 = devinRow("swe-2.0", 10);
+      const swe21 = devinRow("swe-2.1", 10);
+      const unsupported = devinRow("swe-2.1-test", 10);
+      const flash = devinRow("swe-2.0-flash", 10, "reported", 42);
+      const sync = async (revision: number, rows: (typeof swe20)[], version = pricingVersion) => {
+        const runId = `devin-pricing-${revision}`;
+        await t.mutation(internal.snapshots.beginRun, { keyHash, runId, mode: "incremental", sourceCount: 1,
+          partitionCount: 1, inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false, now });
+        await t.mutation(internal.snapshots.commitPartition, { keyHash, runId, partitionId: runId, payloadHash: runId,
+          revision, source: "devin", day, complete: false, rows, now, pricingVersion: version });
+        await t.mutation(internal.snapshots.completeRun, { keyHash, runId, now });
+      };
+      const dailyRows = async () => t.run(async (ctx) => ctx.db.query("dailyUsage").withIndex("by_profileId_and_day",
+        (q) => q.eq("profileId", profileId).eq("day", day)).take(5));
+
+      // Simulate snapshots saved by an older server that accepted the same collector version.
+      await sync(1, [swe20, swe21, unsupported, flash], "unreviewed-fixture");
+      await t.run(async (ctx) => {
+        const rows = await ctx.db.query("collectorUsageSnapshots").withIndex("by_profileId_and_day",
+          (q) => q.eq("profileId", profileId).eq("day", day)).take(5);
+        for (const row of rows) await ctx.db.patch(row._id, { pricingVersion });
+      });
+      expect((await dailyRows()).find((row) => row.model === swe20.model)).toMatchObject({ costBasis: "unknown" });
+
+      const swe21Next = devinRow("swe-2.1", 20);
+      await sync(2, [swe21Next]);
+      expect((await dailyRows()).find((row) => row.model === swe21.model)).toMatchObject({
+        totalTokens: 140, costMicros: 260, costBasis: "estimated",
+      });
+      expect(await t.mutation(internal.pricingBackfill.preview, { cursor: null })).toMatchObject({
+        scanned: 4, corrected: 1, protectedReported: 1, insufficientEvidence: 1, unchanged: 1,
+      });
+      await t.mutation(internal.pricingBackfill.start, {});
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      expect(await t.query(internal.pricingBackfill.status, {})).toMatchObject({ status: "complete", corrected: 1 });
+      expect(await dailyRows()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ model: swe20.model, totalTokens: 130, costMicros: 360, costBasis: "estimated" }),
+        expect.objectContaining({ model: unsupported.model, totalTokens: 130, costMicros: 0, costBasis: "unknown" }),
+        expect.objectContaining({ model: flash.model, totalTokens: 130, costMicros: 42, costBasis: "reported" }),
+      ]));
+
+      await sync(3, [devinRow("swe-2.0", 20), swe21Next]);
+      await sync(4, [devinRow("swe-2.0", 20), swe21Next]);
+      expect((await t.query(api.public.profile, { handle: "snapshot" }))?.stats).toMatchObject({
+        totalTokens: 540, totalCostMicros: 692,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("actual CLI chunk bytes are accepted through the HTTP contract before noon", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-14T06:00:00Z"));

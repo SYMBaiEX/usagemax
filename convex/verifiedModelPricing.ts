@@ -4,6 +4,7 @@
 const OPENAI_PRICING = "https://developers.openai.com/api/docs/pricing";
 const ANTHROPIC_PRICING = "https://platform.claude.com/docs/en/about-claude/pricing";
 const XAI_PRICING = "https://docs.x.ai/developers/pricing";
+const DEVIN_PRICING = "https://docs.devin.ai/desktop/models";
 const OPENAI_12H_FROM = "2026-10-21";
 
 type CacheTtl = "5m" | "1h" | "30m" | "12h";
@@ -23,6 +24,7 @@ type Rates = Readonly<{
   output: number;
   cacheRead: number | null;
   cacheWrite?: Readonly<Partial<Record<CacheTtl, number>>>;
+  flatCacheWrite?: number;
 }>;
 
 type ContextTier = Readonly<{ shortMax: number; long: Rates | null }>;
@@ -86,6 +88,10 @@ function anthropicPeriod(
   return { from, through, standard: anthropicRates(input, output, cacheRead), pricingSource: ANTHROPIC_PRICING };
 }
 
+function devinPeriod(from: string, input: number, output: number, cacheRead: number, flatCacheWrite: number): RatePeriod {
+  return { from, pricingSource: DEVIN_PRICING, standard: { input, output, cacheRead, flatCacheWrite } };
+}
+
 // OpenAI launches and changes: https://developers.openai.com/api/docs/changelog
 // Anthropic launches: https://www.anthropic.com/news/models
 // xAI launch: https://docs.x.ai/developers/release-notes
@@ -141,6 +147,13 @@ const RATE_CARDS = new Map<string, readonly RatePeriod[]>([
     standard: { input: 2, output: 6, cacheRead: 0.5 },
     context: { shortMax: 199_999, long: { input: 4, output: 12, cacheRead: 1 } },
   }]],
+  // Standard token value for usage from launch regardless of plan pricing or promotions.
+  // https://cognition.com/blog/swe-2
+  // https://cognition.com/blog/swe-2-flash
+  // https://cognition.com/blog/swe-2-1
+  ["cognition/swe-2.0", [devinPeriod("2026-09-10", 3, 15, 0.3, 0)]],
+  ["cognition/swe-2.0-flash", [devinPeriod("2026-11-04", 0.1, 0.5, 0.01, 0.125)]],
+  ["cognition/swe-2.1", [devinPeriod("2026-11-24", 2, 10, 0.2, 0)]],
 ]);
 
 function isUtcDay(day: string): boolean {
@@ -194,9 +207,10 @@ function contextRates(card: RatePeriod, dayInput: number, evidence: StandardPric
 
 function writeCharges(
   count: number,
-  rates: Rates["cacheWrite"],
+  rates: Rates,
   ttlCounts: StandardPricingEvidence["cacheWriteTokensByTtl"],
 ): Array<[number, number]> | null {
+  if (rates.flatCacheWrite !== undefined) return [[count, rates.flatCacheWrite]];
   if (!ttlCounts) return count === 0 ? [] : null;
   let classified = 0;
   const charges: Array<[number, number]> = [];
@@ -205,7 +219,7 @@ function writeCharges(
     if (!isTokenCount(tokens)) return null;
     classified += tokens;
     if (tokens === 0) continue;
-    const rate = rates?.[ttl];
+    const rate = rates.cacheWrite?.[ttl];
     if (rate === undefined) return null;
     charges.push([tokens, rate]);
   }
@@ -242,7 +256,7 @@ export function verifiedEstimatedCost(
   if (!card || dayInput === null) return null;
   const selection = contextRates(card, dayInput, input.evidence);
   if (!selection) return null;
-  const writes = writeCharges(input.cacheWriteTokens ?? 0, selection.rates.cacheWrite, input.evidence.cacheWriteTokensByTtl);
+  const writes = writeCharges(input.cacheWriteTokens ?? 0, selection.rates, input.evidence.cacheWriteTokensByTtl);
   if (!writes) return null;
   const cost = costMicros(input, selection.rates, writes);
   return cost === null ? null : {

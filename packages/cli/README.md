@@ -162,8 +162,9 @@ set to keep the same path on scheduled syncs. In WSL, the collector can use the
 selected Windows user's database when there is no local Devin database.
 Node 22.13+, Bun, and systems with the `sqlite3`
 command can read it. Run `usagemax sync --full` to import retained history.
-Model names and token counts appear in workspace History. UsageMax records an
-unknown dollar cost when Devin provides only token usage.
+Model names and token counts appear in workspace History. UsageMax estimates
+supported models at [Devin's published list rates](https://docs.devin.ai/desktop/models),
+including usage covered by a subscription or promotion.
 
 ## Provider usage reports
 

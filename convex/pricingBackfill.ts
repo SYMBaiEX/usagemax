@@ -5,7 +5,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { automaticSnapshotPrice } from "./snapshotPricing";
 
-const version = "2026-11-22.2";
+const version = "2026-11-29.1";
 const pageSize = 50;
 const cursor = v.union(v.string(), v.null());
 const totals = {
@@ -73,9 +73,11 @@ async function planAdjustment(ctx: MutationCtx, snapshot: Snapshot) {
   return { network, rows, stats };
 }
 
-function projectionBasis(row: Projection, priorCost: number) {
+function projectionBasis(row: Projection, snapshot: Snapshot, basis: "estimated" | "api-equivalent") {
   if (row.costBasis === "mixed" || row.costBasis === "reported") return "mixed" as const;
-  if (projectionAmount(row) === priorCost || row.costBasis === "api-equivalent") return "api-equivalent" as const;
+  if (row.costBasis === basis) return basis;
+  if (projectionAmount(row) === snapshot.costMicros
+    && (basis === "api-equivalent" || row.totalTokens === snapshot.totalTokens)) return basis;
   return "mixed" as const;
 }
 
@@ -84,7 +86,7 @@ async function applyPrice(ctx: MutationCtx, snapshot: Snapshot, plan: NonNullabl
   const delta = quote.costMicros - snapshot.costMicros;
   await ctx.db.patch(snapshot._id, {
     costMicros: quote.costMicros,
-    costBasis: "api-equivalent",
+    costBasis: quote.costBasis,
     priceCorrection: {
       originalCostMicros: snapshot.priceCorrection?.originalCostMicros ?? snapshot.costMicros,
       rateCardVersion: quote.pricingVersion,
@@ -92,7 +94,7 @@ async function applyPrice(ctx: MutationCtx, snapshot: Snapshot, plan: NonNullabl
     },
   });
   for (const row of plan.rows) {
-    const changes = { costBasis: projectionBasis(row, snapshot.costMicros), ...("updatedAt" in row ? { updatedAt: now } : {}) };
+    const changes = { costBasis: projectionBasis(row, snapshot, quote.costBasis), ...("updatedAt" in row ? { updatedAt: now } : {}) };
     if ("costMicros" in row) await ctx.db.patch(row._id, { ...changes, costMicros: row.costMicros + delta });
     else await ctx.db.patch(row._id, { ...changes, totalCostMicros: row.totalCostMicros + delta });
   }
