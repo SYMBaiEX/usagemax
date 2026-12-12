@@ -130,7 +130,12 @@ rows remain protected unless the parser explicitly certifies its coverage.
 Model IDs come from the logs. The CLI refreshes LiteLLM and models.dev pricing
 through ccusage when it parses a sync. Bundled rates are used as a fallback and
 can be selected with `usagemax sync --offline-pricing`. Unpriced usage still
-counts toward token totals.
+counts toward token totals. In [Usage history](https://usagemax.com/workspace?tab=usage#usage-history),
+expand **Model pricing** to review missing rates, unidentified models and
+the last successful check for each price list. UsageMax checks five provider
+price lists every six hours and supplemental rates daily. See the
+[catalog runbook](docs/operations-runbook.md#model-catalog-health) for
+effective dates, retries and the read-only `bun run coverage:models` check.
 
 Devin CLI and Devin Local model usage is included in normal sync when it is recorded in the local Devin database. For Devin Cloud, Cursor team usage, and Windsurf analytics, use the [provider report commands](https://github.com/SYMBaiEX/usagemax/tree/main/packages/cli#provider-usage-reports). Add `--sync --account <label>` to send daily totals to the linked workspace. Provider credentials are sent only to the selected provider. For sources that lack a supported local history or API, send native or OTLP/HTTP telemetry or use a provider billing export.
 

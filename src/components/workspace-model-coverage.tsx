@@ -21,7 +21,7 @@ const providerNames: Record<string, string> = {
 };
 
 type Model = Pick<Usage, "model" | "source" | "sourceLabel" | "provider"> & {
-  count: number; missing: number; mixed: number; unspecified: number;
+  count: number; missing: number; mixed: number; unspecified: number; unattributed: boolean;
 };
 
 // Compute from the loaded history only. Filtering or paging never starts a
@@ -31,9 +31,15 @@ export function summarizeCoverage(rows: Usage[]) {
   let missing = 0;
   for (const { provider, model, source, sourceLabel, costMicros, costBasis } of rows) {
     const key = JSON.stringify([provider, model, source]);
-    const item = models.get(key) ?? { provider, model, source, sourceLabel, count: 0, missing: 0, mixed: 0, unspecified: 0 };
+    const unattributed = ["unknown", "mixed", "unattributed"].includes(model.toLowerCase());
+    const item = models.get(key) ?? { provider, model, source, sourceLabel, count: 0, missing: 0, mixed: 0, unspecified: 0, unattributed };
     item.count++;
-    if (!costBasis || costBasis === "unknown") {
+    // Older collectors marked unattributed remainders as estimated even
+    // when no model could be priced. A real reported zero remains valid.
+    if (unattributed && costMicros === 0 && costBasis !== "reported") {
+      item.missing++;
+      missing++;
+    } else if (!costBasis || costBasis === "unknown") {
       if (costMicros === 0) {
         item.missing++;
         missing++;
@@ -41,13 +47,14 @@ export function summarizeCoverage(rows: Usage[]) {
     } else if (costBasis === "mixed") item.mixed++;
     models.set(key, item);
   }
-  const review = [...models.values()].filter(m => m.missing || m.mixed || m.unspecified)
+  const review = [...models.values()].filter(m => m.unattributed || m.missing || m.mixed || m.unspecified)
     .sort((a, b) => b.missing - a.missing || b.mixed + b.unspecified - a.mixed - a.unspecified);
   return { priced: rows.length - missing, review };
 }
 
 function modelStatus(item: Model) {
   return [
+    item.unattributed && "Model not identified",
     item.missing > 0 && (item.missing === item.count ? "Unpriced" : `${item.missing} of ${item.count} rows unpriced`),
     item.mixed > 0 && "Mixed basis",
     item.unspecified > 0 && "Unknown basis",

@@ -264,6 +264,37 @@ describe("authoritative collector snapshots", () => {
     }
   });
 
+  test("an explicit tier conflict restores the parser amount and an older replay cannot override it", async () => {
+    vi.useFakeTimers();
+    const now = Date.parse("2026-12-12T12:00:00Z");
+    vi.setSystemTime(now);
+    try {
+      await seed(t, now);
+      await t.mutation(internal.officialPricing.recordObservation, {
+        provider: "openai", revision: "c".repeat(64), observedAt: now - 86_400_000,
+        models: [{ model: "gpt-test", standard: { input: 3, output: 10, cacheRead: null } }],
+      });
+      const sync = async (revision: number, suffix: string) => {
+        const runId = "tier-" + revision;
+        await t.mutation(internal.snapshots.beginRun, { keyHash, runId, mode: "incremental", sourceCount: 1,
+          partitionCount: 1, inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false, now });
+        await t.mutation(internal.snapshots.commitPartition, { keyHash, runId, partitionId: runId, payloadHash: runId,
+          revision, source: "codex", day: "2026-12-12", complete: false, now,
+          pricingVersion: "ccusage@20.1.3:bundled:direct-v1" + suffix,
+          rows: [{ ...rowForCoverage("gpt-test", 100, now), current: counters(100, 150) }] });
+        await t.mutation(internal.snapshots.completeRun, { keyHash, runId, now });
+        await t.finishAllScheduledFunctions(vi.runAllTimers);
+        return t.run(ctx => ctx.db.query("collectorUsageSnapshots").unique());
+      };
+      expect(await sync(1, "")).toMatchObject({ costBasis: "api-equivalent", costMicros: 300 });
+      expect(await sync(2, ":tier-unverified")).toMatchObject({ costBasis: "estimated", costMicros: 150 });
+      expect(await sync(3, "")).toMatchObject({ costBasis: "estimated", costMicros: 150 });
+      expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({ totalTokens: 100, totalCostMicros: 150 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("qualified supplemental routes fill only missing costs, preserving reported zero and parser estimates", async () => {
     vi.useFakeTimers();
     const now = Date.parse("2026-12-12T12:00:00Z");

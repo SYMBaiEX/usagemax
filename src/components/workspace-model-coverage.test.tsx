@@ -46,6 +46,18 @@ test("distinguishes missing prices, mixed evidence and amounts with no basis, gr
   expect(html).not.toContain("priced-at-zero");
 });
 
+test("flags legacy unattributed estimates without discarding a reported zero", () => {
+  const { priced, review } = summarizeCoverage([
+    { ...devin, model: "unattributed", costBasis: "estimated" },
+    { ...devin, model: "unattributed", costBasis: "reported" },
+    { ...devin, model: "mixed", costBasis: "estimated", costMicros: 100 },
+  ]);
+  expect(priced).toBe(2);
+  const html = renderToStaticMarkup(<ReviewModels models={review} onFilter={vi.fn()} />);
+  expect(html).toContain("Model not identified");
+  expect(html).toContain("1 of 2 rows unpriced");
+});
+
 test("catalogs distinguish new, current, failed and stale data, including scheduled retry times", () => {
   const now = Date.parse("2026-12-12T12:00:00Z");
   vi.useFakeTimers();
