@@ -202,34 +202,72 @@ function streakMetrics(days: string[], now: number) {
   return { current: todayIndex - latestIndex <= 1 ? run : 0, longest };
 }
 
-async function updateNetwork(ctx: MutationCtx, collector: Collector, delta: Counters, sessionDelta: number, day: string, now: number) {
+type ProjectionDelta = {
+  day: string;
+  source: string;
+  pricingVersion?: string;
+  delta: Counters;
+  activeDays: number;
+};
+
+// Keep each intermediate overflow/underflow check and the original shard key.
+// Batching never permits a positive partition to hide an earlier bad correction.
+async function updateNetwork(ctx: MutationCtx, collector: Collector, deltas: ProjectionDelta[], sessionDelta: number, now: number) {
   const shard = [...String(collector._id)].reduce((sum, character) => sum + character.charCodeAt(0), 0) % 128;
-  const currentDay = dayFromTimestamp(now);
+  const eventsDay = dayFromTimestamp(now);
   const network = await ctx.db.query("networkCounterShards").withIndex("by_shard", (q) => q.eq("shard", shard)).unique();
-  if (network) {
-    await ctx.db.patch(network._id, {
-      totalTokens: nextValue(network.totalTokens, delta.totalTokens),
-      totalCostMicros: nextValue(network.totalCostMicros, delta.costMicros),
-      totalSessions: nextValue(network.totalSessions, sessionDelta),
-      eventsDay: currentDay,
-      eventsToday: network.eventsDay === currentDay
-        ? nextValue(network.eventsToday, day === currentDay ? delta.requests : 0)
-        : Math.max(0, day === currentDay ? delta.requests : 0),
-      updatedAt: now,
-    });
-  } else {
-    if (delta.totalTokens < 0 || delta.costMicros < 0 || sessionDelta < 0) throw new ConvexError("PROJECTION_UNDERFLOW");
-    await ctx.db.insert("networkCounterShards", {
-      shard,
-      totalTokens: delta.totalTokens,
-      totalCostMicros: delta.costMicros,
-      totalSessions: sessionDelta,
-      profiles: 0,
-      eventsDay: currentDay,
-      eventsToday: day === currentDay ? delta.requests : 0,
-      updatedAt: now,
-    });
+  const counters = {
+    totalTokens: network?.totalTokens ?? 0,
+    totalCostMicros: network?.totalCostMicros ?? 0,
+    totalSessions: nextValue(network?.totalSessions ?? 0, sessionDelta),
+    eventsDay,
+    eventsToday: network?.eventsDay === eventsDay ? network.eventsToday : 0,
+    updatedAt: now,
+  };
+  for (const { delta, day } of deltas) {
+    counters.totalTokens = nextValue(counters.totalTokens, delta.totalTokens);
+    counters.totalCostMicros = nextValue(counters.totalCostMicros, delta.costMicros);
+    if (day === eventsDay) counters.eventsToday = nextValue(counters.eventsToday, delta.requests);
   }
+  if (network) await ctx.db.patch(network._id, counters);
+  else await ctx.db.insert("networkCounterShards", { shard, ...counters, profiles: 0 });
+}
+
+async function flushProjections(ctx: MutationCtx, collector: Collector, deltas: ProjectionDelta[], now: number) {
+  if (!deltas.length) return;
+  const stats = await ctx.db.query("profileStats").withIndex("by_profileId", q => q.eq("profileId", collector.profileId)).unique();
+  if (!stats) throw new ConvexError("PROFILE_STATS_NOT_FOUND");
+  const sources = new Set(stats.sources);
+  const update = {
+    totalTokens: stats.totalTokens,
+    totalCostMicros: stats.totalCostMicros,
+    inputTokens: stats.inputTokens,
+    outputTokens: stats.outputTokens,
+    cacheReadTokens: stats.cacheReadTokens,
+    cacheWriteTokens: stats.cacheWriteTokens ?? 0,
+    reasoningTokens: stats.reasoningTokens,
+    unclassifiedTokens: stats.unclassifiedTokens ?? 0,
+    activeDays: stats.activeDays,
+    snapshotSummaryDay: stats.snapshotSummaryDay,
+  };
+  for (const { source, delta, activeDays, day } of deltas) {
+    for (const field of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "unclassifiedTokens", "totalTokens"] as const) {
+      update[field] = nextValue(update[field], delta[field]);
+    }
+    update.totalCostMicros = nextValue(update.totalCostMicros, delta.costMicros);
+    update.activeDays = nextValue(update.activeDays, activeDays);
+    sources.add(source);
+    // An incomplete run can be superseded by another collector. Invalidate
+    // the shared marker in this transaction, never just on run completion.
+    if (day !== update.snapshotSummaryDay || activeDays !== 0 || delta.costMicros < 0) {
+      update.snapshotSummaryDay = undefined;
+    }
+  }
+  await ctx.db.patch(stats._id, {
+    ...update, sources: [...sources].sort(), lastSyncAt: now, syncStatus: "healthy",
+    pricingVersion: deltas.at(-1)?.pricingVersion, updatedAt: now,
+  });
+  await updateNetwork(ctx, collector, deltas, 0, now);
 }
 
 export const beginRun = internalMutation({
@@ -315,11 +353,11 @@ export const commitSessions = internalMutation({
         q.eq("collectorId", collector._id).eq("source", session.source).eq("sessionKey", session.sessionKey),
       ).unique();
       if (prior) {
-        await ctx.db.patch(prior._id, {
-          firstActivityAt: minOptional(prior.firstActivityAt, session.firstActivityAt),
-          lastActivityAt: maxOptional(prior.lastActivityAt, session.lastActivityAt),
-          updatedAt: args.now,
-        });
+        const firstActivityAt = minOptional(prior.firstActivityAt, session.firstActivityAt);
+        const lastActivityAt = maxOptional(prior.lastActivityAt, session.lastActivityAt);
+        if (firstActivityAt !== prior.firstActivityAt || lastActivityAt !== prior.lastActivityAt) {
+          await ctx.db.patch(prior._id, { firstActivityAt, lastActivityAt, updatedAt: args.now });
+        }
       } else {
         await ctx.db.insert("collectorSessions", {
           workspaceId: collector.workspaceId,
@@ -335,45 +373,131 @@ export const commitSessions = internalMutation({
     if (inserted > 0) {
       const stats = await ctx.db.query("profileStats").withIndex("by_profileId", (q) => q.eq("profileId", collector.profileId)).unique();
       if (stats) await ctx.db.patch(stats._id, { sessions: stats.sessions + inserted, updatedAt: args.now });
-      await updateNetwork(ctx, collector, zeroCounters(), inserted, dayFromTimestamp(args.now), args.now);
+      await updateNetwork(ctx, collector, [], inserted, args.now);
     }
     return { accepted: inserted, duplicates: args.sessions.length - inserted };
   },
 });
 
+const batchValidator = v.object({
+  keyHash: v.string(),
+  installationIdHash: v.optional(v.string()),
+  runId: v.string(),
+  now: v.number(),
+});
+
+const partitionValidator = v.object({
+  partitionId: v.string(),
+  payloadHash: v.string(),
+  revision: v.number(),
+  source: v.string(),
+  day: v.string(),
+  complete: v.boolean(),
+  pricingVersion: v.optional(v.string()),
+  chunkIndex: v.optional(v.number()),
+  chunkCount: v.optional(v.number()),
+  rows: v.array(rowValidator),
+});
+
+type Batch = typeof batchValidator.type;
+export type SnapshotPartition = typeof partitionValidator.type;
+type Partition = SnapshotPartition & { cleanupCursor?: string | null };
+type PartitionState = {
+  collector: Collector;
+  run: Doc<"snapshotRuns">;
+  deltas: ProjectionDelta[];
+  deviceLabel?: string;
+};
+
+// The HTTP action batches only chunked uploads with <=100 total input rows.
+// A legacy unchunked partition can also remove up to 100 historical rows,
+// so it and paginated cleanup continuations must run in isolation.
+export const commitPartitionBatch = internalMutation({
+  args: { ...batchValidator.fields, partitions: v.array(partitionValidator) },
+  returns: v.object({ replays: v.number(), changedRows: v.number(), correctionRows: v.number() }),
+  handler: async (ctx, args) => {
+    if (args.partitions.length < 1 || args.partitions.length > 20
+      || args.partitions.some(p => p.chunkIndex === undefined || p.chunkCount === undefined)
+      || args.partitions.reduce((sum, p) => sum + p.rows.length, 0) > 100) {
+      throw new ConvexError("INVALID_SNAPSHOT_BATCH");
+    }
+    return commitBatch(ctx, args, args.partitions);
+  },
+});
+
 export const commitPartition = internalMutation({
   args: {
-    keyHash: v.string(),
-    installationIdHash: v.optional(v.string()),
-    runId: v.string(),
-    partitionId: v.string(),
-    payloadHash: v.string(),
-    revision: v.number(),
-    source: v.string(),
-    day: v.string(),
-    complete: v.boolean(),
-    pricingVersion: v.optional(v.string()),
-    chunkIndex: v.optional(v.number()),
-    chunkCount: v.optional(v.number()),
+    ...batchValidator.fields,
+    ...partitionValidator.fields,
     // Internal scheduler-only continuation; never accepted from HTTP input.
     cleanupCursor: v.optional(v.union(v.string(), v.null())),
-    rows: v.array(rowValidator),
-    now: v.number(),
   },
+  returns: v.object({ replay: v.boolean(), changedRows: v.number(), correctionRows: v.number() }),
   handler: async (ctx, args) => {
-    const collector = await collectorForKey(ctx, args.keyHash, args.installationIdHash);
-    const run = await ctx.db.query("snapshotRuns").withIndex("by_collectorId_and_runId", (q) =>
-      q.eq("collectorId", collector._id).eq("runId", args.runId),
-    ).unique();
-    if (!run || run.status === "failed") throw new ConvexError("SNAPSHOT_RUN_EXPIRED");
-    const receipt = await ctx.db.query("snapshotReceipts").withIndex("by_collectorId_and_partitionId", (q) =>
-      q.eq("collectorId", collector._id).eq("partitionId", args.partitionId),
-    ).unique();
-    if (receipt) {
-      if (receipt.payloadHash !== args.payloadHash) throw new ConvexError("IDEMPOTENCY_CONFLICT");
-      return { replay: true, changedRows: receipt.changedRows, correctionRows: receipt.correctionRows };
+    const { replays, changedRows, correctionRows } = await commitBatch(ctx, args, [args]);
+    return { replay: replays > 0, changedRows, correctionRows };
+  },
+});
+
+async function commitBatch(ctx: MutationCtx, batch: Batch, partitions: Partition[]) {
+  const collector = await collectorForKey(ctx, batch.keyHash, batch.installationIdHash);
+  const savedRun = await ctx.db.query("snapshotRuns").withIndex("by_collectorId_and_runId", (q) =>
+    q.eq("collectorId", collector._id).eq("runId", batch.runId),
+  ).unique();
+  if (!savedRun || savedRun.status === "failed") throw new ConvexError("SNAPSHOT_RUN_EXPIRED");
+  const run = { ...savedRun };
+  const state: PartitionState = { collector, run, deltas: [] };
+  const result = { replays: 0, changedRows: 0, correctionRows: 0 };
+  const fresh = new Map<string, { partition: Partition; copies: number }>();
+  const receipts = await Promise.all(partitions.map(p =>
+    ctx.db.query("snapshotReceipts").withIndex("by_collectorId_and_partitionId", (q) =>
+      q.eq("collectorId", collector._id).eq("partitionId", p.partitionId),
+    ).unique(),
+  ));
+  let itemCount = 0;
+  for (const [index, partition] of partitions.entries()) {
+    const receipt = receipts[index];
+    const pending = fresh.get(partition.partitionId);
+    if (receipt || pending) {
+      if ((receipt ?? pending!.partition).payloadHash !== partition.payloadHash) throw new ConvexError("IDEMPOTENCY_CONFLICT");
+      result.replays++;
+      if (receipt) {
+        result.changedRows += receipt.changedRows;
+        result.correctionRows += receipt.correctionRows;
+      } else pending!.copies++;
+      continue;
     }
     if (run.status !== "uploading") throw new ConvexError("SNAPSHOT_RUN_CLOSED");
+    fresh.set(partition.partitionId, { partition, copies: 1 });
+    itemCount += Math.max(1, partition.rows.length);
+  }
+  if (!fresh.size) return result;
+  // Limit each newly admitted partition and row as before, in two component
+  // calls per transaction. Server-issued cleanup continuations are exempt.
+  if (partitions[0].cleanupCursor === undefined) {
+    await enforceCollectorRateLimit(ctx, String(collector._id), itemCount, fresh.size);
+  }
+  for (const { partition, copies } of fresh.values()) {
+    const { changedRows, correctionRows } = await applyPartition(ctx, state, {
+      keyHash: batch.keyHash, installationIdHash: batch.installationIdHash,
+      runId: batch.runId, now: batch.now, ...partition,
+    });
+    result.changedRows += copies * changedRows;
+    result.correctionRows += copies * correctionRows;
+  }
+  await flushProjections(ctx, collector, state.deltas, batch.now);
+  await ctx.db.patch(run._id, {
+    acceptedPartitions: run.acceptedPartitions,
+    pendingCleanups: run.pendingCleanups,
+    changedRows: run.changedRows,
+    correctionRows: run.correctionRows,
+    updatedAt: batch.now,
+  });
+  return result;
+}
+
+async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Batch & Partition) {
+    const { collector, run } = state;
     const chunked = args.chunkIndex !== undefined || args.chunkCount !== undefined;
     const cleaning = args.cleanupCursor !== undefined;
     let group = chunked || cleaning ? await ctx.db.query("snapshotChunkGroups")
@@ -384,21 +508,20 @@ export const commitPartition = internalMutation({
         || args.chunkCount! < 1 || args.chunkCount! > 10000 || args.chunkIndex! < 0 || args.chunkIndex! >= args.chunkCount!) throw new ConvexError("INVALID_SNAPSHOT_CHUNK");
       if (group && (group.revision !== args.revision || group.chunkCount !== args.chunkCount || group.complete !== args.complete || group.pricingVersion !== args.pricingVersion)) throw new ConvexError("SNAPSHOT_MANIFEST_CONFLICT");
       if ((group?.nextChunk ?? 0) !== args.chunkIndex) throw new ConvexError("SNAPSHOT_CHUNK_OUT_OF_ORDER");
-      if (!group) {
-        const id = await ctx.db.insert("snapshotChunkGroups", { collectorId: collector._id, runId: args.runId, source: args.source, day: args.day, revision: args.revision, chunkCount: args.chunkCount!, nextChunk: 0, complete: args.complete, pricingVersion: args.pricingVersion, done: false, updatedAt: args.now });
-        group = (await ctx.db.get(id))!;
-      }
     }
     if (cleaning && (!group || group.done || group.nextChunk !== group.chunkCount)) throw new ConvexError("INVALID_SNAPSHOT_CLEANUP");
-    // Cleanup is a bounded, server-issued continuation of an already admitted write.
-    if (!cleaning) await enforceCollectorRateLimit(ctx, String(collector._id), args.rows.length);
     const head = await ctx.db.query("snapshotPartitionHeads").withIndex("by_collectorId_and_source_and_day", q => q.eq("collectorId", collector._id).eq("source", args.source).eq("day", args.day)).unique();
     if (head && head.runId !== args.runId && head.revision >= args.revision) {
       if (!cleaning) throw new ConvexError("STALE_SNAPSHOT_REVISION");
       // A newer run superseded this cleanup. Never delete its rows.
       await ctx.db.patch(group!._id, { done: true, updatedAt: args.now });
-      await ctx.db.patch(run._id, { pendingCleanups: Math.max(0, (run.pendingCleanups ?? 0) - 1) });
-      return { replay: false, changedRows: 0, correctionRows: 0 };
+      run.pendingCleanups = Math.max(0, (run.pendingCleanups ?? 0) - 1);
+      return { changedRows: 0, correctionRows: 0 };
+    }
+    // A completed singleton needs no extra manifest. Its head still prevents a
+    // second initial chunk with a different id bypassing the original receipt.
+    if (head?.runId === args.runId && !cleaning && args.chunkIndex === 0) {
+      throw new ConvexError("SNAPSHOT_CHUNK_OUT_OF_ORDER");
     }
     if (!head) await ctx.db.insert("snapshotPartitionHeads", { collectorId: collector._id, source: args.source, day: args.day, runId: args.runId, revision: args.revision });
     else if (head.runId !== args.runId) await ctx.db.patch(head._id, { runId: args.runId, revision: args.revision });
@@ -415,7 +538,15 @@ export const commitPartition = internalMutation({
       q.eq("collectorId", collector._id).eq("source", args.source).eq("day", args.day),
     );
     const cleanupPage = cleaning ? await partitionQuery.paginate({ cursor: args.cleanupCursor!, numItems: 100 }) : null;
+    const certified = args.complete && run.parserCoverageCertified
+      && run.inventoryComplete && run.inventoryErrors === 0 && !run.inventoryTruncated;
+    // Check no more than the incoming size + 1. A previous large partition
+    // replaced by one row must still prune omissions in bounded async pages.
+    const probe = certified && !cleaning && args.chunkCount === 1
+      ? await partitionQuery.take(args.rows.length + 1) : null;
+    const completeSet = probe && probe.length <= args.rows.length ? probe : null;
     const priorSnapshots = cleanupPage ? cleanupPage.page.filter(row => row.seenRunId !== args.runId && row.revision <= args.revision)
+      : completeSet ? completeSet
       : chunked ? (await Promise.all(args.rows.map(row => ctx.db.query("collectorUsageSnapshots").withIndex("by_collectorId_and_source_and_day_and_provider_and_model", q => q.eq("collectorId", collector._id).eq("source", args.source).eq("day", args.day).eq("provider", row.provider).eq("model", row.model)).unique()))).filter((row): row is Doc<"collectorUsageSnapshots"> => row !== null)
       : await partitionQuery.take(101);
     if (!chunked && !cleaning && priorSnapshots.length > 100) throw new ConvexError("SNAPSHOT_CHUNKING_REQUIRED");
@@ -510,16 +641,11 @@ export const commitPartition = internalMutation({
     const correctionRows = changed.filter((change) => counterFields.some((field) => change.delta[field] < 0)).length;
     const dayDelta = zeroCounters();
     for (const change of changed) add(dayDelta, change.delta);
-    const priorDay = await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", (q) =>
-      q.eq("profileId", collector.profileId).eq("day", args.day),
-    ).unique();
-    const dayWasActive = (priorDay?.totalTokens ?? 0) > 0;
-
     for (const change of changes) {
-      const priorDaily = await ctx.db.query("dailyUsage").withIndex("by_profileId_and_day_and_source_and_provider_and_model", (q) =>
-        q.eq("profileId", collector.profileId).eq("day", args.day).eq("source", args.source).eq("provider", change.provider).eq("model", change.model),
-      ).unique();
       if (!isZero(change.delta)) {
+        const priorDaily = await ctx.db.query("dailyUsage").withIndex("by_profileId_and_day_and_source_and_provider_and_model", (q) =>
+          q.eq("profileId", collector.profileId).eq("day", args.day).eq("source", args.source).eq("provider", change.provider).eq("model", change.model),
+        ).unique();
         if (!priorDaily && counterFields.some((field) => change.delta[field] < 0)) throw new ConvexError("PROJECTION_UNDERFLOW");
         const priorSnapshot = change.prior;
         // The whole prior daily row was unpriced if it matches this collector's snapshot.
@@ -618,6 +744,10 @@ export const commitPartition = internalMutation({
 
     // Pure replays/adoption write snapshot receipts, not every shared rollup.
     if (changed.length) {
+    const priorDay = await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", (q) =>
+      q.eq("profileId", collector.profileId).eq("day", args.day),
+    ).unique();
+    const dayWasActive = (priorDay?.totalTokens ?? 0) > 0;
     const dayUpdate = {
       totalTokens: nextValue(priorDay?.totalTokens ?? 0, dayDelta.totalTokens),
       outputTokens: nextValue(priorDay?.outputTokens ?? 0, dayDelta.outputTokens),
@@ -664,7 +794,7 @@ export const commitPartition = internalMutation({
       });
     }
 
-    const deviceLabel = await ensureProfileDevice(ctx, collector, args.now);
+    const deviceLabel = state.deviceLabel ??= await ensureProfileDevice(ctx, collector, args.now);
     const deviceDimension = await ctx.db.query("dailyDimensions").withIndex("by_profileId_and_dimension_and_day_and_key", (q) =>
       q.eq("profileId", collector.profileId).eq("dimension", "device").eq("day", args.day).eq("key", deviceLabel),
     ).unique();
@@ -694,25 +824,10 @@ export const commitPartition = internalMutation({
     }
 
     if (!isZero(dayDelta)) {
-      const stats = await ctx.db.query("profileStats").withIndex("by_profileId", (q) => q.eq("profileId", collector.profileId)).unique();
-      if (!stats) throw new ConvexError("PROFILE_STATS_NOT_FOUND");
-      await ctx.db.patch(stats._id, {
-        totalTokens: nextValue(stats.totalTokens, dayDelta.totalTokens),
-        totalCostMicros: nextValue(stats.totalCostMicros, dayDelta.costMicros),
-        inputTokens: nextValue(stats.inputTokens, dayDelta.inputTokens),
-        outputTokens: nextValue(stats.outputTokens, dayDelta.outputTokens),
-        cacheReadTokens: nextValue(stats.cacheReadTokens, dayDelta.cacheReadTokens),
-        cacheWriteTokens: nextValue(stats.cacheWriteTokens ?? 0, dayDelta.cacheWriteTokens),
-        reasoningTokens: nextValue(stats.reasoningTokens, dayDelta.reasoningTokens),
-        unclassifiedTokens: nextValue(stats.unclassifiedTokens ?? 0, dayDelta.unclassifiedTokens),
-        activeDays: nextValue(stats.activeDays, Number(dayIsActive) - Number(dayWasActive)),
-        sources: [...new Set([...(stats.sources ?? []), args.source])].sort(),
-        lastSyncAt: args.now,
-        syncStatus: "healthy",
-        pricingVersion: args.pricingVersion,
-        updatedAt: args.now,
+      state.deltas.push({
+        delta: dayDelta, day: args.day, source: args.source, pricingVersion: args.pricingVersion,
+        activeDays: Number(dayIsActive) - Number(dayWasActive),
       });
-      await updateNetwork(ctx, collector, dayDelta, 0, args.day, args.now);
     }
     }
 
@@ -725,16 +840,23 @@ export const commitPartition = internalMutation({
       correctionRows,
       createdAt: args.now,
     });
-    const cleanupNeeded = args.complete && run.parserCoverageCertified
-      && run.inventoryComplete && run.inventoryErrors === 0 && !run.inventoryTruncated;
+    const cleanupNeeded = certified && !(completeSet && completeSet.every(row =>
+      uniqueRows.has(`${row.provider}\u001f${row.model}`),
+    ));
     const lastChunk = chunked && !cleaning && args.chunkIndex! + 1 === args.chunkCount;
-    await ctx.db.patch(run._id, {
-      acceptedPartitions: run.acceptedPartitions + (cleaning ? 0 : 1),
-      pendingCleanups: (run.pendingCleanups ?? 0) + (chunked && !cleaning && args.chunkIndex === 0 ? 1 : 0) - ((cleaning && cleanupPage?.isDone) || (lastChunk && !cleanupNeeded) ? 1 : 0),
-      changedRows: run.changedRows + changed.length,
-      correctionRows: run.correctionRows + correctionRows,
-      updatedAt: args.now,
-    });
+    if (chunked && !group && (!lastChunk || cleanupNeeded)) {
+      const id = await ctx.db.insert("snapshotChunkGroups", {
+        collectorId: collector._id, runId: args.runId, source: args.source, day: args.day,
+        revision: args.revision, chunkCount: args.chunkCount!, nextChunk: 0,
+        complete: args.complete, pricingVersion: args.pricingVersion, done: false, updatedAt: args.now,
+      });
+      group = (await ctx.db.get(id))!;
+    }
+    if (!cleaning) run.acceptedPartitions++;
+    run.pendingCleanups = (run.pendingCleanups ?? 0) + (chunked && !cleaning && args.chunkIndex === 0 ? 1 : 0)
+      - ((cleaning && cleanupPage?.isDone) || (lastChunk && !cleanupNeeded) ? 1 : 0);
+    run.changedRows += changed.length;
+    run.correctionRows += correctionRows;
     if (group) {
       if (cleaning) {
         if (cleanupPage!.isDone) await ctx.db.patch(group._id, { done: true, updatedAt: args.now });
@@ -746,21 +868,62 @@ export const commitPartition = internalMutation({
         }
       }
     }
-    return { replay: false, changedRows: changed.length, correctionRows };
-  },
-});
+    return { changedRows: changed.length, correctionRows };
+}
 
-async function refreshProfileSummary(ctx: MutationCtx, profileId: Doc<"profiles">["_id"], now: number, preserveSyncStatus = false) {
-    const stats = await ctx.db.query("profileStats").withIndex("by_profileId", q => q.eq("profileId", profileId)).unique();
-    const profile = await ctx.db.get(profileId);
-    if (!stats || !profile) return;
-    const activityRows = await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", (q) =>
-      q.eq("profileId", profileId),
-    ).order("desc").take(4000);
-    const activeRows = activityRows.filter((row) => row.totalTokens > 0);
-    const days = activeRows.map((row) => row.day);
-    const streaks = streakMetrics(days, now);
-    const peak = [...activeRows].sort((left, right) => right.costMicros - left.costMicros || left.day.localeCompare(right.day))[0];
+async function activitySummary(ctx: MutationCtx, stats: Doc<"profileStats">, now: number) {
+  const today = dayFromTimestamp(now);
+  const cutoff = dayFromTimestamp(now - 29 * DAY_MS);
+  // A same-day increase on an already active day preserves the date set,
+  // streaks and historical peak. Only today's spend can set a new peak.
+  if (stats.snapshotSummaryDay === today) {
+    const recentDays = await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", q =>
+      q.eq("profileId", stats.profileId).gte("day", cutoff).lte("day", today),
+    ).order("desc").take(30);
+    const latest = recentDays[0];
+    const newPeak = latest?.day === today && latest.totalTokens > 0 && latest.costMicros > (stats.peakDayCostMicros ?? -1);
+    return {
+      recentDays,
+      activity: {
+        activeDays: stats.activeDays,
+        ...(newPeak ? { peakDay: today, peakDayCostMicros: latest.costMicros } : {}),
+      },
+    };
+  }
+
+  const activityRows = await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", q =>
+    q.eq("profileId", stats.profileId),
+  ).order("desc").take(4000);
+  const days: string[] = [];
+  let peak: Doc<"profileDailyTotals"> | undefined;
+  for (const row of activityRows) {
+    if (row.totalTokens <= 0) continue;
+    days.push(row.day);
+    // Newest first. Let the earliest day win ties.
+    if (!peak || row.costMicros >= peak.costMicros) peak = row;
+  }
+  const streaks = streakMetrics(days, now);
+  return {
+    recentDays: activityRows.filter(row => row.day >= cutoff),
+    activity: {
+      snapshotSummaryDay: activityRows[0]?.day > today ? undefined : today,
+      activeDays: days.length,
+      currentStreakDays: streaks.current,
+      longestStreakDays: streaks.longest,
+      firstDay: days.at(-1),
+      lastDay: days[0],
+      peakDay: peak?.day,
+      peakDayCostMicros: peak?.costMicros,
+    },
+  };
+}
+
+async function refreshProfileSummary(
+  ctx: MutationCtx, stats: Doc<"profileStats">, profile: Doc<"profiles">, now: number,
+  preserveSyncStatus = false, completion?: Pick<Doc<"profileStats">, "sessionCoverage" | "lastSyncAt">,
+) {
+    const profileId = profile._id;
+    const { activity, recentDays } = await activitySummary(ctx, stats, now);
     const topByCost = await ctx.db.query("modelTotals").withIndex("by_profileId_and_costMicros", (q) =>
       q.eq("profileId", profileId),
     ).order("desc").first();
@@ -768,14 +931,10 @@ async function refreshProfileSummary(ctx: MutationCtx, profileId: Doc<"profiles"
       ? topByCost
       : await ctx.db.query("modelTotals").withIndex("by_profileId_and_totalTokens", (q) => q.eq("profileId", profileId)).order("desc").first();
     const nextStats = {
-      activeDays: activeRows.length,
-      currentStreakDays: streaks.current,
-      longestStreakDays: streaks.longest,
-      firstDay: [...days].sort()[0],
-      lastDay: [...days].sort().at(-1),
-      peakDay: peak?.day,
-      peakDayCostMicros: peak?.costMicros,
-      avgCostPerActiveDayMicros: Math.round(stats.totalCostMicros / Math.max(1, activeRows.length)),
+      ...activity,
+      ...completion,
+      summaryScheduledAt: undefined,
+      avgCostPerActiveDayMicros: Math.round(stats.totalCostMicros / Math.max(1, activity.activeDays)),
       topModel: topModel?.model ?? "unknown",
       topModelProvider: topModel?.provider,
       topModelMetric: ((topByCost?.costMicros ?? 0) > 0 ? "spend" : "tokens") as "spend" | "tokens",
@@ -783,9 +942,7 @@ async function refreshProfileSummary(ctx: MutationCtx, profileId: Doc<"profiles"
       updatedAt: now,
     };
     await ctx.db.patch(stats._id, nextStats);
-    const thirtyCutoff = dayFromTimestamp(now - 29 * DAY_MS);
     const sevenCutoff = dayFromTimestamp(now - 6 * DAY_MS);
-    const recentDays = activityRows.filter((row) => row.day >= thirtyCutoff);
     const periodScores = [
       { period: "all" as const, tokens: stats.totalTokens, spend: stats.totalCostMicros },
       { period: "30d" as const, tokens: recentDays.reduce((sum, row) => sum + row.totalTokens, 0), spend: recentDays.reduce((sum, row) => sum + row.costMicros, 0) },
@@ -809,20 +966,27 @@ async function refreshProfileSummary(ctx: MutationCtx, profileId: Doc<"profiles"
           activeDays: nextStats.activeDays,
           lastEventAt: stats.lastEventAt,
           isPublic: profile.isPublic,
-          updatedAt: now,
         };
-        if (prior) await ctx.db.patch(prior._id, update);
-        else await ctx.db.insert("leaderboardEntries", { workspaceId: profile.workspaceId, profileId: profileId, period: score.period, metric, ...update });
+        if (prior) {
+          if (Object.entries(update).some(([key, value]) => prior[key as keyof typeof update] !== value)) {
+            await ctx.db.patch(prior._id, { ...update, updatedAt: now });
+          }
+        } else {
+          await ctx.db.insert("leaderboardEntries", {
+            workspaceId: profile.workspaceId, profileId, period: score.period, metric, ...update, updatedAt: now,
+          });
+        }
       }
     }
-    await ctx.db.patch(stats._id, { summaryScheduledAt: undefined });
 }
 
 export const refreshSummary = internalMutation({
   args: { profileId: v.id("profiles"), preserveSyncStatus: v.optional(v.boolean()) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await refreshProfileSummary(ctx, args.profileId, Date.now(), args.preserveSyncStatus);
+    const stats = await ctx.db.query("profileStats").withIndex("by_profileId", q => q.eq("profileId", args.profileId)).unique();
+    const profile = await ctx.db.get(args.profileId);
+    if (stats && profile) await refreshProfileSummary(ctx, stats, profile, Date.now(), args.preserveSyncStatus);
     return null;
   },
 });
@@ -848,18 +1012,26 @@ export const completeRun = internalMutation({
     const profile = await ctx.db.get(collector.profileId);
     if (!stats || !profile) throw new ConvexError("PROFILE_NOT_FOUND");
     const workspace = await ctx.db.get(collector.workspaceId);
-    if (workspace?.workosOrganizationId || stats.deviceCount >= 100) {
-      if (stats.summaryScheduledAt === undefined) {
-        await ctx.db.patch(stats._id, { summaryScheduledAt: args.now });
-        await ctx.scheduler.runAfter(5_000, internal.snapshots.refreshSummary, { profileId: collector.profileId });
-      }
-    } else {
-      await refreshProfileSummary(ctx, collector.profileId, args.now);
-    }
     const coverageStatus = run.mode !== "full" || !run.inventoryComplete || run.inventoryTruncated || run.inventoryErrors > 0
       ? "partial" as const
       : run.parserCoverageCertified ? "complete" as const : "unverified" as const;
-    await ctx.db.patch(stats._id, { lastSyncAt: args.now, sessionCoverage: coverageStatus === "complete" ? "complete" : "partial" });
+    const completion = {
+      lastSyncAt: Math.max(stats.lastSyncAt ?? 0, args.now),
+      sessionCoverage: coverageStatus === "complete" ? "complete" as const : "partial" as const,
+    };
+    if (workspace?.workosOrganizationId || stats.deviceCount > 1) {
+      // Every collector keeps its exact completion time. Concurrent devices
+      // can share a five-second profile refresh and skip redundant writes.
+      // A failed scheduled function must not suppress refreshes forever.
+      if (stats.summaryScheduledAt === undefined || args.now - stats.summaryScheduledAt > 60_000) {
+        await ctx.db.patch(stats._id, { ...completion, summaryScheduledAt: args.now });
+        await ctx.scheduler.runAfter(5_000, internal.snapshots.refreshSummary, { profileId: collector.profileId });
+      } else if (stats.sessionCoverage !== completion.sessionCoverage || completion.lastSyncAt - (stats.lastSyncAt ?? 0) >= 5_000) {
+        await ctx.db.patch(stats._id, completion);
+      }
+    } else {
+      await refreshProfileSummary(ctx, stats, profile, args.now, false, completion);
+    }
     await ctx.db.patch(run._id, { status: "complete", completedAt: args.now, updatedAt: args.now });
     await ctx.db.patch(collector._id, {
       lastSeenAt: args.now,

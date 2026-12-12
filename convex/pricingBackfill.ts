@@ -96,7 +96,7 @@ async function applyPrice(ctx: MutationCtx, snapshot: Snapshot, plan: NonNullabl
   for (const row of plan.rows) {
     const changes = { costBasis: projectionBasis(row, snapshot, quote.costBasis), ...("updatedAt" in row ? { updatedAt: now } : {}) };
     if ("costMicros" in row) await ctx.db.patch(row._id, { ...changes, costMicros: row.costMicros + delta });
-    else await ctx.db.patch(row._id, { ...changes, totalCostMicros: row.totalCostMicros + delta });
+    else await ctx.db.patch(row._id, { ...changes, totalCostMicros: row.totalCostMicros + delta, snapshotSummaryDay: undefined });
   }
   await ctx.db.patch(plan.network._id, { totalCostMicros: plan.network.totalCostMicros + delta, updatedAt: now });
 }

@@ -5,6 +5,7 @@ import { internal } from "./_generated/api";
 import { MIN_EVENT_TIME, RECOMMENDED_CLI_VERSION, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
 import { isAutomaticDeviceName } from "./device_name";
 import type { telemetryEventValidator } from "./telemetry";
+import type { SnapshotPartition } from "./snapshots";
 import { verifyStripeSnapshotSignature } from "./billing";
 import { gatewayCredentialStatus, gatewayReceiptDetail, ingestGatewayEval, ingestGatewayReceipts, reportGatewayEvals, reportGatewayOperations, reportGatewayReceipts, validateGatewayReceipts } from "./gatewayHttp";
 import { ingestCliAnalytics } from "./productAnalytics";
@@ -469,6 +470,29 @@ const linkDevice = httpAction(async (ctx, request) => {
   }
 });
 
+function isWriteConflict(error: unknown) {
+  const message = String(error);
+  return message.includes("OptimisticConcurrencyControlFailure")
+    || /Documents read from or written to the "[^"]+" table changed while this mutation was being run and on every subsequent retry/.test(message);
+}
+
+// Convex already retries optimistic conflicts. Allow one extra jittered attempt
+// per HTTP request, only for receipt-backed snapshot operations. A busy tenant
+// must not cause a retry for every chunk or for permanent application errors.
+export function snapshotWriter() {
+  let retried = false;
+  return async <T>(write: () => Promise<T>): Promise<T> => {
+    try {
+      return await write();
+    } catch (error) {
+      if (retried || !isWriteConflict(error)) throw error;
+      retried = true;
+      await new Promise(resolve => setTimeout(resolve, 50 + Math.floor(Math.random() * 150)));
+      return write();
+    }
+  };
+}
+
 const snapshots = httpAction(async (ctx, request) => {
   if (!request.headers.get("content-type")?.toLowerCase().includes("application/json")) {
     return jsonResponse({ error: "content_type_must_be_application_json" }, 415);
@@ -488,13 +512,14 @@ const snapshots = httpAction(async (ctx, request) => {
     const unauthorized = message.includes("UNAUTHORIZED");
     return jsonResponse({ error: unauthorized ? "unauthorized" : message.includes("INVALID_DEVICE_ID") ? "invalid_device_id" : "invalid_request" }, unauthorized ? 401 : 400);
   }
+  const write = snapshotWriter();
   const operation = body.operation;
   const runId = cleanText(body.runId, "", 80);
   const now = Date.now();
   if (!runId) return jsonResponse({ error: "run_id_required" }, 400);
   try {
     if (operation === "begin") {
-      const result = await ctx.runMutation(internal.snapshots.beginRun, {
+      const result = await write(() => ctx.runMutation(internal.snapshots.beginRun, {
         ...auth,
         runId,
         mode: ["incremental", "full", "archives"].includes(String(body.mode)) ? body.mode as "incremental" | "full" | "archives" : "incremental",
@@ -508,7 +533,7 @@ const snapshots = httpAction(async (ctx, request) => {
         coverageStartDay: optionalText(body.coverageStartDay, 10),
         coverageEndDay: optionalText(body.coverageEndDay, 10),
         now,
-      });
+      }));
       return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, result.replay ? 200 : 202);
     }
     if (operation === "sessions") {
@@ -526,15 +551,13 @@ const snapshots = httpAction(async (ctx, request) => {
           lastActivityAt: session?.lastActivityAt === undefined ? undefined : timestamp(session.lastActivityAt, now),
         };
       });
-      const result = await ctx.runMutation(internal.snapshots.commitSessions, { ...auth, runId, sessions, now });
+      const result = await write(() => ctx.runMutation(internal.snapshots.commitSessions, { ...auth, runId, sessions, now }));
       return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 202);
     }
     if (operation === "partitions") {
       const rawPartitions = array(body.partitions);
       if (rawPartitions.length < 1 || rawPartitions.length > 20) return jsonResponse({ error: "partitions_must_contain_1_to_20_items" }, 400);
-      let changedRows = 0;
-      let correctionRows = 0;
-      let replays = 0;
+      const partitions: SnapshotPartition[] = [];
       for (const value of rawPartitions) {
         const partition = object(value);
         if (!partition) throw new Error("INVALID_PARTITION");
@@ -571,9 +594,7 @@ const snapshots = httpAction(async (ctx, request) => {
         if (chunked && (typeof chunkIndex !== "number" || typeof chunkCount !== "number" || !Number.isSafeInteger(chunkIndex) || !Number.isSafeInteger(chunkCount) || chunkIndex < 0 || chunkCount < 1 || chunkCount > 10000 || chunkIndex >= chunkCount)) throw new Error("INVALID_SNAPSHOT_CHUNK");
         const calculatedHash = await sha256(JSON.stringify(chunked ? { source, day, complete, pricingVersion, chunkIndex, chunkCount, rows } : { source, day, complete, pricingVersion, rows }));
         if (calculatedHash !== partition.payloadHash) throw new Error("PAYLOAD_HASH_MISMATCH");
-        const result = await ctx.runMutation(internal.snapshots.commitPartition, {
-          ...auth,
-          runId,
+        partitions.push({
           partitionId,
           payloadHash: calculatedHash,
           revision,
@@ -583,35 +604,59 @@ const snapshots = httpAction(async (ctx, request) => {
           pricingVersion,
           ...(chunked ? { chunkIndex: chunkIndex as number, chunkCount: chunkCount as number } : {}),
           rows,
-          now: Date.now(),
         });
+      }
+      // Validate the complete request before admitting writes. Small historical
+      // partitions share a transaction, without weakening the 100-row budget.
+      let changedRows = 0;
+      let correctionRows = 0;
+      let replays = 0;
+      for (let start = 0; start < partitions.length;) {
+        const first = partitions[start];
+        let end = start + 1;
+        let rows = first.rows.length;
+        if (first.chunkIndex !== undefined) {
+          while (end < partitions.length && partitions[end].chunkIndex !== undefined
+            && rows + partitions[end].rows.length <= 100) {
+            rows += partitions[end++].rows.length;
+          }
+        }
+        const result = end === start + 1
+          ? await write(() => ctx.runMutation(internal.snapshots.commitPartition, { ...auth, runId, ...first, now: Date.now() }))
+          : await write(() => ctx.runMutation(internal.snapshots.commitPartitionBatch, {
+            ...auth, runId, partitions: partitions.slice(start, end), now: Date.now(),
+          }));
         changedRows += result.changedRows;
         correctionRows += result.correctionRows;
-        replays += result.replay ? 1 : 0;
+        replays += "replays" in result ? result.replays : Number(result.replay);
+        start = end;
       }
       return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, changedRows, correctionRows, replays }, 202);
     }
     if (operation === "complete") {
-      const result = await ctx.runMutation(internal.snapshots.completeRun, { ...auth, runId, now });
+      const result = await write(() => ctx.runMutation(internal.snapshots.completeRun, { ...auth, runId, now }));
       return jsonResponse({ ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 200);
     }
     if (operation === "fail") {
-      const result = await ctx.runMutation(internal.snapshots.failRun, {
+      const result = await write(() => ctx.runMutation(internal.snapshots.failRun, {
         keyHash: auth.keyHash,
         installationIdHash: auth.installationIdHash,
         runId,
         failureCode: cleanText(body.failureCode, "sync_failed", 80),
         now,
-      });
+      }));
       return jsonResponse({ ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 200);
     }
     return jsonResponse({ error: "unknown_operation" }, 400);
   } catch (error) {
     const message = String(error);
+    if (isWriteConflict(error)) return jsonResponse({ error: "snapshot_busy" }, 503, { "retry-after": "1" });
     if (message.includes("RATE_LIMITED")) return jsonResponse({ error: "rate_limited" }, 429, { "retry-after": "60" });
     if (message.includes("INVALID_COLLECTOR")) return jsonResponse({ error: "unauthorized" }, 401);
     if (message.includes("DEVICE_ID_MISMATCH")) return jsonResponse({ error: "device_identity_mismatch" }, 409);
-    if (message.includes("IDEMPOTENCY_CONFLICT") || message.includes("STALE_SNAPSHOT_REVISION")) return jsonResponse({ error: "snapshot_conflict" }, 409);
+    if (message.includes("IDEMPOTENCY_CONFLICT") || message.includes("STALE_SNAPSHOT_REVISION")
+      || message.includes("SNAPSHOT_CHUNK_OUT_OF_ORDER") || message.includes("SNAPSHOT_MANIFEST_CONFLICT")
+      || message.includes("SNAPSHOT_RUN_CLOSED")) return jsonResponse({ error: "snapshot_conflict" }, 409);
     if (message.includes("SNAPSHOT_RUN_INCOMPLETE")) return jsonResponse({ error: "snapshot_run_incomplete" }, 409);
     if (message.includes("SNAPSHOT_RUN_EXPIRED")) return jsonResponse({ error: "snapshot_run_expired" }, 410);
     if (message.includes("PROJECTION_UNDERFLOW")) return jsonResponse({ error: "reconciliation_required" }, 409);

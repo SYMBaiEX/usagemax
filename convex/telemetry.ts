@@ -487,6 +487,7 @@ export const commitBatch = internalMutation({
       .filter((event) => event.eventType === "model_request")
       .map((event) => event.source);
     const nextStats = {
+      snapshotSummaryDay: undefined,
       totalTokens: (stats?.totalTokens ?? 0) + total.totalTokens,
       totalCostMicros: (stats?.totalCostMicros ?? 0) + total.costMicros,
       inputTokens: (stats?.inputTokens ?? 0) + total.inputTokens,
