@@ -84,6 +84,8 @@ class ClientTests(unittest.TestCase):
                 gateway.receipts(start="2026-11-01", through="2026-11-30", limit=limit)
         with self.assertRaises(ValueError):
             gateway.operations(start="2026-11-01", through="2026-12-02")
+        with self.assertRaises(ValueError):
+            gateway.operations(start="2023-12-31", through="2024-01-01")
         for kwargs in ({"limit": 501}, {"group_by": "invalid"}, {"cursor": " "}, {"cursor": "x"*8193}):
             with self.assertRaises(ValueError):
                 UsageMax().daily_detail("example", start="2026-11-01", through="2026-11-30", **kwargs)

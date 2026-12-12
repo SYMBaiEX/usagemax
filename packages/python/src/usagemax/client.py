@@ -74,6 +74,8 @@ def _limit(value: int, maximum: int, label: str = "limit") -> int:
 
 def _gateway_range(start: date | str, through: date | str) -> dict[str, str]:
     bounds = _range(start, through)
+    if bounds["from"] < "2024-01-01":
+        raise ValueError("Gateway reports start on or after 2024-01-01")
     if (date.fromisoformat(bounds["through"]) - date.fromisoformat(bounds["from"])).days >= 31:
         raise ValueError("Gateway reports cover at most 31 inclusive days")
     return bounds
