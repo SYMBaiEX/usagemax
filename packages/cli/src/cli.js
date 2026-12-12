@@ -517,6 +517,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress, { silent =
       inventoryTruncated: inventory.truncated,
       inventoryFiles: inventory.files,
       largeJsonlFiles: inventory.largeJsonlFiles,
+      parserWarningCount: config.lastParserWarningCount || 0,
       skipReason: "inventory_unchanged",
       ...(dryRun ? { dryRun: true, linked: Boolean(stored) } : {}),
       cliVersion: VERSION,
@@ -640,6 +641,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress, { silent =
       snapshots: nextSnapshots, snapshotProtocolVersion: 2,
       lastSyncAt: syncedAt, lastReconciledDay: today, lastSyncComplete: authoritative,
       lastScanSucceeded: !devinReadFailed, lastCoverage: result.coverage, lastCoverageStatus: coverageStatus, lastPricingVersion: pricingVersion,
+      lastParserWarningCount: parserWarningCount,
       lastCoverageReason: coverageReason,
       sourceInventoryVersion: SOURCE_INVENTORY_VERSION,
       devinBackfillPending: devinReadFailed,
@@ -864,6 +866,8 @@ async function doctor(args = []) {
     const env = await ccusageEnvironment();
     const inventory = await sourceInventory({ env, home: ccusageHome(env) });
     const windowsHomeDiscovery = await discoverWslWindowsHomeStatus();
+    const scheduler = await manageService("status", { directory: configDirectory(), cli: fileURLToPath(import.meta.url) })
+      .catch(() => ({ health: "unavailable", hint: "Check usagemax service status." }));
     progress.update(`Found ${inventory.sources.length} source${inventory.sources.length === 1 ? "" : "s"} and ${inventory.files}${inventory.truncated ? "+" : ""} local data file${inventory.files === 1 ? "" : "s"}.`);
     const archives = await discoverProviderArchives({ env, home: ccusageHome(env) });
     const homes = String(env.USAGEMAX_DISCOVERED_HOMES || ccusageHome(env)).split(",").filter(Boolean);
@@ -873,6 +877,9 @@ async function doctor(args = []) {
       configPath: configPath(),
       linked: Boolean(config),
       homes,
+      scheduler,
+      lastSyncAt: config?.lastSyncAt || null,
+      pendingUpload: Boolean(config?.pendingSync),
       windowsHomeDiscovery,
       detectedSources: inventory.sources,
       files: inventory.files,
@@ -906,6 +913,8 @@ async function doctor(args = []) {
       return;
     }
     process.stdout.write(`Collector: ${config ? "linked" : "not linked"}\n`);
+    process.stdout.write(`Automatic sync: ${scheduler.health}. ${scheduler.hint}\n`);
+    if (config?.pendingSync) process.stdout.write("Saved upload pending. Run usagemax sync to resume.\n");
     process.stdout.write(`Discovered homes: ${homes.length} (${homes.join(", ")})\n`);
     process.stdout.write(`Detected sources: ${inventory.sources.join(", ") || "none"} (${inventory.files}${inventory.truncated ? "+" : ""} data files)\n`);
     process.stdout.write(`Supported sources: ${SUPPORTED_SOURCES.join(", ")} (+ named pi-format stores)\n`);

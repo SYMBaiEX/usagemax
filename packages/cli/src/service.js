@@ -111,12 +111,9 @@ export function servicePlan({ directory, executable, cli, minutes = 15, platform
   const id = createHash("sha256").update(directory).digest("hex").slice(0, 12);
   const name = `com.UsageMax.sync.${id}`;
   const args = [cli, "service", "run", "--config-dir", directory];
-  // Linux can execute the published shebang entry point directly. macOS and
-  // Windows launch the staged UsageMax runtime so process browsers do not show
-  // the generic JavaScript runtime image name.
-  const command = platform === "win32" || platform === "darwin"
-    ? [executable, ...args]
-    : [cli, "service", "run", "--config-dir", directory];
+  // systemd's PATH may omit the user's Node or Bun installation. Invoke the
+  // resolved runtime explicitly, before the collector restores its source paths.
+  const command = [executable, ...args];
   if (platform === "darwin") {
     const file = join(home, "Library", "LaunchAgents", `${name}.plist`);
     const domain = `gui/${uid}`;
@@ -166,17 +163,50 @@ async function atomicWrite(path, content) {
 
 const runCommand = ([command, args]) => execute(command, args, { timeout: 15000, maxBuffer: 256 * 1024, windowsHide: true });
 
+function health(settings, registered, lastRun, now) {
+  if (!settings) return registered ? "orphaned" : "disabled";
+  if (!registered) return "unreachable";
+  const installed = Date.parse(settings.installedAt);
+  const attempted = Date.parse(lastRun?.attemptedAt);
+  const active = Number.isFinite(attempted) && !(attempted < installed);
+  if (active && lastRun.nextAttemptAt > now) return "backoff";
+  const expected = (settings.minutes * 2 + 3) * 60_000;
+  const latest = active ? attempted + (lastRun.durationMs || 0) : installed;
+  if (now - latest > expected) return "stale";
+  if (!active) return "pending";
+  if (lastRun.status === "error") return "error";
+  return lastRun.status === "partial" ? "partial" : "ok";
+}
+
+const advice = {
+  disabled: "Install a persistent copy and run usagemax service install to enable automatic sync.",
+  orphaned: "A scheduler entry exists without settings. Run usagemax service install to repair it.",
+  unreachable: "Check that the user scheduler is active, then rerun usagemax service install.",
+  stale: "No recent scheduled runs. If the machine was awake, rerun usagemax service install from a persistent installation.",
+  pending: "Waiting for the first run since installation.",
+  error: "Run usagemax sync to diagnose the last failure. Saved checkpoints are preserved.",
+  backoff: "The last sync failed. Check nextAttemptAt or run usagemax sync to diagnose.",
+  partial: "The last scan had source read errors. Run usagemax doctor --deep to inspect coverage.",
+  ok: "Automatic sync ran recently.",
+};
+
 export async function manageService(action, { directory, cli, minutes, env = process.env, executeCommand = runCommand, home = homedir(), platform = process.platform }) {
   directory = resolve(directory);
   const settingsPath = join(directory, "service.json");
   const settings = await readJson(settingsPath);
   const configHome = settings?.configHome || env.XDG_CONFIG_HOME || join(home, ".config");
-  const executable = brandedRuntimePath(directory, platform) || process.execPath;
+  const executable = brandedRuntimePath(directory, platform) || await realpath(process.execPath);
   const plan = servicePlan({ directory, cli, executable, minutes: minutes ?? settings?.minutes ?? 15, configHome, home, platform });
   if (action === "status") {
     let registered = false;
     try { await executeCommand(plan.probe); registered = true; } catch { /* Not installed, inactive, or unavailable. */ }
-    return { installed: Boolean(settings), schedulerReachable: registered, backend: plan.backend, minutes: settings?.minutes ?? null, lastRun: await readJson(join(directory, "service-state.json")), hint: registered ? "Check lastRun for sync health. Windows task registration does not prove it is enabled." : "Scheduler is not active/reachable. On WSL, start the distro and enable its systemd user manager." };
+    const lastRun = await readJson(join(directory, "service-state.json"));
+    const state = health(settings, registered, lastRun, Date.now());
+    return {
+      installed: Boolean(settings), schedulerReachable: registered, backend: plan.backend,
+      minutes: settings?.minutes ?? null, lastRun, health: state,
+      hint: advice[state] + (registered && platform === "win32" ? " Check Task Scheduler to confirm the task is enabled." : ""),
+    };
   }
   if (action === "uninstall") {
     if (!settings) return { installed: false };
@@ -189,7 +219,7 @@ export async function manageService(action, { directory, cli, minutes, env = pro
   }
   if (action !== "install") throw new Error("Use service install [--every 15], status, run, or uninstall.");
   assertDurablePath(await realpath(cli));
-  if (platform === "darwin" || platform === "win32") assertDurablePath(await realpath(process.execPath));
+  assertDurablePath(await realpath(process.execPath));
   await access(join(directory, "config.json"));
   if (platform === "darwin" || platform === "win32") await ensureBrandedRuntime(directory, process.execPath, platform);
   // Check the user manager before writing anything. WSL without systemd fails clearly.
@@ -220,14 +250,30 @@ export async function runScheduledSync(directory, action, { now = () => Date.now
   const settings = await readJson(join(directory, "service.json"));
   if (!settings) return { status: "disabled" };
   const path = join(directory, "service-state.json");
-  const previous = await readJson(path) || {};
+  const saved = await readJson(path) || {};
+  const previous = Date.parse(saved.attemptedAt) < Date.parse(settings.installedAt) ? {} : saved;
   if (previous.nextAttemptAt > now()) return { status: "backoff", nextAttemptAt: previous.nextAttemptAt };
   Object.assign(env, capturedEnvironment(settings.env || {}));
   const start = now();
   let state;
   try {
-    await action();
-    state = { status: "ok", failures: 0, lastSuccessAt: new Date(now()).toISOString() };
+    const result = await action();
+    // Only aggregate counters and known flags may leave the sync result.
+    // An incremental scan is normally partial, which alone is not a failure.
+    const incomplete = Boolean(result?.devinReadFailed || result?.inventoryComplete === false || result?.parserWarningCount);
+    state = {
+      status: incomplete ? "partial" : "ok", failures: 0,
+      lastSuccessAt: incomplete ? previous.lastSuccessAt ?? null : new Date(now()).toISOString(),
+      ...(result ? {
+        scanned: Boolean(result.scanned), resumed: Boolean(result.resumed),
+        changedRows: Number.isSafeInteger(result.changedRows) ? result.changedRows : 0,
+        acknowledged: Number.isSafeInteger(result.uploadMetrics?.operationsAcknowledged) ? result.uploadMetrics.operationsAcknowledged : 0,
+        devinReadFailed: Boolean(result.devinReadFailed),
+        inventoryComplete: result.inventoryComplete === true,
+        parserWarnings: Number.isSafeInteger(result.parserWarningCount) ? result.parserWarningCount : 0,
+        ...(typeof result.cliVersion === "string" && /^\d+\.\d+\.\d+$/.test(result.cliVersion) ? { cliVersion: result.cliVersion } : {}),
+      } : {}),
+    };
   } catch (error) {
     if (error.code === "USAGEMAX_BUSY") return { status: "busy" };
     const failures = Math.min((previous.failures || 0) + 1, 10);
