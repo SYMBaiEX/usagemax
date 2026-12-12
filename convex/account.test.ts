@@ -32,6 +32,16 @@ describe("WorkOS-backed accounts", () => {
     expect(account?.profile).toMatchObject({ handle: "ada-builds", isPublic: false, isVerified: false });
   });
 
+  test("counts similar signups once even when creation is retried", async () => {
+    for (const suffix of ["123", "132", "231", "213", "312", "321"]) {
+      const session = t.withIdentity({ subject: "user_" + suffix, issuer: "https://api.workos.com/" });
+      const args = { handle: "company-" + suffix };
+      await session.mutation(api.account.ensureProfile, args);
+      await session.mutation(api.account.ensureProfile, args);
+    }
+    expect((await t.query(api.public.network, {})).profiles).toBe(6);
+  });
+
   test("limits the shared session to the selected profile handle", async () => {
     const identity = { subject: "session-test", issuer: "test", tokenIdentifier: "test|session-test" };
     const session = t.withIdentity(identity);

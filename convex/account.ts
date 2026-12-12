@@ -382,7 +382,9 @@ export async function createProfileRecords(
     topModel: "unknown",
     updatedAt: now,
   });
-  const shard = [...handle].reduce((sum, character) => sum + character.charCodeAt(0), 0) % 128;
+  // This is an additive signup count. Sequential company handles and anagrams
+  // used to pile up on the same shard. Collector deltas keep their stable keys.
+  const shard = Math.floor(Math.random() * 128);
   const counter = await ctx.db.query("networkCounterShards").withIndex("by_shard", (q) => q.eq("shard", shard)).unique();
   if (counter) {
     await ctx.db.patch(counter._id, { profiles: counter.profiles + 1, updatedAt: now });

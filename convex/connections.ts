@@ -184,20 +184,25 @@ export const disconnect = mutation({
 });
 
 export const dispatch = internalMutation({
-  args: {},
-  handler: async (ctx) => {
+  args: { wavesRemaining: v.optional(v.number()) },
+  returns: v.null(),
+  handler: async (ctx, { wavesRemaining = 0 }) => {
+    const now = Date.now();
+    const due = await ctx.db.query("providerConnections")
+      .withIndex("by_state_and_nextSyncAt", (q) => q.eq("state", "connected").lte("nextSyncAt", now))
+      .take(11);
+    if (!due.length) return null;
     const active = await ctx.db.query("providerConnections")
-      .withIndex("by_state_and_syncLeaseUntil", q => q.eq("state", "connected").gt("syncLeaseUntil", Date.now())).take(20);
+      .withIndex("by_state_and_syncLeaseUntil", q => q.eq("state", "connected").gt("syncLeaseUntil", now)).take(20);
     const capacity = Math.min(10, 20 - active.length);
-    if (capacity === 0) return;
-    const rows = await ctx.db
-      .query("providerConnections")
-      .withIndex("by_state_and_nextSyncAt", (q) =>
-        q.eq("state", "connected").lte("nextSyncAt", Date.now()),
-      )
-      // Bounded dispatch waves; leases protect overlapping cron/continuations.
-      .take(capacity);
-    for (const row of rows) {
+    // One extra candidate tells us whether to keep draining. An empty
+    // queue never schedules a continuation, even when every lease is busy.
+    if (due.length > capacity && wavesRemaining > 0) {
+      await ctx.scheduler.runAfter(5_000, internal.connections.dispatch, {
+        wavesRemaining: wavesRemaining - 1,
+      });
+    }
+    for (const row of due.slice(0, capacity)) {
       const workspace = await ctx.db.get(row.workspaceId);
       if (
         !workspace ||
@@ -220,6 +225,7 @@ export const dispatch = internalMutation({
         leaseId,
       });
     }
+    return null;
   },
 });
 

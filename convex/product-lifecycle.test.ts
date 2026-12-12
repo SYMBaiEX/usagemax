@@ -11,6 +11,12 @@ const identity = {
 };
 
 describe("workspace lifecycle and import safety", () => {
+  test("idle provider queue creates no scheduled work", async () => {
+    const t = convexTest(schema, modules);
+    await t.mutation(internal.connections.dispatch, { wavesRemaining: 11 });
+    expect(await t.run(ctx => ctx.db.system.query("_scheduled_functions").first())).toBeNull();
+  });
+
   test("provider dispatch caps leases and retries only transient failures", async () => {
     vi.useFakeTimers();
     try {
@@ -26,7 +32,9 @@ describe("workspace lifecycle and import safety", () => {
           coverageNote: "test", createdBy: overview.userId, createdAt: Date.now(),
         })));
       });
-      await t.mutation(internal.connections.dispatch, {});
+      await t.mutation(internal.connections.dispatch, { wavesRemaining: 11 });
+      const scheduled = await t.run(ctx => ctx.db.system.query("_scheduled_functions").collect());
+      expect(scheduled.filter(row => row.name.includes("connections:dispatch"))).toHaveLength(1);
       await t.mutation(internal.connections.dispatch, {});
       await t.mutation(internal.connections.dispatch, {});
       const rows = await t.run(ctx => ctx.db.query("providerConnections").collect());
