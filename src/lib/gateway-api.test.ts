@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { GET, POST } from "@/app/api/v1/gateway/evals/route";
 import { POST as validateReceiptBatch } from "@/app/api/v1/gateway/receipt-validation/route";
-import { createGatewayClient, GatewayError, type GatewayEvalRun } from "../../packages/gateway-client/src/client";
+import { createGatewayClient, GatewayError, type GatewayEvalRun, type GatewayReceipt } from "../../packages/gateway-client/src/client";
 import { forwardGatewayRequest } from "./gateway-api";
 
 const key = `umxg_${"b".repeat(64)}`;
@@ -13,7 +13,7 @@ afterEach(() => {
 
 test("gateway facade restricts auth and forwards only the private gateway bearer", async () => {
   vi.stubEnv("NEXT_PUBLIC_CONVEX_SITE_URL", "https://convex.example");
-  const send = vi.fn(async (_url: URL, _init?: RequestInit) => new Response(JSON.stringify({ error: "gateway_scope_required" }), {
+  const send = vi.fn<(url: URL, init?: RequestInit) => Promise<Response>>(async () => new Response(JSON.stringify({ error: "gateway_scope_required" }), {
     status: 403, headers: { "content-type": "application/json" },
   }));
   vi.stubGlobal("fetch", send);
@@ -33,7 +33,7 @@ test("gateway facade restricts auth and forwards only the private gateway bearer
 });
 
 test("the TypeScript client sends a bounded report query and exposes retry guidance", async () => {
-  const fetchImpl = vi.fn(async (_url: URL | Request | string, _options?: RequestInit) =>
+  const fetchImpl = vi.fn<typeof fetch>(async () =>
     new Response(null, { status: 429, headers: { "retry-after": "9" } }));
   const client = createGatewayClient({ token: key, fetchImpl });
   const query = client.report({ from: "2026-11-21", through: "2026-11-21", limit: 10 });
@@ -43,6 +43,28 @@ test("the TypeScript client sends a bounded report query and exposes retry guida
   expect(String(url)).toBe("https://usagemax.com/api/v1/gateway/receipts?from=2026-11-21&through=2026-11-21&limit=10");
   expect(new Headers(options?.headers).get("authorization")).toBe(`Bearer ${key}`);
   expect(options?.redirect).toBe("error");
+});
+
+test("the TypeScript client bounds receipt counts and UTF-8 bytes before sending", async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}));
+  const client = createGatewayClient({ token: key, fetchImpl });
+  const receipt: GatewayReceipt = {
+    schemaVersion: 1, requestId: "sample", revision: 1, model: "synthetic", provider: "example",
+    status: "ok", settledAt: 1, currency: "USD", customerChargeNanos: null, providerCostNanos: null,
+    providerCostBasis: "unknown", usage: {},
+  };
+  for (const send of [client.write, client.validateReceipts]) {
+    await expect(send([])).rejects.toThrow("1 to 50");
+    await expect(send(Array(51).fill(receipt))).rejects.toThrow("1 to 50");
+    await expect(send([{ ...receipt, model: "é".repeat(32_768) }])).rejects.toThrow("64 KiB");
+  }
+  expect(fetchImpl).not.toHaveBeenCalled();
+  const prefixBytes = new TextEncoder().encode(JSON.stringify({ receipts: [""] })).length;
+  const exact = "x".repeat(65_536 - prefixBytes);
+  await client.validateReceipts([exact]);
+  await expect(client.validateReceipts([exact + "x"])).rejects.toThrow("64 KiB");
+  await client.write(Array.from({ length: 50 }, (_, i) => ({ ...receipt, requestId: "r" + i })));
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
 });
 
 test("the TypeScript client sends receipt candidates through the private validation facade", async () => {
@@ -88,6 +110,8 @@ test("the TypeScript client publishes and reads hosted evals through the API fac
       ? POST(new Request(input, init))
       : GET(new Request(input, init)),
   });
+  await expect(client.publishEval({ ...run, runId: "x".repeat(65_536) })).rejects.toThrow("64 KiB");
+  expect(send).not.toHaveBeenCalled();
   await expect(client.publishEval(run)).resolves.toEqual({ runId: run.runId, status: "accepted", gate: null });
   await expect(client.evals()).resolves.toEqual({ runs: [{ ...run, createdAt: 1, gate: null }] });
   expect(send.mock.calls.map(([url, options]) => [url.href, options?.method])).toEqual([
