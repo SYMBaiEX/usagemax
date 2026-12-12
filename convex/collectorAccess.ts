@@ -19,3 +19,26 @@ export async function assertCollectorMembership(
     .unique();
   if (member?.status !== "active") throw new ConvexError("INVALID_COLLECTOR");
 }
+
+export function isWriteConflict(error: unknown) {
+  const message = String(error);
+  return message.includes("OptimisticConcurrencyControlFailure")
+    || /Documents read from or written to the "[^"]+" table changed while this mutation was being run and on every subsequent retry/.test(message);
+}
+
+// Convex already retries optimistic conflicts. Allow one extra jittered attempt
+// per request. Only an explicit transaction conflict guarantees no commit.
+// Never replay credential issuance on an ambiguous error or timeout.
+export function collectorWriter() {
+  let retried = false;
+  return async <T>(write: () => Promise<T>): Promise<T> => {
+    try {
+      return await write();
+    } catch (error) {
+      if (retried || !isWriteConflict(error)) throw error;
+      retried = true;
+      await new Promise(resolve => setTimeout(resolve, 50 + Math.floor(Math.random() * 150)));
+      return write();
+    }
+  };
+}

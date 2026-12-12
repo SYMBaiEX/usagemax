@@ -9,6 +9,7 @@ import { action, internalMutation, internalQuery, mutation, query } from "./_gen
 import { cleanText, sha256 } from "./lib";
 import { productPolicy } from "./productPolicy";
 import { resolveDeviceName } from "./device_name";
+import { collectorWriter } from "./collectorAccess";
 
 const RESERVED_HANDLES = new Set([
   "account",
@@ -289,8 +290,12 @@ function referenceHasPermission(
   return reference.roles.some((role) => ROLE_PERMISSIONS[role]?.has(permission));
 }
 
-function collectorLimit(plan: Doc<"workspaces">["plan"]) {
-  return productPolicy(plan).devices;
+async function assertCollectorCapacity(ctx: MutationCtx, workspace: Doc<"workspaces">) {
+  const limit = productPolicy(workspace.plan).devices;
+  const active = await ctx.db.query("collectors")
+    .withIndex("by_workspaceId_and_revokedAt", q => q.eq("workspaceId", workspace._id).eq("revokedAt", undefined))
+    .take(limit);
+  if (active.length >= limit) throw new ConvexError("COLLECTOR_LIMIT_REACHED");
 }
 
 export async function syncOrganizationMembership(
@@ -636,11 +641,13 @@ export const writeDeviceLink = internalMutation({
   },
   handler: async (ctx, args) => {
     const { user, profile } = await requireWorkspaceAccessForReference(ctx, args.access, "collectors:self");
-    const links = await ctx.db
-      .query("deviceLinkCodes")
-      .withIndex("by_workspaceId", (q) => q.eq("workspaceId", profile.workspaceId))
-      .take(20);
-    if (links.filter((link) => !link.usedAt && link.expiresAt > args.now).length >= 3) {
+    // Each member can pair their own devices during a shared onboarding burst.
+    const links = await ctx.db.query("deviceLinkCodes")
+      .withIndex("by_workspaceId_and_userId_and_usedAt_and_expiresAt", q =>
+        q.eq("workspaceId", profile.workspaceId).eq("userId", user._id)
+          .eq("usedAt", undefined).gt("expiresAt", args.now))
+      .take(3);
+    if (links.length >= 3) {
       throw new ConvexError("LINK_CODE_LIMIT_REACHED");
     }
     const linkId = await ctx.db.insert("deviceLinkCodes", {
@@ -665,14 +672,15 @@ export const createDeviceLink = action({
     if (!identity) throw new ConvexError("AUTH_REQUIRED");
     const code = newDeviceLinkCode();
     const now = Date.now();
-    const linkId = await ctx.runMutation(internal.account.writeDeviceLink, {
+    const write = collectorWriter();
+    const linkId = await write(async () => ctx.runMutation(internal.account.writeDeviceLink, {
       access: accessReference(identity),
       codeHash: await sha256(code),
       codePrefix: code.slice(0, 8),
       deviceName: args.name,
       now,
       expiresAt: now + LINK_CODE_TTL_MS,
-    });
+    }));
     return { code, expiresAt: now + LINK_CODE_TTL_MS, linkId };
   },
 });
@@ -697,11 +705,6 @@ export const redeemDeviceLink = internalMutation({
     const workspace = await ctx.db.get(link.workspaceId);
     const member = await ctx.db.query("workspaceMemberships").withIndex("by_userId_and_workspaceId", (q) => q.eq("userId", link.userId).eq("workspaceId", link.workspaceId)).unique();
     if (!profile || !workspace || workspace.accessDisabledAt || member?.status !== "active" || profile.workspaceId !== workspace._id) throw new ConvexError("INVALID_LINK_CODE");
-    const limit = collectorLimit(workspace.plan);
-    const collectors = await ctx.db
-      .query("collectors")
-      .withIndex("by_workspaceId", (q) => q.eq("workspaceId", link.workspaceId))
-      .take(limit + 1);
     let existing = args.installationIdHash
       ? await ctx.db
           .query("collectors")
@@ -716,9 +719,9 @@ export const redeemDeviceLink = internalMutation({
     }
     if (workspace.workosOrganizationId && existing?.ownerUserId && existing.ownerUserId !== link.userId) throw new ConvexError("INSTALLATION_OWNED_BY_ANOTHER_MEMBER");
     if (workspace.workosOrganizationId && existing && !existing.ownerUserId && !["owner", "admin"].includes(member.role)) throw new ConvexError("ADMIN_MUST_CLAIM_LEGACY_INSTALLATION");
-    if (!existing && collectors.filter((collector) => !collector.revokedAt).length >= limit) {
-      throw new ConvexError("COLLECTOR_LIMIT_REACHED");
-    }
+    // Rotating a live installation consumes no additional slot. Reactivating a
+    // previously revoked one does, just like issuing an entirely new key.
+    if (!existing || existing.revokedAt !== undefined) await assertCollectorCapacity(ctx, workspace);
     const update = {
       ownerUserId: link.userId,
       name: resolveDeviceName({
@@ -787,14 +790,7 @@ export const writeCollector = internalMutation({
       return collector._id;
     }
 
-    const limit = collectorLimit(workspace.plan);
-    const existing = await ctx.db
-      .query("collectors")
-      .withIndex("by_workspaceId", (q) => q.eq("workspaceId", profile.workspaceId))
-      .take(limit + 1);
-    if (existing.filter((collector) => !collector.revokedAt).length >= limit) {
-      throw new ConvexError("COLLECTOR_LIMIT_REACHED");
-    }
+    await assertCollectorCapacity(ctx, workspace);
     const collectorId = await ctx.db.insert("collectors", {
       workspaceId: profile.workspaceId,
       profileId: profile._id,
@@ -817,13 +813,14 @@ export const createCollector = action({
     if (!identity) throw new ConvexError("AUTH_REQUIRED");
     const token = newCollectorToken();
     const keyPrefix = token.slice(0, 12);
-    const collectorId: Id<"collectors"> = await ctx.runMutation(internal.account.writeCollector, {
+    const write = collectorWriter();
+    const collectorId: Id<"collectors"> = await write(async () => ctx.runMutation(internal.account.writeCollector, {
       access: accessReference(identity),
       name: cleanText(args.name, "My computer", 80),
       keyHash: await sha256(token),
       keyPrefix,
       now: Date.now(),
-    });
+    }));
     return { collectorId, token, keyPrefix };
   },
 });
@@ -835,13 +832,14 @@ export const rotateCollector = action({
     if (!identity) throw new ConvexError("AUTH_REQUIRED");
     const token = newCollectorToken();
     const keyPrefix = token.slice(0, 12);
-    const collectorId: Id<"collectors"> = await ctx.runMutation(internal.account.writeCollector, {
+    const write = collectorWriter();
+    const collectorId: Id<"collectors"> = await write(async () => ctx.runMutation(internal.account.writeCollector, {
       access: accessReference(identity),
       keyHash: await sha256(token),
       keyPrefix,
       collectorId: args.collectorId,
       now: Date.now(),
-    });
+    }));
     return { collectorId, token, keyPrefix };
   },
 });
@@ -865,16 +863,21 @@ export const revokeAllCollectors = mutation({
   args: {},
   handler: async (ctx) => {
     const { user, profile } = await requireWorkspaceAccess(ctx, "collectors:manage");
+    const maximum = productPolicy("enterprise").devices;
     const activeCollectors = await ctx.db
       .query("collectors")
       .withIndex("by_workspaceId_and_revokedAt", (q) =>
         q.eq("workspaceId", profile.workspaceId).eq("revokedAt", undefined),
       )
-      .take(501);
-    if (activeCollectors.length > 500) throw new ConvexError("COLLECTOR_REVOKE_LIMIT_EXCEEDED");
+      .take(maximum + 1);
+    if (activeCollectors.length > maximum) throw new ConvexError("COLLECTOR_REVOKE_LIMIT_EXCEEDED");
     if (!activeCollectors.length) return { revoked: 0 };
     const now = Date.now();
-    for (const collector of activeCollectors) await ctx.db.patch(collector._id, { revokedAt: now });
+    // Bound outstanding operations without splitting the emergency cutoff
+    // across transactions. Every key is disabled before returning success.
+    for (let i = 0; i < activeCollectors.length; i += 100) {
+      await Promise.all(activeCollectors.slice(i, i + 100).map(row => ctx.db.patch(row._id, { revokedAt: now })));
+    }
     await audit(
       ctx,
       profile.workspaceId,
@@ -1300,7 +1303,8 @@ export const processAccountDeletion = internalMutation({
         // Never erase the only local reference to a billable Stripe subscription.
         // Keep deletion resumable and retry after Stripe reports cancellation; no
         // external Stripe mutation is performed by account deletion.
-        await ctx.scheduler.runAfter(24 * 60 * 60 * 1000, internal.account.processAccountDeletion, { requestId });
+        // The daily recovery sweep owns retries. A second per-request timer
+        // here would spawn another independent retry chain on every sweep.
         return { processed: false, stage, rows: 0, waitingForSubscriptionCancellation: true };
       }
       return finishRows(rows);
@@ -1449,15 +1453,20 @@ export const processAccountDeletion = internalMutation({
 });
 
 export const processDueDeletionRequests = internalMutation({
-  args: {},
-  handler: async (ctx) => {
-    const due = await ctx.db.query("accountDeletionRequests").withIndex("by_scheduledFor", (q) => q.lte("scheduledFor", Date.now())).take(10);
-    let queued = 0;
-    for (const request of due) {
-      if (request.cancelledAt || request.completedAt) continue;
+  args: { cursor: v.optional(v.string()), through: v.optional(v.number()) },
+  returns: v.object({ queued: v.number() }),
+  handler: async (ctx, args) => {
+    const through = args.through ?? Date.now();
+    const due = await ctx.db.query("accountDeletionRequests")
+      .withIndex("by_cancelledAt_and_completedAt_and_scheduledFor", q =>
+        q.eq("cancelledAt", undefined).eq("completedAt", undefined).lte("scheduledFor", through))
+      .paginate({ cursor: args.cursor ?? null, numItems: 10 });
+    for (const request of due.page) {
       await ctx.scheduler.runAfter(0, internal.account.processAccountDeletion, { requestId: request._id });
-      queued += 1;
     }
-    return { queued };
+    if (!due.isDone) {
+      await ctx.scheduler.runAfter(1_000, internal.account.processDueDeletionRequests, { cursor: due.continueCursor, through });
+    }
+    return { queued: due.page.length };
   },
 });

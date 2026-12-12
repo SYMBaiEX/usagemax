@@ -6,6 +6,7 @@ import { MIN_EVENT_TIME, RECOMMENDED_CLI_VERSION, clampNonNegative, cleanText, j
 import { isAutomaticDeviceName } from "./device_name";
 import type { telemetryEventValidator } from "./telemetry";
 import type { SnapshotPartition } from "./snapshots";
+import { collectorWriter, isWriteConflict } from "./collectorAccess";
 import { verifyStripeSnapshotSignature } from "./billing";
 import { gatewayCredentialStatus, gatewayReceiptDetail, ingestGatewayEval, ingestGatewayReceipts, reportGatewayEvals, reportGatewayOperations, reportGatewayReceipts, validateGatewayReceipts } from "./gatewayHttp";
 import { ingestCliAnalytics } from "./productAnalytics";
@@ -436,7 +437,8 @@ const linkDevice = httpAction(async (ctx, request) => {
     const id = deviceId(body?.deviceId);
     const priorAuthorization = request.headers.get("authorization") ?? "";
     const priorToken = priorAuthorization.startsWith("Bearer ") ? priorAuthorization.slice(7).trim() : "";
-    const result = await ctx.runMutation(internal.account.redeemDeviceLink, {
+    const write = collectorWriter();
+    const result = await write(async () => ctx.runMutation(internal.account.redeemDeviceLink, {
       codeHash,
       keyHash: await sha256(token),
       keyPrefix: token.slice(0, 12),
@@ -447,7 +449,7 @@ const linkDevice = httpAction(async (ctx, request) => {
       installationIdHash: id ? await sha256(id) : undefined,
       priorKeyHash: /^umx_[a-f0-9]{64}$/.test(priorToken) ? await sha256(priorToken) : undefined,
       now: Date.now(),
-    });
+    }));
     return jsonResponse({
       ok: true,
       token,
@@ -463,35 +465,13 @@ const linkDevice = httpAction(async (ctx, request) => {
   } catch (error) {
     const message = String(error);
     if (message.includes("RATE_LIMITED")) return jsonResponse({ error: "rate_limited" }, 429, { "retry-after": "60" });
+    if (isWriteConflict(error)) return jsonResponse({ error: "link_busy" }, 503, { "retry-after": "1" });
     if (message.includes("COLLECTOR_LIMIT_REACHED")) return jsonResponse({ error: "collector_limit_reached" }, 409);
     if (message.includes("INVALID_LINK_CODE")) return jsonResponse({ error: "invalid_or_expired_link_code" }, 400);
     if (message.includes("INVALID_DEVICE_ID")) return jsonResponse({ error: "invalid_device_id" }, 400);
     return jsonResponse({ error: "link_failed" }, 500);
   }
 });
-
-function isWriteConflict(error: unknown) {
-  const message = String(error);
-  return message.includes("OptimisticConcurrencyControlFailure")
-    || /Documents read from or written to the "[^"]+" table changed while this mutation was being run and on every subsequent retry/.test(message);
-}
-
-// Convex already retries optimistic conflicts. Allow one extra jittered attempt
-// per HTTP request, only for receipt-backed snapshot operations. A busy tenant
-// must not cause a retry for every chunk or for permanent application errors.
-export function snapshotWriter() {
-  let retried = false;
-  return async <T>(write: () => Promise<T>): Promise<T> => {
-    try {
-      return await write();
-    } catch (error) {
-      if (retried || !isWriteConflict(error)) throw error;
-      retried = true;
-      await new Promise(resolve => setTimeout(resolve, 50 + Math.floor(Math.random() * 150)));
-      return write();
-    }
-  };
-}
 
 const snapshots = httpAction(async (ctx, request) => {
   if (!request.headers.get("content-type")?.toLowerCase().includes("application/json")) {
@@ -512,7 +492,7 @@ const snapshots = httpAction(async (ctx, request) => {
     const unauthorized = message.includes("UNAUTHORIZED");
     return jsonResponse({ error: unauthorized ? "unauthorized" : message.includes("INVALID_DEVICE_ID") ? "invalid_device_id" : "invalid_request" }, unauthorized ? 401 : 400);
   }
-  const write = snapshotWriter();
+  const write = collectorWriter();
   const operation = body.operation;
   const runId = cleanText(body.runId, "", 80);
   const now = Date.now();

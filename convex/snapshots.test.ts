@@ -4,7 +4,7 @@ import rateLimiterTest from "@convex-dev/rate-limiter/test";
 import { convexTest, type TestConvex } from "convex-test";
 
 import schema from "./schema";
-import { snapshotWriter } from "./http";
+import { collectorWriter } from "./collectorAccess";
 import { api, internal } from "./_generated/api";
 import { buildSnapshotPlan } from "../packages/cli/src/core.js";
 
@@ -267,7 +267,7 @@ describe("authoritative collector snapshots", () => {
   test("retries only an exhausted write conflict and only once for the entire request", async () => {
     vi.useFakeTimers();
     try {
-      const write = snapshotWriter();
+      const write = collectorWriter();
       const permanent = vi.fn().mockRejectedValue(new Error("IDEMPOTENCY_CONFLICT"));
       await expect(write(permanent)).rejects.toThrow("IDEMPOTENCY_CONFLICT");
       expect(permanent).toHaveBeenCalledTimes(1);

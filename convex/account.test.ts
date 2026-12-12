@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { convexTest } from "convex-test";
 
 import schema from "./schema";
@@ -172,6 +172,103 @@ describe("WorkOS-backed accounts", () => {
 
     const second = await session.mutation(api.account.revokeAllCollectors, {});
     expect(second).toEqual({ revoked: 0 });
+  });
+
+  test("caps only unused unexpired link codes for the issuing member after heavy churn", async () => {
+    const session = t.withIdentity({ subject: "link-limit", issuer: "test", org_id: "org_codes", role: "admin" });
+    await session.mutation(api.account.ensureProfile, { handle: "link-limit" });
+    const now = Date.now();
+    await t.run(async ctx => {
+      const profile = (await ctx.db.query("profiles").unique())!;
+      const user = (await ctx.db.query("users").unique())!;
+      for (let i = 0; i < 25; i++) {
+        await ctx.db.insert("deviceLinkCodes", {
+          workspaceId: profile.workspaceId, profileId: profile._id, userId: user._id,
+          codeHash: `old-${i}`, codePrefix: "UMX", deviceName: "Old", createdAt: now - 1000,
+          ...(i % 2 ? { usedAt: now, expiresAt: now + 600_000 } : { expiresAt: now - 1 }),
+        });
+      }
+    });
+    for (let i = 0; i < 3; i++) await session.action(api.account.createDeviceLink, { name: "Current" });
+    await expect(session.action(api.account.createDeviceLink, { name: "Excess" })).rejects.toThrow("LINK_CODE_LIMIT_REACHED");
+    const member = t.withIdentity({ subject: "another-member", issuer: "test", org_id: "org_codes", role: "member" });
+    await member.mutation(api.account.ensureProfile, { handle: "ignored" });
+    await expect(member.action(api.account.createDeviceLink, { name: "Allowed" })).resolves.toHaveProperty("code");
+  });
+
+  test("counts all active installations after revocations, including relinks at capacity", async () => {
+    const session = t.withIdentity({ subject: "device-limit", issuer: "test" });
+    await session.mutation(api.account.ensureProfile, { handle: "device-limit" });
+    const now = Date.now();
+    const revokedHash = "retired";
+    const activeId = await t.run(async ctx => {
+      const profile = (await ctx.db.query("profiles").unique())!;
+      let last;
+      for (let i = 0; i < 51; i++) {
+        last = await ctx.db.insert("collectors", {
+          workspaceId: profile.workspaceId, profileId: profile._id, name: "Device",
+          keyHash: `key-${i}`, keyPrefix: "umx", scopes: ["telemetry:write"], createdAt: now,
+          installationIdHash: i === 0 ? revokedHash : `hash-${i}`,
+          ...(i < 26 ? { revokedAt: now } : {}),
+        });
+      }
+      return last!;
+    });
+    const link = await session.action(api.account.createDeviceLink, { name: "Replacement" });
+    const redeem = async (installationIdHash: string) => t.mutation(internal.account.redeemDeviceLink, {
+      codeHash: await sha256(link.code), keyHash: "replacement", keyPrefix: "umx", installationIdHash, now: Date.now(),
+    });
+    await expect(session.action(api.account.createCollector, { name: "Excess" })).rejects.toThrow("COLLECTOR_LIMIT_REACHED");
+    await expect(redeem("new")).rejects.toThrow("COLLECTOR_LIMIT_REACHED");
+    await expect(redeem(revokedHash)).rejects.toThrow("COLLECTOR_LIMIT_REACHED");
+    expect(await redeem("hash-50")).toMatchObject({ collectorId: activeId });
+    await session.mutation(api.account.revokeCollector, { collectorId: activeId });
+    await expect(session.action(api.account.createCollector, { name: "Allowed" })).resolves.toHaveProperty("token");
+  });
+
+  test("emergency revocation is atomic up to the full enterprise device allowance", async () => {
+    const db = convexTest({ schema, modules, transactionLimits: true });
+    const session = db.withIdentity({ subject: "emergency", issuer: "test" });
+    await session.mutation(api.account.ensureProfile, { handle: "emergency" });
+    await db.run(async ctx => {
+      const profile = (await ctx.db.query("profiles").unique())!;
+      await ctx.db.patch(profile.workspaceId, { plan: "enterprise" });
+      for (let i = 0; i < 5000; i++) {
+        await ctx.db.insert("collectors", {
+          workspaceId: profile.workspaceId, profileId: profile._id, name: "Device " + i,
+          keyHash: i.toString(16).padStart(64, "0"), keyPrefix: "umx", scopes: ["telemetry:write"],
+          createdAt: 1, lastSeenAt: 2, lastSuccessAt: 2, installationIdHash: i.toString(16).padStart(64, "0"),
+        });
+      }
+    });
+    expect(await session.mutation(api.account.revokeAllCollectors, {})).toEqual({ revoked: 5000 });
+    expect(await session.mutation(api.account.revokeAllCollectors, {})).toEqual({ revoked: 0 });
+  }, 15_000);
+
+  test("deletion recovery skips closed requests and continues past the first ten open jobs", async () => {
+    vi.useFakeTimers();
+    try {
+      const session = t.withIdentity({ subject: "due-delete", issuer: "test" });
+      await session.mutation(api.account.ensureProfile, { handle: "due-delete" });
+      const now = Date.now();
+      await t.run(async ctx => {
+        const profile = (await ctx.db.query("profiles").unique())!;
+        const user = (await ctx.db.query("users").unique())!;
+        for (let i = 0; i < 32; i++) {
+          await ctx.db.insert("accountDeletionRequests", {
+            workspaceId: profile.workspaceId, userId: user._id, requestedAt: now - 1000,
+            scheduledFor: i === 31 ? now + 100_000 : now - 100 + i, stage: "complete",
+            ...(i < 10 ? { completedAt: now - 50 } : i < 20 ? { cancelledAt: now - 50 } : {}),
+          });
+        }
+      });
+      expect(await t.mutation(internal.account.processDueDeletionRequests, {})).toEqual({ queued: 10 });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const rows = await t.run(ctx => ctx.db.query("accountDeletionRequests").take(32));
+      expect(rows.filter(row => row.completedAt)).toHaveLength(21);
+      expect(rows.filter(row => row.cancelledAt)).toHaveLength(10);
+      expect(rows.filter(row => !row.cancelledAt && !row.completedAt)).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
   });
 
   test("exchanges a short-lived device code once without storing either plaintext secret", async () => {

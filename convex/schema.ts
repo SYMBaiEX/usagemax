@@ -755,7 +755,7 @@ export default defineSchema({
     completedAt: v.optional(v.number()),
   })
     .index("by_userId_and_requestedAt", ["userId", "requestedAt"])
-    .index("by_scheduledFor", ["scheduledFor"]),
+    .index("by_cancelledAt_and_completedAt_and_scheduledFor", ["cancelledAt", "completedAt", "scheduledFor"]),
 
   quarantine: defineTable({
     workspaceId: v.optional(v.id("workspaces")),
