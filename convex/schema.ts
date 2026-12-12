@@ -305,6 +305,8 @@ export default defineSchema({
     summaryScheduledAt: v.optional(v.number()),
     // UTC day on which the activity, streak and peak projections were reconciled.
     snapshotSummaryDay: v.optional(v.string()),
+    // The two writers have distinct lookback windows and peak tie rules.
+    activitySummarySource: v.optional(v.union(v.literal("snapshot"), v.literal("telemetry"))),
     firstDay: v.optional(v.string()),
     lastDay: v.optional(v.string()),
     lastEventAt: v.optional(v.number()),

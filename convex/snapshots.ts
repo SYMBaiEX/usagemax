@@ -251,7 +251,7 @@ async function flushProjections(ctx: MutationCtx, collector: Collector, deltas: 
     reasoningTokens: stats.reasoningTokens,
     unclassifiedTokens: stats.unclassifiedTokens ?? 0,
     activeDays: stats.activeDays,
-    snapshotSummaryDay: stats.snapshotSummaryDay,
+    snapshotSummaryDay: stats.activitySummarySource === "telemetry" ? undefined : stats.snapshotSummaryDay,
   };
   for (const { source, delta, activeDays, day } of deltas) {
     for (const field of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "unclassifiedTokens", "totalTokens"] as const) {
@@ -889,7 +889,7 @@ async function activitySummary(ctx: MutationCtx, stats: Doc<"profileStats">, now
   const cutoff = dayFromTimestamp(now - 29 * DAY_MS);
   // A same-day increase on an already active day preserves the date set,
   // streaks and historical peak. Only today's spend can set a new peak.
-  if (stats.snapshotSummaryDay === today) {
+  if (stats.snapshotSummaryDay === today && stats.activitySummarySource !== "telemetry") {
     const recentDays = await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", q =>
       q.eq("profileId", stats.profileId).gte("day", cutoff).lte("day", today),
     ).order("desc").take(30);
@@ -920,6 +920,7 @@ async function activitySummary(ctx: MutationCtx, stats: Doc<"profileStats">, now
     recentDays: activityRows.filter(row => row.day >= cutoff),
     activity: {
       snapshotSummaryDay: activityRows[0]?.day > today ? undefined : today,
+      activitySummarySource: "snapshot" as const,
       activeDays: days.length,
       currentStreakDays: streaks.current,
       longestStreakDays: streaks.longest,
