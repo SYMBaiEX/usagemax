@@ -1,3 +1,5 @@
+import { devinRates } from "../packages/cli/src/devin-pricing";
+
 // Reviewed first-party Standard, global, text rates in USD per million tokens.
 // Effective days are full UTC days. Announced launch and price-change days are
 // excluded when the effective instant is unavailable.
@@ -88,10 +90,6 @@ function anthropicPeriod(
   return { from, through, standard: anthropicRates(input, output, cacheRead), pricingSource: ANTHROPIC_PRICING };
 }
 
-function devinPeriod(from: string, input: number, output: number, cacheRead: number, flatCacheWrite: number): RatePeriod {
-  return { from, pricingSource: DEVIN_PRICING, standard: { input, output, cacheRead, flatCacheWrite } };
-}
-
 // OpenAI launches and changes: https://developers.openai.com/api/docs/changelog
 // Anthropic launches: https://www.anthropic.com/news/models
 // xAI launch: https://docs.x.ai/developers/release-notes
@@ -147,13 +145,9 @@ const RATE_CARDS = new Map<string, readonly RatePeriod[]>([
     standard: { input: 2, output: 6, cacheRead: 0.5 },
     context: { shortMax: 199_999, long: { input: 4, output: 12, cacheRead: 1 } },
   }]],
-  // Standard token value for usage from launch regardless of plan pricing or promotions.
-  // https://cognition.com/blog/swe-2
-  // https://cognition.com/blog/swe-2-flash
-  // https://cognition.com/blog/swe-2-1
-  ["cognition/swe-2.0", [devinPeriod("2026-09-10", 3, 15, 0.3, 0)]],
-  ["cognition/swe-2.0-flash", [devinPeriod("2026-11-04", 0.1, 0.5, 0.01, 0.125)]],
-  ["cognition/swe-2.1", [devinPeriod("2026-11-24", 2, 10, 0.2, 0)]],
+  ...devinRates.map(({ model, from, ...standard }): [string, RatePeriod[]] => [
+    `cognition/${model}`, [{ from, pricingSource: DEVIN_PRICING, standard }],
+  ]),
 ]);
 
 function isUtcDay(day: string): boolean {

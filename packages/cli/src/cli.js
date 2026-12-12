@@ -19,6 +19,7 @@ import { PRICING_ROUTES_VERSION, providerPricingRoutes, restorePricingModelNames
 import { createProgress } from "./progress.js";
 import { productAnalyticsStatus, recordProductAnalytics, setProductAnalyticsEnabled } from "./product-analytics.js";
 import { cursorUsage, devinUsage, providerUsageUpload, syncProviderUsage, windsurfUsage } from "./provider-usage.js";
+import { displaySummary, localSummary, summaryRange } from "./summary.js";
 import { intervalMinutes, manageService, runScheduledSync } from "./service.js";
 import { collectorCanWrite, collectorStatusView, requestCollectorStatus, requestSnapshot, requestTelemetrySmokeTest } from "./transport.js";
 import { clearUploadCursor, resumeUpload, restartExpiredUpload, withConfigLock } from "./resume.js";
@@ -139,6 +140,7 @@ function help(command) {
       "service run": "Usage: usagemax service run",
       "service uninstall": "Usage: usagemax service uninstall",
       update: "Usage: usagemax update [--check|--no-install] [--json]\n       usagemax update <command args> [--json]",
+      summary: "Usage: usagemax summary [--days 30] [--json]\nLocal usage by agent and model, including Devin. Uses bundled estimates, no account or network required.",
       report: "Usage: usagemax report [...ccusage args]",
       provider: "Usage: usagemax provider devin [--org <id>] [--daily] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]\n       usagemax provider cursor [--email <member>] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]\n       usagemax provider windsurf [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]\n       Add --sync --account <label> to upload daily totals to your linked workspace. Cursor sync requires the full team report.\nSet DEVIN_API_KEY, CURSOR_API_KEY, or WINDSURF_API_KEY in the environment.",
       unlink: "Usage: usagemax unlink [--revoke] [--json]",
@@ -174,6 +176,7 @@ function help(command) {
   process.stdout.write("  usagemax update                  Update the global CLI through Bun or npm\n");
   process.stdout.write("           [--check] [--json]       Check only or emit machine-readable status\n");
   process.stdout.write("  usagemax update <command args>   Run a command through the latest CLI\n");
+  process.stdout.write("  usagemax summary [--days 30] [--json]  Show offline tokens and estimates by agent and model\n");
   process.stdout.write("  usagemax report [...args]        Run a local ccusage report\n");
   process.stdout.write("  usagemax provider devin|cursor|windsurf   Report provider usage and optionally sync to your workspace\n");
   process.stdout.write("  usagemax unlink [--revoke]       Remove locally; --revoke also disables uploads\n");
@@ -185,6 +188,7 @@ function validateCommandArgs(command, args) {
   const specs = {
     link: { flags: ["--no-sync", "--json", "--offline-pricing", "--check-updates", "--no-update-check"], values: ["--name"], positional: 1 },
     sync: { flags: ["--full", "--archives", "--restart", "--dry-run", "--explain", "--offline-pricing", "--json", "--quiet", "--no-progress", "--check-updates", "--no-update-check"], values: [], positional: 0 },
+    summary: { flags: ["--json"], values: ["--days"], positional: 0 },
     status: { flags: ["--remote", "--json", "--quiet", "--no-progress"], values: [], positional: 0 },
     doctor: { flags: ["--deep", "--json", "--quiet", "--no-progress", "--check-updates", "--no-update-check"], values: [], positional: 0 },
     unlink: { flags: ["--revoke", "--json"], values: [], positional: 0 },
@@ -228,9 +232,13 @@ function ccusageCliPath() {
   return join(dirname(require.resolve("ccusage/package.json")), "src", "cli.js");
 }
 
-async function localUsageReport(config, { full = false, offlinePricing = false, env } = {}) {
+async function localUsageReport(config, { full = false, offlinePricing = false, env, range } = {}) {
   const now = Date.now();
   const args = [ccusageCliPath(), ...ccusageDailyArgs(config, { full, offlinePricing, now })];
+  if (range) {
+    args[args.indexOf("--since") + 1] = range.since;
+    args[args.indexOf("--until") + 1] = range.through;
+  }
   const sourceEnv = env || await ccusageEnvironment();
   const pricing = providerPricingRoutes(sourceEnv);
   // Only ccusage needs the extra overlap for missing local rates.
@@ -261,7 +269,7 @@ async function localUsageReport(config, { full = false, offlinePricing = false, 
   if (!Array.isArray(report?.daily)) throw new Error("ccusage returned an unsupported daily report.");
   try {
     const [, since, , through] = reportDateArgs(config, { full: full || config?.devinBackfillPending, now });
-    const devin = await readDevinUsage(devinDatabases({ env: sourceEnv }), { since, through, includePreviousDay: !full && !config?.devinBackfillPending });
+    const devin = await readDevinUsage(devinDatabases({ env: sourceEnv }), range || { since, through, includePreviousDay: !full && !config?.devinBackfillPending });
     report.daily.push(...devin.daily);
     if (devin.session.length) report.session = [...(Array.isArray(report.session) ? report.session : []), ...devin.session];
   } catch {
@@ -1146,6 +1154,14 @@ async function main(args = process.argv.slice(2), handedOff = false) {
     return action === "test" ? telemetryTest(actionArgs) : manageProductAnalytics(action, actionArgs);
   }
   validateCommandArgs(command === "token" ? "token status" : command, args.slice(command === "token" ? 2 : 1));
+  if (command === "summary") {
+    const range = summaryRange(option(args, "--days"));
+    const { report, parserWarningCount, devinReadFailed } = await localUsageReport(null, { range, full: true, offlinePricing: true });
+    const result = { ...localSummary(report, range), parserWarningCount, devinReadFailed };
+    if (args.includes("--json")) process.stdout.write(`${JSON.stringify(result)}\n`);
+    else displaySummary(result);
+    return;
+  }
   if (command === "update") return update(args.slice(1));
   if (!handedOff && await maybeUpdate(command, args.slice(1))) return;
   if (command === "service") {

@@ -14,6 +14,9 @@
     "ccusage",
     "claude-code",
     "codex",
+    "devin",
+    "cursor",
+    "windsurf",
     "privacy"
   ],
   "license": "MIT",
@@ -36,6 +39,8 @@
     "src/ccusage.js",
     "src/cli.js",
     "src/devin-local.js",
+    "src/devin-pricing.js",
+    "src/summary.js",
     "src/provider-usage.js",
     "src/core.js",
     "src/installation.js",

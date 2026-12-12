@@ -119,7 +119,7 @@ function readSnapshotKey(key) {
   return null;
 }
 
-function normalizedSnapshotRows(report, priorRows) {
+export function normalizedSnapshotRows(report, priorRows) {
   const rows = new Map();
   for (const row of currentRows(report)) {
     let provider = providerFor(row.model, row.source);
