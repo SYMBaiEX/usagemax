@@ -6,10 +6,20 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import test from "node:test";
-import { ccusageDailyArgs } from "./ccusage.js";
-import { reportDateArgs } from "./core.js";
-import { ccusageEnvironment, sourceInventory } from "./sources.js";
+import { ccusageDailyArgs, nextPricingDays } from "./ccusage.js";
+import { buildSnapshotPlan, reportDateArgs } from "./core.js";
+import { CCUSAGE_VERSION, ccusageEnvironment, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
 const require = createRequire(import.meta.url);
+
+test("the installed ccusage version and daily adapters match the collector", () => {
+  assert.equal(require("ccusage/package.json").version, CCUSAGE_VERSION);
+  const schema = require("ccusage/config-schema.json").definitions["ccusage-config"].properties;
+  const adapters = Object.keys(schema).filter(name => schema[name]?.properties?.commands?.properties?.daily);
+  // Devin is read directly from SQLite. All other adapters need paths for
+  // change detection before the incremental sync can discover their data.
+  assert.deepEqual(adapters.sort(), SUPPORTED_SOURCES.filter(name => name !== "devin").sort());
+});
+
 test("incremental date bounds reconcile UTC rollover without incompatible --last", () => {
   const now = Date.parse("2026-01-01T00:01:00Z");
   assert.deepEqual(reportDateArgs({ lastSyncAt: 1, lastReconciledDay: "2025-12-31" }, { now }), ["--since", "2025-12-31", "--until", "2026-01-01"]);
@@ -27,6 +37,83 @@ test("incremental scans include the last partial day and all missed UTC days", (
   }
   assert.equal(reportDateArgs({ lastSyncAt: "invalid" }, { now })[1], "2024-01-01");
   assert.equal(reportDateArgs(config, { full: true, now })[1], "2024-01-01");
+});
+
+test("online rollover retries recent missing rates while retaining the regular same-day window", () => {
+  const now = Date.parse("2026-03-02T01:00:00Z");
+  const config = {
+    lastSyncAt: "2026-03-01T07:00:00Z", lastReconciledDay: "2026-03-01",
+    missingPricingDays: ["2025-09-01", "2026-02-29", "2026-02-28", "2026-03-04", "bad", null],
+  };
+  const scan = options => ccusageDailyArgs(config, { now, ...options }).slice(-4);
+  assert.deepEqual(scan({}), ["--since", "2026-02-28", "--until", "2026-03-02"]);
+  assert.equal(scan({ offlinePricing: true })[1], "2026-03-01");
+  assert.equal(scan({ full: true })[1], "2024-01-01");
+  assert.equal(scan({ now: Date.parse("2026-03-01T22:00:00Z") })[1], "2026-03-01");
+  assert.equal(reportDateArgs(config, { now })[1], "2026-03-01");
+  assert.deepEqual(nextPricingDays(config, ["2026-03-02"], { since: "2026-03-02", through: "2026-03-02" }),
+    ["2026-02-28", "2026-03-02"]);
+  assert.deepEqual(nextPricingDays(config, [], { since: "2026-02-28", through: "2026-03-02" }), []);
+  assert.deepEqual(nextPricingDays(config, [], { since: "2026-03-08", through: "2026-03-08" }), []);
+  const offline = { ...config, lastReconciledDay: "2026-02-01" };
+  assert.equal(ccusageDailyArgs(offline, { now }).at(-3), "2026-02-01");
+});
+
+test("deep doctor sees a previously unknown model in real ccusage output without exposing the ID", async t => {
+  const home = await mkdtemp(join(tmpdir(), "usagemax-coverage-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const codexHome = join(home, ".codex");
+  const sessions = join(codexHome, "sessions", "2026", "11", "21");
+  await mkdir(sessions, { recursive: true });
+  const model = "fixture-new-provider/unpriced-private-xyz";
+  const timestamp = "2026-11-21T12:00:00Z";
+  const tokens = { input_tokens: 1000, cached_input_tokens: 250, output_tokens: 125, total_tokens: 1125 };
+  await writeFile(join(sessions, "rollout-test.jsonl"), [
+    { timestamp, type: "turn_context", payload: { model } },
+    { timestamp, type: "event_msg", payload: { type: "token_count", info: { model, last_token_usage: tokens, total_token_usage: tokens } } },
+  ].map(record => JSON.stringify(record)).join("\n") + "\n");
+  const { stdout } = await promisify(execFile)(process.execPath, [require.resolve("./cli.js"), "doctor", "--deep", "--json", "--quiet"], {
+    cwd: home, timeout: 30_000,
+    env: {
+      HOME: home, USERPROFILE: home, CODEX_HOME: codexHome, XDG_CONFIG_HOME: join(home, "config"),
+      USAGEMAX_CONFIG_DIR: join(home, "usage-config"), USAGEMAX_DISABLE_UPDATE_CHECK: "1",
+    },
+  });
+  assert.deepEqual(JSON.parse(stdout).modelCoverage, {
+    models: 1, missingPricingModels: 1, missingPricingTokens: 1125, unattributedTokens: 0, unclassifiedTokens: 0,
+  });
+  assert.doesNotMatch(stdout, /fixture-new-provider|unpriced-private-xyz|rollout-test/);
+});
+
+test("installed ccusage preserves the mixed-tier Codex estimate without double-counting tier tokens", async t => {
+  const home = await mkdtemp(join(tmpdir(), "usagemax-codex-tiers-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const codexHome = join(home, ".codex");
+  const sessions = join(codexHome, "sessions", "2026", "10", "27");
+  await mkdir(sessions, { recursive: true });
+  const request = (input, output) => ({
+    type: "token_count",
+    info: { model: "gpt-5.5", last_token_usage: {
+      input_tokens: input, cached_input_tokens: 20, output_tokens: output, total_tokens: input + output,
+    } },
+  });
+  const settings = tier => ({ type: "thread_settings_applied", thread_settings: { service_tier: tier } });
+  const records = [request(400, 20), settings("priority"), request(800, 50), settings("default"), request(200, 30)];
+  await writeFile(join(sessions, "rollout-tier.jsonl"), records.map((payload, i) =>
+    JSON.stringify({ timestamp: "2026-10-27T10:00:0" + i + "Z", type: "event_msg", payload })).join("\n") + "\n");
+  const entry = join(dirname(require.resolve("ccusage/package.json")), "src/cli.js");
+  const args = ccusageDailyArgs({}, { now: Date.parse("2026-10-28"), offlinePricing: true });
+  const env = await ccusageEnvironment({ env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, "config"), CODEX_HOME: codexHome } });
+  const { stdout } = await promisify(execFile)(process.execPath, [entry, ...args], { env, cwd: home, timeout: 30_000 });
+  const report = JSON.parse(stdout);
+  const model = report.daily[0].agents[0].modelBreakdowns[0];
+  assert.deepEqual(model.tierBreakdowns.map(row => row.tier).sort(), ["fast", "standard", "unknown"]);
+  const [partition] = buildSnapshotPlan(report, {}, { pricingVersion: "ccusage@" + CCUSAGE_VERSION }).partitions;
+  assert.match(partition.pricingVersion, /:tier-unverified$/);
+  assert.equal(partition.rows.length, 1);
+  assert.equal(partition.rows[0].current.totalTokens, 1500);
+  assert.equal(partition.rows[0].current.cacheReadTokens, 60);
+  assert.equal(partition.rows[0].current.costMicros, Math.round(model.cost * 1_000_000));
 });
 
 test("the parser loads Codex history on a computer without Claude Code", async () => {
