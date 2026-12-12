@@ -165,6 +165,27 @@ describe("computer pairing and sync diagnostics", () => {
     expect(html).not.toContain("Parser-certified retained history");
   });
 
+  test.each([
+    ["incremental", true, 0, false, "Incremental sync complete", "Latest scan complete"],
+    ["archives", true, 0, false, "Archive scan complete", "Latest scan complete"],
+    ["incremental", false, 2, false, "Partial source inventory", "Partial source inventory"],
+    ["incremental", true, 0, true, "Partial source inventory", "Partial source inventory"],
+  ] as const)("distinguishes %s coverage from source failures (%s, %i, %s)", (mode, inventoryComplete, inventoryErrors, inventoryTruncated, scan, device) => {
+    const inventory = { inventoryComplete, inventoryErrors, inventoryTruncated };
+    fixture.changes = {
+      deletionRequest: null,
+      collectors: [{ id: "desktop", name: "Desktop", platform: "darwin", keyPrefix: "umx",
+        lastSyncPhase: "complete", coverageStatus: "partial", ...inventory }],
+      coverage: { phase: "complete", mode, deviceName: "Desktop", status: "partial",
+        acceptedPartitions: 1, partitionCount: 1, ...inventory },
+    };
+    const html = renderToStaticMarkup(<AccountView />);
+    expect(html).toContain(`<dt>Status</dt><dd>${scan}</dd>`);
+    expect(html).toContain(`Sync details <span>${device}</span>`);
+    expect(html).not.toContain("Parser-certified retained history");
+    if (inventoryComplete && !inventoryTruncated) expect(html).not.toContain("Partial source inventory");
+  });
+
   test("suppresses public visibility controls and pairing steps for a read-only company workspace", () => {
     fixture.changes = {
       deletionRequest: null,

@@ -62,15 +62,42 @@ const coverageLabels = {
   not_assessed: "Not assessed",
   complete: "Parser-certified retained history",
   unverified: "Parser coverage not certified",
-  partial: "Partial source inventory",
+  partial: "Partial history",
 };
+
+type Inventory = Pick<Collector, "inventoryComplete" | "inventoryTruncated" | "inventoryErrors">;
+
+function inventoryIssue(inventory: Inventory) {
+  return inventory.inventoryComplete === false || Boolean(inventory.inventoryTruncated || inventory.inventoryErrors);
+}
+
+function collectorLabel(collector: Collector) {
+  if (collector.lastSyncPhase === "scanning") return "Scanning";
+  if (collector.lastSyncPhase === "uploading") return "Uploading";
+  if (inventoryIssue(collector)) return "Partial source inventory";
+  // This projection has no scan mode. An incremental upload is partial by
+  // design, even when every source was readable.
+  if (collector.coverageStatus === "partial" && collector.inventoryComplete && collector.lastSyncPhase === "complete") {
+    return "Latest scan complete";
+  }
+  return coverageLabels[collector.coverageStatus];
+}
+
+function scanLabel(coverage: NonNullable<Account["coverage"]>) {
+  if (inventoryIssue(coverage)) return "Partial source inventory";
+  if (coverage.mode === "incremental") return "Incremental sync complete";
+  if (coverage.mode === "archives") return "Archive scan complete";
+  if (coverage.status === "complete") return coverageLabels.complete;
+  if (coverage.status === "unverified") return coverageLabels.unverified;
+  return coverageLabels.partial;
+}
 
 export function CollectorHealth({ collector, runner }: { collector: Collector; runner?: Launcher }) {
   if (collector.revokedAt || !collector.platform) return null;
   const failed = collector.lastSyncPhase === "failed" || (collector.lastFailureAt ?? 0) > (collector.lastSuccessAt ?? 0);
   return (
     <details className="collector-health" open={failed || undefined}>
-      <summary>Sync details <span>{failed ? "Needs attention" : coverageLabels[collector.coverageStatus]}</span></summary>
+      <summary>Sync details <span>{failed ? "Needs attention" : collectorLabel(collector)}</span></summary>
       <dl>
         <div><dt>Last contact</dt><dd>{absoluteTime(collector.lastSeenAt)}</dd></div>
         <div><dt>Last full sync</dt><dd>{absoluteTime(collector.lastFullSyncAt)}</dd></div>
@@ -88,23 +115,25 @@ export function CollectorHealth({ collector, runner }: { collector: Collector; r
 export function Coverage({ coverage, runner }: { coverage: Account["coverage"]; runner?: Launcher }) {
   const failed = coverage?.phase === "failed";
   const complete = coverage?.phase === "complete";
+  const needsAttention = !complete || inventoryIssue(coverage);
   const status = !coverage ? "Coverage not assessed" : failed ? "Sync interrupted"
     : !complete ? "Sync in progress" : coverage.completedAt ? absoluteTime(coverage.completedAt) : "Sync complete";
   return (
     <details className="coverage-summary account-coverage" id="account-coverage" open={failed || undefined}>
       <summary>
-        <span><i className={coverage?.status !== "complete" ? "is-partial" : ""} /><strong>Coverage and reconciliation</strong></span>
+        <span><i className={needsAttention ? "is-partial" : ""} /><strong>Coverage and reconciliation</strong></span>
         <span>{status}</span>
       </summary>
       <div>
         {coverage ? <dl>
           <div><dt>Computer</dt><dd>{coverage.deviceName}</dd></div>
-          <div><dt>Status</dt><dd>{!complete ? status : coverage.status === "complete" ? coverageLabels.complete : coverage.status === "unverified" ? coverageLabels.unverified : coverageLabels.partial}</dd></div>
+          <div><dt>Status</dt><dd>{!complete ? status : scanLabel(coverage)}</dd></div>
           <div><dt>Range</dt><dd>{coverage.from || "unknown"} → {coverage.to || "unknown"}</dd></div>
           <div><dt>Sources</dt><dd>{coverage.sourceCount}</dd></div>
           <div><dt>Partitions</dt><dd>{coverage.acceptedPartitions} / {coverage.partitionCount}</dd></div>
           <div><dt>Corrections</dt><dd>{coverage.correctionRows} authoritative revision{coverage.correctionRows === 1 ? "" : "s"}</dd></div>
         </dl> : <p>Coverage appears after a computer completes its first sync.</p>}
+        {complete && coverage.mode === "incremental" && !needsAttention && <p>Only recent changes were checked. Earlier uploads are still included in your totals.</p>}
         {runner && <p>Check retained history with <code>{launchers[runner]} doctor --deep</code>.<br />Reconcile usage with <code>{launchers[runner]} sync --full --explain</code>.</p>}
       </div>
     </details>
