@@ -537,6 +537,18 @@ export const session = query({
   },
 });
 
+// All pairing codes have the same lifetime. Seek past the cutoff using the
+// expiry index, so a bulk revocation immediately frees all three slots even
+// in a large organization. Clients count down expiry against their own clock.
+function pendingLinks(ctx: QueryCtx | MutationCtx, workspace: Doc<"workspaces">, member: Doc<"workspaceMemberships">, now = 0) {
+  const cutoff = Math.max(workspace.collectorLinksRevokedAt ?? 0, member.authorizationChangedAt ?? 0);
+  return ctx.db.query("deviceLinkCodes")
+    .withIndex("by_workspaceId_and_userId_and_usedAt_and_expiresAt", q =>
+      q.eq("workspaceId", workspace._id).eq("userId", member.userId)
+        .eq("usedAt", undefined).gt("expiresAt", Math.max(now, cutoff + LINK_CODE_TTL_MS)))
+    .order("desc").take(3);
+}
+
 export const current = query({
   args: {},
   handler: async (ctx) => {
@@ -558,11 +570,15 @@ export const current = query({
     const deletionBilling = activeDeletion
       ? (await ctx.db.query("workspaceBilling").withIndex("by_workspaceId", (q) => q.eq("workspaceId", activeDeletion.workspaceId)).take(1))[0] ?? null
       : null;
-    const latestRun = collectors.length
-      ? (await Promise.all(collectors.map((collector) => ctx.db.query("snapshotRuns").withIndex("by_collectorId_and_updatedAt", (q) => q.eq("collectorId", collector._id)).order("desc").first())))
-          .filter(Boolean)
-          .sort((left, right) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))[0]
-      : null;
+    const links = access && !activeDeletion && hasWorkspacePermission(access, reference, "collectors:self")
+      ? await pendingLinks(ctx, access.workspace, access.membership)
+      : [];
+    const latestRun = (await Promise.all(collectors.flatMap(collector => {
+      const runId = collector.lastSyncRunId;
+      if (!runId || collector.revokedAt) return [];
+      return [ctx.db.query("snapshotRuns").withIndex("by_collectorId_and_runId", q =>
+        q.eq("collectorId", collector._id).eq("runId", runId)).first()];
+    }))).sort((left, right) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))[0];
     return {
       user: {
         workosUserId: identity.subject,
@@ -595,10 +611,12 @@ export const current = query({
       collectors: collectors
         .sort((left, right) => right.createdAt - left.createdAt)
         .map(collectorView),
+      pendingLinks: links.map(({ _id, deviceName, expiresAt }) => ({ id: _id, deviceName, expiresAt })),
       connectedSources: stats?.sources ?? [],
       lastSyncAt: stats?.lastSyncAt ?? stats?.lastEventAt,
       coverage: latestRun ? {
-        status: latestRun.mode !== "full" || !latestRun.inventoryComplete || latestRun.inventoryTruncated || latestRun.inventoryErrors > 0
+        deviceName: collectors.find(collector => collector._id === latestRun.collectorId)?.name,
+        status: latestRun.status !== "complete" || latestRun.mode !== "full" || !latestRun.inventoryComplete || latestRun.inventoryTruncated || latestRun.inventoryErrors > 0
           ? "partial"
           : latestRun.parserCoverageCertified ? "complete" : "unverified",
         parserCoverageCertified: latestRun.parserCoverageCertified ?? false,
@@ -651,18 +669,13 @@ export const writeDeviceLink = internalMutation({
     codeHash: v.string(),
     codePrefix: v.string(),
     deviceName: v.string(),
-    now: v.number(),
-    expiresAt: v.number(),
   },
   handler: async (ctx, args) => {
-    const { user, profile, workspace } = await requireWorkspaceAccessForReference(ctx, args.access, "collectors:self");
+    const { user, profile, workspace, membership } = await requireWorkspaceAccessForReference(ctx, args.access, "collectors:self");
     if (await activePersonalDeletion(ctx, workspace)) throw new ConvexError("ACCOUNT_DELETION_PENDING");
-    // Each member can pair their own devices during a shared onboarding burst.
-    const links = await ctx.db.query("deviceLinkCodes")
-      .withIndex("by_workspaceId_and_userId_and_usedAt_and_expiresAt", q =>
-        q.eq("workspaceId", profile.workspaceId).eq("userId", user._id)
-          .eq("usedAt", undefined).gt("expiresAt", args.now))
-      .take(3);
+    const now = Math.max(Date.now(), (workspace.collectorLinksRevokedAt ?? 0) + 1);
+    const expiresAt = now + LINK_CODE_TTL_MS;
+    const links = await pendingLinks(ctx, workspace, membership, now);
     if (links.length >= 3) {
       throw new ConvexError("LINK_CODE_LIMIT_REACHED");
     }
@@ -673,11 +686,25 @@ export const writeDeviceLink = internalMutation({
       codeHash: args.codeHash,
       codePrefix: args.codePrefix,
       deviceName: cleanText(args.deviceName, "My computer", 80),
-      createdAt: args.now,
-      expiresAt: args.expiresAt,
+      createdAt: now,
+      expiresAt,
     });
     await audit(ctx, profile.workspaceId, user._id, "collector.link_issued", "device_link", String(linkId), "Issued a short-lived device link");
-    return linkId;
+    return { linkId, expiresAt };
+  },
+});
+
+export const cancelDeviceLink = mutation({
+  args: { linkId: v.id("deviceLinkCodes") },
+  handler: async (ctx, { linkId }) => {
+    const { user, workspace } = await requireWorkspaceAccess(ctx, "collectors:self");
+    const link = await ctx.db.get(linkId);
+    if (!link || link.userId !== user._id || link.workspaceId !== workspace._id || link.usedAt !== undefined) {
+      throw new ConvexError("LINK_UNAVAILABLE");
+    }
+    await ctx.db.delete(linkId);
+    await audit(ctx, workspace._id, user._id, "collector.link_cancelled", "device_link", String(linkId), "Cancelled an unused device link");
+    return { cancelled: true };
   },
 });
 
@@ -687,17 +714,14 @@ export const createDeviceLink = action({
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) throw new ConvexError("AUTH_REQUIRED");
     const code = newDeviceLinkCode();
-    const now = Date.now();
     const write = collectorWriter();
-    const linkId = await write(async () => ctx.runMutation(internal.account.writeDeviceLink, {
+    const link = await write(async () => ctx.runMutation(internal.account.writeDeviceLink, {
       access: accessReference(identity),
       codeHash: await sha256(code),
       codePrefix: code.slice(0, 8),
       deviceName: args.name,
-      now,
-      expiresAt: now + LINK_CODE_TTL_MS,
     }));
-    return { code, expiresAt: now + LINK_CODE_TTL_MS, linkId };
+    return { code, ...link };
   },
 });
 
@@ -721,7 +745,8 @@ export const redeemDeviceLink = internalMutation({
     const workspace = await ctx.db.get(link.workspaceId);
     const member = await ctx.db.query("workspaceMemberships").withIndex("by_userId_and_workspaceId", (q) => q.eq("userId", link.userId).eq("workspaceId", link.workspaceId)).unique();
     if (!profile || !workspace || workspace.accessDisabledAt || member?.status !== "active" || profile.workspaceId !== workspace._id) throw new ConvexError("INVALID_LINK_CODE");
-    if (await activePersonalDeletion(ctx, workspace)) throw new ConvexError("INVALID_LINK_CODE");
+    if (link.createdAt <= Math.max(workspace.collectorLinksRevokedAt ?? 0, member.authorizationChangedAt ?? 0)
+      || await activePersonalDeletion(ctx, workspace)) throw new ConvexError("INVALID_LINK_CODE");
     let existing = args.installationIdHash
       ? await ctx.db
           .query("collectors")
@@ -757,6 +782,20 @@ export const redeemDeviceLink = internalMutation({
       lastSuccessAt: undefined,
       lastFailureAt: undefined,
       lastFailureCode: undefined,
+      // Retain the accounting baseline and partition heads across relinks.
+      // Health and coverage refer only to uploads with the new credential.
+      lastSyncPhase: undefined,
+      lastSyncRunId: undefined,
+      lastFullSyncAt: undefined,
+      coverageStatus: undefined,
+      parserCoverageCertified: undefined,
+      coverageStartDay: undefined,
+      coverageEndDay: undefined,
+      inventoryComplete: undefined,
+      inventoryErrors: undefined,
+      inventoryTruncated: undefined,
+      sourceCount: undefined,
+      unresolvedCorrections: undefined,
       revokedAt: undefined,
       rotatedAt: existing ? args.now : undefined,
     };
@@ -880,7 +919,7 @@ export const revokeCollector = mutation({
 export const revokeAllCollectors = mutation({
   args: {},
   handler: async (ctx) => {
-    const { user, profile } = await requireWorkspaceAccess(ctx, "collectors:manage");
+    const { user, profile, workspace } = await requireWorkspaceAccess(ctx, "collectors:manage");
     const maximum = productPolicy("enterprise").devices;
     const activeCollectors = await ctx.db
       .query("collectors")
@@ -889,8 +928,8 @@ export const revokeAllCollectors = mutation({
       )
       .take(maximum + 1);
     if (activeCollectors.length > maximum) throw new ConvexError("COLLECTOR_REVOKE_LIMIT_EXCEEDED");
-    if (!activeCollectors.length) return { revoked: 0 };
-    const now = Date.now();
+    const now = Math.max(Date.now(), (workspace.collectorLinksRevokedAt ?? 0) + 1);
+    await ctx.db.patch(workspace._id, { collectorLinksRevokedAt: now });
     // Bound outstanding operations without splitting the emergency cutoff
     // across transactions. Every key is disabled before returning success.
     for (let i = 0; i < activeCollectors.length; i += 100) {
@@ -903,7 +942,7 @@ export const revokeAllCollectors = mutation({
       "collectors.revoked_all",
       "workspace",
       String(profile.workspaceId),
-      `Emergency-revoked ${activeCollectors.length} active collector${activeCollectors.length === 1 ? "" : "s"}`,
+      `Emergency-revoked ${activeCollectors.length} active collector${activeCollectors.length === 1 ? "" : "s"} and pending links`,
     );
     return { revoked: activeCollectors.length };
   },
@@ -1016,7 +1055,9 @@ export const deviceLinkStatus = query({
     const access = user ? await workspaceAccessForUser(ctx, user, reference) : null;
     const link = await ctx.db.get(args.linkId);
     if (!user || !access || !link || link.userId !== user._id || link.workspaceId !== access.workspace._id) return null;
+    if (link.createdAt <= Math.max(access.workspace.collectorLinksRevokedAt ?? 0, access.membership.authorizationChangedAt ?? 0)) return null;
     const collector = link.collectorId ? await ctx.db.get(link.collectorId) : null;
+    if (link.usedAt && (!collector || collector.revokedAt || (collector.rotatedAt ?? 0) > link.usedAt)) return null;
     return {
       createdAt: link.createdAt,
       expiresAt: link.expiresAt,
@@ -1214,6 +1255,8 @@ export const requestAccountDeletion = mutation({
     const existing = await ctx.db.query("accountDeletionRequests").withIndex("by_userId_and_requestedAt", (q) => q.eq("userId", user._id)).order("desc").first();
     if (existing && !existing.cancelledAt && !existing.completedAt) return { scheduledFor: existing.scheduledFor, replay: true };
     const scheduledFor = now + 7 * 24 * 60 * 60 * 1000;
+    // Cancelling deletion must not reactivate old one-use commands.
+    await ctx.db.patch(workspace._id, { collectorLinksRevokedAt: Math.max(now, (workspace.collectorLinksRevokedAt ?? 0) + 1) });
     const requestId = await ctx.db.insert("accountDeletionRequests", {
       workspaceId: profile.workspaceId,
       userId: user._id,
