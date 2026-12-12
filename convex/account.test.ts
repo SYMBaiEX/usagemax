@@ -72,6 +72,13 @@ describe("WorkOS-backed accounts", () => {
     await session.mutation(api.workspaces.bootstrap, {});
     expect(await t.run((ctx) => ctx.db.get(userId))).toMatchObject({ lastSeenAt: recent, updatedAt: recent });
     expect(await t.run((ctx) => ctx.db.get(memberId))).toMatchObject({ lastSyncedAt: recent, updatedAt: recent });
+    expect((await t.run((ctx) => ctx.db.get(memberId)))?.permissions).toBeUndefined();
+    const noGrants = t.withIdentity({ ...identity, permissions: [] });
+    await noGrants.mutation(api.workspaces.bootstrap, {});
+    expect((await t.run((ctx) => ctx.db.get(memberId)))?.permissions).toEqual([]);
+    await expect(noGrants.query(api.personal.summary, {})).rejects.toThrow("FORBIDDEN");
+    await session.mutation(api.workspaces.bootstrap, {});
+    expect((await t.run((ctx) => ctx.db.get(memberId)))?.permissions).toBeUndefined();
     const changed = t.withIdentity({ ...identity, name: "Updated", role: "member", permissions: ["collectors:self"] });
     await changed.mutation(api.workspaces.bootstrap, {});
     expect(await t.run((ctx) => ctx.db.get(userId))).toMatchObject({ name: "Updated" });
@@ -389,13 +396,30 @@ describe("WorkOS-backed accounts", () => {
     });
     await session.mutation(api.account.ensureProfile, { handle: "recovery-owner" });
     const collector = await session.action(api.account.createCollector, { name: "Recovery collector" });
+    const pending = await session.action(api.account.createDeviceLink, { name: "Not yet linked" });
     const request = await session.mutation(api.account.requestAccountDeletion, { confirmation: "delete my account" });
     expect(request.scheduledFor).toBeGreaterThan(Date.now());
     expect((await session.query(api.account.current, {}))?.collectors[0]?.revokedAt).toBeTypeOf("number");
+    expect((await session.query(api.account.current, {}))?.deletionRequest?.canCancel).toBe(true);
+    expect((await session.query(api.workspaces.overview, { section: "billing" })).deletionPending).toBe(true);
+    await expect(session.action(api.account.createDeviceLink, { name: "Another device" })).rejects.toThrow("ACCOUNT_DELETION_PENDING");
+    await expect(session.action(api.account.createCollector, { name: "Another collector" })).rejects.toThrow("ACCOUNT_DELETION_PENDING");
+    await expect(session.action(api.account.rotateCollector, { collectorId: collector.collectorId })).rejects.toThrow("ACCOUNT_DELETION_PENDING");
+    await expect(session.mutation(api.account.setProfileVisibility, { isPublic: true })).rejects.toThrow("ACCOUNT_DELETION_PENDING");
+    await expect(session.mutation(api.account.updateProfile, { displayName: "Profile change", bio: "" })).rejects.toThrow("ACCOUNT_DELETION_PENDING");
+    await expect(t.mutation(internal.account.redeemDeviceLink, {
+      codeHash: await sha256(pending.code),
+      keyHash: "blocked-key-hash",
+      keyPrefix: "umx_blocked",
+      name: "Already issued",
+      now: Date.now(),
+    })).rejects.toThrow("INVALID_LINK_CODE");
     await expect(session.mutation(api.account.cancelAccountDeletion, {})).resolves.toEqual({ cancelled: true });
     const restored = (await session.query(api.account.current, {}))?.collectors[0];
     expect(restored).toMatchObject({ id: collector.collectorId });
     expect(restored).not.toHaveProperty("revokedAt");
+    expect((await session.query(api.workspaces.overview, { section: "billing" })).deletionPending).toBe(false);
+    await expect(session.action(api.account.createDeviceLink, { name: "Resumed" })).resolves.toHaveProperty("linkId");
   });
 
   test("isolates personal and WorkOS organization workspaces for the same user", async () => {
@@ -423,6 +447,9 @@ describe("WorkOS-backed accounts", () => {
     expect(orgAccount?.profile?.handle).toBe("acme-usage");
     expect(orgAccount?.workspace).toMatchObject({ kind: "organization", role: "admin", plan: "team" });
     expect(orgAccount?.capabilities["collectors:manage"]).toBe(true);
+    await personal.mutation(api.account.requestAccountDeletion, { confirmation: "delete my account" });
+    expect((await organization.query(api.account.current, {}))?.deletionRequest).toBeNull();
+    await expect(organization.action(api.account.createDeviceLink, { name: "Work laptop" })).resolves.toHaveProperty("linkId");
   });
 
   test("uses current WorkOS role claims to enforce organization permissions", async () => {

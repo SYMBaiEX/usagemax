@@ -32,6 +32,10 @@ describe("signed billing snapshot handoff", () => {
     });
     await owner.mutation(api.account.ensureProfile, { handle: "billing" });
     const overview = await owner.query(api.workspaces.overview, {});
+    const configure = (retentionDays: number) => owner.mutation(api.workspaces.configureWorkspace, { name: "Renamed", retentionDays });
+    expect(overview.workspace.retentionDays).toBe(30);
+    expect(overview.policy.maxRetentionDays).toBe(30);
+    await expect(configure(31)).rejects.toThrow("INVALID_RETENTION");
     const result = await t.mutation(internal.billing.applyStripeEvent, {
       eventId: "evt_team_active",
       eventType: "customer.subscription.created",
@@ -52,6 +56,27 @@ describe("signed billing snapshot handoff", () => {
     const updated = await owner.query(api.workspaces.overview, {});
     expect(updated.policy).toMatchObject({ tier: "team", members: 100, devices: 250 });
     expect(updated.billing).toMatchObject({ status: "active", seatQuantity: 8 });
+    expect(updated.policy.maxRetentionDays).toBe(90);
+    expect(updated.workspace.retentionDays).toBe(30);
+    await expect(configure(91)).rejects.toThrow("INVALID_RETENTION");
+    await configure(90);
+    await t.mutation(internal.billing.applyStripeEvent, {
+      eventId: "evt_team_cancel",
+      eventType: "customer.subscription.deleted",
+      eventCreatedAt: Date.now() + 1,
+      snapshotRetrievedAt: Date.now() + 1,
+      customerId: "cus_billing_test",
+      subscriptionId: "sub_billing_test",
+      tier: "team",
+      status: "canceled",
+    });
+    const downgraded = await owner.query(api.workspaces.overview, {});
+    expect(downgraded.policy.maxRetentionDays).toBe(30);
+    expect(downgraded.workspace.retentionDays).toBe(90);
+    await owner.mutation(api.workspaces.configureWorkspace, { name: "Renamed again", retentionDays: 90 });
+    await expect(configure(60)).rejects.toThrow("INVALID_RETENTION");
+    await configure(30);
+    await expect(configure(90)).rejects.toThrow("INVALID_RETENTION");
   });
 
   it("deduplicates by event ID and projects current state independent of Stripe event ordering", async () => {

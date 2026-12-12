@@ -102,6 +102,11 @@ export const productTables = {
       "workspaceId",
       "state",
       "email",
+    ])
+    .index("by_workspaceId_and_state_and_expiresAt", [
+      "workspaceId",
+      "state",
+      "expiresAt",
     ]),
   organizationOperations: defineTable({
     userId: v.id("users"),

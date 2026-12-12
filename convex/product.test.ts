@@ -434,6 +434,24 @@ describe("free personal and enterprise controls", () => {
       manager: false,
       remove: false,
     });
+    await admin.mutation(api.workspaces.setTeamMember, {
+      teamId: assignedTeam, memberUserId: managerId, manager: false, remove: false,
+    });
+    const managerTeams = (await manager.query(api.workspaces.overview, { section: "teams" })).teams;
+    expect(managerTeams).toHaveLength(2);
+    expect(managerTeams).toEqual(expect.arrayContaining([
+      expect.objectContaining({ _id: teamId, canManageRoster: true }),
+      expect.objectContaining({ _id: assignedTeam, canManageRoster: false }),
+    ]));
+    await expect(manager.query(api.workspaces.teamCandidates, { teamId: assignedTeam, paginationOpts: page }))
+      .rejects.toThrow("FORBIDDEN");
+    await expect(manager.mutation(api.workspaces.setTeamMember, {
+      teamId, memberUserId: managerId, manager: false, remove: true,
+    })).rejects.toThrow("FORBIDDEN");
+    const explicit = t.withIdentity({ ...identity("team-manager", "org_team_candidates", "manager"), permissions: [] });
+    expect((await explicit.query(api.workspaces.overview, { section: "teams" })).teams.every((team) => !team.canManageRoster)).toBe(true);
+    await expect(explicit.query(api.workspaces.teamCandidates, { teamId, paginationOpts: page }))
+      .rejects.toThrow("FORBIDDEN");
 
     const result = await manager.query(api.workspaces.teamCandidates, {
       teamId,
@@ -450,6 +468,11 @@ describe("free personal and enterprise controls", () => {
       teamId: unrelatedTeam,
       paginationOpts: { numItems: 10, cursor: null },
     })).page.length).toBeGreaterThan(0);
+    await admin.mutation(api.workspaces.updateTeam, { teamId, archived: true, name: "Platform", description: "" });
+    for (const session of [admin, manager]) {
+      expect((await session.query(api.workspaces.overview, { section: "teams" })).teams.find((team) => team._id === teamId))
+        .toMatchObject({ canManageRoster: false });
+    }
     await expect(manager.query(api.workspaces.members, { paginationOpts: page })).rejects.toThrow("FORBIDDEN");
   });
   test("enterprise feature checks cannot be bypassed by client plan labels", async () => {

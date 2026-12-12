@@ -12,6 +12,7 @@ import type { Id } from "./_generated/dataModel";
 import {
   accessReference,
   accessReferenceValidator,
+  activePersonalDeletion,
   audit,
   createProfileRecords,
   hasWorkspacePermission,
@@ -77,12 +78,13 @@ export const bootstrap = mutation({
                   .eq("onboardingAppliedAt", undefined)
                   .eq("state", state),
               )
+              .order("desc")
               .take(10),
           ),
         )
       ).flat();
       for (const invite of invites) {
-        if (invite.state === "pending" && invite.expiresAt < Date.now())
+        if (invite.state === "pending" && invite.expiresAt <= Date.now())
           continue;
         await ctx.db.patch(invite._id, {
           state: "accepted",
@@ -161,19 +163,25 @@ async function overviewTeams(
   workspaceId: Id<"workspaces">,
   userId: Id<"users">,
   canManage: boolean,
+  canManageTeams: boolean,
 ) {
   if (canManage) {
-    return ctx.db.query("teams")
+    const teams = await ctx.db.query("teams")
       .withIndex("by_workspaceId", (q) => q.eq("workspaceId", workspaceId))
       .take(501);
+    return teams.map((team) => ({ ...team, canManageRoster: canManageTeams && !team.archivedAt }));
   }
   const memberships = await ctx.db.query("teamMembers")
     .withIndex("by_workspaceId_and_userId_and_leftAt", (q) =>
       q.eq("workspaceId", workspaceId).eq("userId", userId).eq("leftAt", undefined),
     )
     .take(100);
-  const teams = await Promise.all(memberships.map((member) => ctx.db.get(member.teamId)));
-  return teams.filter((team): team is NonNullable<typeof team> => team?.workspaceId === workspaceId);
+  const teams = await Promise.all(memberships.map(async (member) => {
+    const team = await ctx.db.get(member.teamId);
+    if (team?.workspaceId !== workspaceId) return null;
+    return { ...team, canManageRoster: canManageTeams && member.manager && !team.archivedAt };
+  }));
+  return teams.filter((team) => team !== null);
 }
 
 export const overview = query({
@@ -191,7 +199,7 @@ export const overview = query({
       "members:manage",
     );
     const teamRows = section === undefined || section === "teams"
-      ? await overviewTeams(ctx, workspace._id, user._id, canManage)
+      ? await overviewTeams(ctx, workspace._id, user._id, canManage, hasWorkspacePermission(access, reference, "teams:manage"))
       : [];
     const projects =
       section === undefined &&
@@ -203,8 +211,9 @@ export const overview = query({
             )
             .take(201)
         : [];
-    const billing = (section === undefined || section === "billing") &&
-      hasWorkspacePermission(access, reference, "billing:read")
+    const readBilling = (section === undefined || section === "billing") &&
+      hasWorkspacePermission(access, reference, "billing:read");
+    const billing = readBilling
       ? (
           await ctx.db
             .query("workspaceBilling")
@@ -221,6 +230,7 @@ export const overview = query({
       },
       userId: user._id,
       policy: productPolicy(workspace.plan),
+      deletionPending: readBilling && Boolean(await activePersonalDeletion(ctx, workspace)),
       capabilities: Object.fromEntries(
         WORKSPACE_PERMISSIONS.map((permission) => [
           permission,
@@ -301,12 +311,19 @@ export const invitations = query({
   args: { paginationOpts: paginationOptsValidator },
   handler: async (ctx, args) => {
     const { workspace } = await requireWorkspaceAccess(ctx, "members:manage");
-    return await ctx.db
+    const result = await ctx.db
       .query("workspaceInvitations")
       .withIndex("by_workspaceId_and_state_and_email", (q) =>
         q.eq("workspaceId", workspace._id),
       )
       .paginate(args.paginationOpts);
+    const now = Date.now();
+    return {
+      ...result,
+      page: result.page.map((row) => row.state === "pending" && row.expiresAt <= now
+        ? { ...row, state: "expired" as const }
+        : row),
+    };
   },
 });
 
@@ -524,7 +541,7 @@ export const teamMembers = query({
 export const teamCandidates = query({
   args: { teamId: v.id("teams"), paginationOpts: paginationOptsValidator },
   handler: async (ctx, args) => {
-    const access = await requireWorkspaceMembership(ctx);
+    const access = await requireWorkspaceAccess(ctx, "teams:manage");
     const team = await ctx.db.get(args.teamId);
     if (team?.workspaceId !== access.workspace._id || team.archivedAt)
       throw new ConvexError("TEAM_NOT_FOUND");
@@ -838,7 +855,8 @@ export const reserveInvitation = internalMutation({
       if (team.archivedAt) throw new ConvexError("TEAM_ARCHIVED");
     }
     const now = Date.now();
-    const limit = productPolicy(workspace.plan).members;
+    const policy = productPolicy(workspace.plan);
+    const limit = policy.members;
     const existing = await ctx.db
       .query("workspaceInvitations")
       .withIndex("by_workspaceId_and_state_and_email", (q) =>
@@ -847,30 +865,33 @@ export const reserveInvitation = internalMutation({
           .eq("state", "pending")
           .eq("email", email),
       )
+      .order("desc")
       .first();
     if (existing && existing.expiresAt > now)
       throw new ConvexError("INVITATION_ALREADY_PENDING");
-    if (!productPolicy(workspace.plan).enterprise) {
+    if (!policy.enterprise) {
       const active = await ctx.db
         .query("workspaceMemberships")
         .withIndex("by_workspaceId_and_status", (q) =>
           q.eq("workspaceId", workspace._id).eq("status", "active"),
         )
         .take(limit + 1);
-      const pending = await ctx.db
-        .query("workspaceInvitations")
-        .withIndex("by_workspaceId_and_state_and_email", (q) =>
-          q.eq("workspaceId", workspace._id).eq("state", "pending"),
-        )
-        .take(limit + 1);
-      for (const expired of pending.filter((p) => p.expiresAt <= now))
-        await ctx.db.patch(expired._id, { state: "expired", updatedAt: now });
-      if (
-        active.length + pending.filter((p) => p.expiresAt > now).length >=
-        limit
-      )
-        throw new ConvexError("FREE_WORKSPACE_MEMBER_LIMIT");
+      // A downgrade can leave more old invitations than the entire new
+      // allowance. Bound the read to live reservations only.
+      const available = limit - active.length;
+      const pending = available > 0
+        ? await ctx.db.query("workspaceInvitations")
+            .withIndex("by_workspaceId_and_state_and_expiresAt", (q) =>
+              q.eq("workspaceId", workspace._id).eq("state", "pending").gt("expiresAt", now),
+            )
+            .take(available)
+        : [];
+      if (pending.length >= available)
+        throw new ConvexError(policy.tier === "team" ? "TEAM_WORKSPACE_MEMBER_LIMIT" : "FREE_WORKSPACE_MEMBER_LIMIT");
+      if (pending.some((invite) => invite.email === email))
+        throw new ConvexError("INVITATION_ALREADY_PENDING");
     }
+    if (existing) await ctx.db.patch(existing._id, { state: "expired", updatedAt: now });
     return await ctx.db.insert("workspaceInvitations", {
       workspaceId: workspace._id,
       externalId: args.externalId,
@@ -960,7 +981,7 @@ export const recordMembershipChange = internalMutation({
     await ctx.db.patch(member._id, {
       role: args.role,
       roles: [args.role],
-      permissions: undefined,
+      permissions: member.permissions === undefined ? undefined : [],
       status: args.active ? "active" : "deactivated",
       authorizationChangedAt: Date.now(),
       updatedAt: Date.now(),
@@ -1034,11 +1055,12 @@ export const configureWorkspace = mutation({
       ctx,
       "workspace:manage",
     );
-    const maximum = productPolicy(workspace.plan).enterprise ? 365 : 30;
+    const maximum = productPolicy(workspace.plan).maxRetentionDays;
     if (
       !Number.isInteger(args.retentionDays) ||
       args.retentionDays < 1 ||
-      args.retentionDays > maximum
+      // A legacy setting or a downgrade must never force a retention cut on rename.
+      (args.retentionDays > maximum && args.retentionDays !== workspace.retentionDays)
     )
       throw new ConvexError("INVALID_RETENTION");
     await ctx.db.patch(workspace._id, {
