@@ -28,6 +28,22 @@ test("large inventories are deterministic across batches, boundaries and late fi
   assert.deepEqual(await scan(33), limited);
 });
 
+test("additional Kilo databases retain configured roots without requiring absent defaults", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "usagemax-kilo-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const other = path.join(home, "another-home");
+  const env = { HOME: home, USAGEMAX_ADDITIONAL_HOME: other };
+  assert.equal((await ccusageEnvironment({ env })).KILO_DATA_DIR, undefined);
+  const root = path.join(other, ".local", "share", "kilo");
+  await mkdir(root, { recursive: true });
+  await writeFile(path.join(root, "kilo.db"), "fixture");
+  const merged = await ccusageEnvironment({ env });
+  assert.equal(merged.KILO_DATA_DIR, root);
+  assert.deepEqual((await sourceInventory({ env: merged, cwd: home })).sources, ["kilo"]);
+  const custom = path.join(home, "custom");
+  assert.equal((await ccusageEnvironment({ env: { ...env, KILO_DATA_DIR: custom } })).KILO_DATA_DIR, [custom, root].join(","));
+});
+
 test("matches ccusage home precedence on Windows and POSIX", () => {
   assert.equal(ccusageHome({ HOME: "/linux", USERPROFILE: "C:\\Users\\me" }), "/linux");
   assert.equal(ccusageHome({ USERPROFILE: "C:\\Users\\me" }), "C:\\Users\\me");

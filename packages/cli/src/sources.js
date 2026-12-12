@@ -448,7 +448,16 @@ export async function ccusageEnvironment({ env = process.env, platform = process
   setDiscoveredList(effective, "HERMES_HOME", [pathApi.join(home, ".hermes")], additions([".hermes"]), pathApi);
   setDiscoveredList(effective, "PI_AGENT_DIR", [pathApi.join(home, ".pi", "agent", "sessions")], additions([".pi", "agent", "sessions"]), pathApi);
   setDiscoveredList(effective, "OPENCLAW_DIR", [".openclaw", ".clawdbot", ".moltbot", ".moldbot"].map((name) => pathApi.join(home, name)), additionalHomes.flatMap((candidate) => [".openclaw", ".clawdbot", ".moltbot", ".moldbot"].map((name) => pathApi.join(candidate, name))), pathApi);
-  setDiscoveredList(effective, "KILO_DATA_DIR", [pathApi.join(home, ".local", "share", "kilo")], additions([".local", "share", "kilo"]), pathApi);
+  // ccusage treats each explicit Kilo root as a required database. Let its
+  // native discovery handle a single home, and omit absent optional roots
+  // when merging homes. Preserve configured roots and real access errors.
+  if (additionalHomes.length) {
+    const kiloRoots = homes.map(candidate => pathApi.join(candidate, ".local", "share", "kilo"));
+    const present = await Promise.all(kiloRoots.map(root => stat(pathApi.join(root, "kilo.db"))
+      .then(() => true, error => !["ENOENT", "ENOTDIR"].includes(error?.code))));
+    const additional = kiloRoots.filter((_, index) => index > 0 && present[index]);
+    if (additional.length) setDiscoveredList(effective, "KILO_DATA_DIR", present[0] ? [kiloRoots[0]] : [], additional, pathApi);
+  }
   setDiscoveredList(effective, "KIMI_DATA_DIR", [pathApi.join(home, ".kimi"), pathApi.join(home, ".kimi-code")], additionalHomes.flatMap((candidate) => [pathApi.join(candidate, ".kimi"), pathApi.join(candidate, ".kimi-code")]), pathApi);
   setDiscoveredList(effective, "QWEN_DATA_DIR", [pathApi.join(home, ".qwen")], additions([".qwen"]), pathApi);
   setDiscoveredList(effective, "GEMINI_DATA_DIR", [pathApi.join(home, ".gemini", "tmp")], additions([".gemini", "tmp"]), pathApi);

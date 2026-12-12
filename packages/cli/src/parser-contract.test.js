@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { ccusageDailyArgs, nextPricingDays } from "./ccusage.js";
 import { buildSnapshotPlan, reportDateArgs } from "./core.js";
+import { providerPricingRoutes, restorePricingModelNames } from "./pricing-routes.js";
 import { CCUSAGE_VERSION, ccusageEnvironment, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
 const require = createRequire(import.meta.url);
 
@@ -83,6 +84,36 @@ test("deep doctor sees a previously unknown model in real ccusage output without
     models: 1, missingPricingModels: 1, missingPricingTokens: 1125, unattributedTokens: 0, unclassifiedTokens: 0,
   });
   assert.doesNotMatch(stdout, /fixture-new-provider|unpriced-private-xyz|rollout-test/);
+});
+
+test("installed ccusage prices aliases independently and does not report unreadable absent stores", async t => {
+  const home = await mkdtemp(join(tmpdir(), "usagemax-pricing-contract-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessions = join(home, ".codex", "sessions", "2026", "11", "21");
+  await mkdir(sessions, { recursive: true });
+  const models = ["grok-4.7", "grok-4.7-latest", "xai/grok-4.7", "deepseek-v4.1-flash", "DeepSeek-V4.1-Flash-1017"];
+  for (const [index, model] of models.entries()) {
+    const timestamp = `2026-11-21T12:0${index}:00Z`;
+    const tokens = { input_tokens: 1000, cached_input_tokens: 250, output_tokens: 125, total_tokens: 1125 };
+    await writeFile(join(sessions, `rollout-test-${index}.jsonl`), [
+      { timestamp, type: "turn_context", payload: { model } },
+      { timestamp, type: "event_msg", payload: { type: "token_count", info: { model, last_token_usage: tokens, total_token_usage: tokens } } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  }
+  const entry = join(dirname(require.resolve("ccusage/package.json")), "src/cli.js");
+  const args = ccusageDailyArgs({}, { full: true, offlinePricing: true, now: Date.parse("2026-11-22") });
+  const { env, restore } = providerPricingRoutes(await ccusageEnvironment({ env: { HOME: home, USERPROFILE: home } }));
+  const { stdout, stderr } = await promisify(execFile)(process.execPath, [entry, ...args], { env, cwd: home, timeout: 30_000 });
+  assert.doesNotMatch(stderr, /kilo: skipped/i);
+  const report = restorePricingModelNames(JSON.parse(stdout), restore);
+  const { partitions, modelCoverage } = buildSnapshotPlan(report, {});
+  assert.equal(modelCoverage.missingPricingModels, 0);
+  const rows = partitions[0].rows;
+  assert.deepEqual(rows.map(row => row.model).sort(), models.sort());
+  assert.ok(rows.every(row => row.current.totalTokens === 1125 && row.current.costMicros > 0));
+  assert.equal(new Set(rows.filter(row => /grok/i.test(row.model)).map(row => row.current.costMicros)).size, 1);
+  assert.equal(new Set(rows.filter(row => /deepseek/i.test(row.model)).map(row => row.current.costMicros)).size, 1);
+  assert.doesNotMatch(JSON.stringify(partitions), /usage-max-/);
 });
 
 test("installed ccusage preserves the mixed-tier Codex estimate without double-counting tier tokens", async t => {
