@@ -426,7 +426,8 @@ function DailyTrend({ data: { trend, previousTrend, previous }, history }: { dat
   );
 }
 
-export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canExport }: {
+export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canExport, canLink }: {
+  canLink: boolean;
   defaultRange?: "7d" | "30d" | "90d" | "all"; retentionDays: number; personal: boolean; canExport: boolean;
 }) {
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -509,12 +510,14 @@ export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canE
             </>
           ) : (
             <section className={`${styles.panel} ${styles.empty}`} aria-labelledby="dashboard-empty">
-              <h3 id="dashboard-empty">{dashboard.collection.firstDay ? "No usage in this period" : "Connect your first usage source"}</h3>
+              <h3 id="dashboard-empty">{dashboard.collection.firstDay ? "No usage in this period" : canLink ? "Connect your first usage source" : "Waiting for workspace usage"}</h3>
               {dashboard.collection.firstDay ? (
                 <div>
                   <p>Try a longer range or open History to choose earlier dates.</p>
                   <Link className={styles.panelLink} href="/workspace?tab=usage#usage-history">View all history <ArrowRight size={14} /></Link>
                 </div>
+              ) : !canLink ? (
+                <p>Ask a workspace administrator to check connected sources. Analytics will appear here after the first upload.</p>
               ) : (
                 <div>
                   <p>Link a computer to collect model usage from Devin, Codex, Claude Code and other supported tools.</p>

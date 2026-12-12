@@ -49,6 +49,7 @@ const fixture = vi.hoisted(() => ({
       budgets: 5,
     },
     capabilities: {
+      "collectors:self": true,
       "finance:read": true,
       "finance:manage": true,
       "billing:read": true,
@@ -479,7 +480,13 @@ describe("workspace product surfaces", () => {
       const noHistory = renderToStaticMarkup(<Workspace />);
       expect(noHistory).toContain("Connect your first usage source");
       expect(noHistory).not.toContain("Export NDJSON");
+      fixture.overview.capabilities["collectors:self"] = false;
+      const restricted = renderToStaticMarkup(<Workspace />);
+      expect(restricted).toContain("Waiting for workspace usage");
+      expect(restricted).not.toContain("Link a computer");
+      expect(restricted).not.toContain("Connect telemetry");
     } finally {
+      fixture.overview.capabilities["collectors:self"] = true;
       fixture.dashboardState = "ready";
     }
   });
