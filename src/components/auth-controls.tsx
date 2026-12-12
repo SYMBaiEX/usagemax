@@ -20,7 +20,7 @@ function GitHubMark({ size = 15 }: { size?: number }) {
 }
 
 function ConnectedHeaderAvatar({ user }: { user: HeaderUser }) {
-  const account = useQuery(api.account.current, {});
+  const account = useQuery(api.account.session, {});
   const handle = account?.profile?.handle ?? user.email ?? user.id ?? user.firstName ?? "usagemax";
   return <ProfileAvatar handle={handle} />;
 }

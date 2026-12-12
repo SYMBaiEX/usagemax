@@ -301,7 +301,7 @@ export function WorkspaceView({ tab = "Overview", billingStatus, usageFilters }:
   );
 }
 function WorkspaceGate({ tab = "Overview", billingStatus, usageFilters }: WorkspaceSelection) {
-  const account = useQuery(api.account.current, {});
+  const account = useQuery(api.account.session, {});
   const bootstrap = useMutation(api.workspaces.bootstrap);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -340,7 +340,9 @@ function WorkspaceGate({ tab = "Overview", billingStatus, usageFilters }: Worksp
 }
 export function Workspace({ tab = "Overview", billingStatus, usageFilters }: WorkspaceSelection) {
   const preferences = useQuery(api.personal.preferences, {});
-  const overview = useQuery(api.workspaces.overview, {});
+  const overview = useQuery(api.workspaces.overview, {
+    section: tab === "Teams" ? "teams" : tab === "Ledger" ? "ledger" : tab === "Billing" ? "billing" : "shell",
+  });
   const workspaces = useQuery(api.workspaces.list, {});
   const create = useAction(api.organizationActions.create);
   const selectPersonal = useMutation(api.workspaces.selectPersonal);

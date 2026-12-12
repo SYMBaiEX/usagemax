@@ -3,6 +3,7 @@ import { paginationOptsValidator } from "convex/server";
 import { mutation, query, type QueryCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
+  hasWorkspacePermission,
   requireWorkspaceMembership,
   requireWorkspaceAccess,
   audit,
@@ -499,14 +500,12 @@ export const exportPage = query({
     paginationOpts: paginationOptsValidator,
   },
   handler: async (ctx, args) => {
-    const { profile, workspace } = await requireWorkspaceAccess(
-      ctx,
-      "data:export",
-    );
+    const access = await requireWorkspaceAccess(ctx, "data:export");
+    const { profile, workspace, reference } = access;
     if (args.expectedWorkspaceId && args.expectedWorkspaceId !== workspace._id)
       throw new ConvexError("EXPORT_WORKSPACE_CHANGED_RESTART");
     if (args.dataset === "audit") {
-      await requireWorkspaceAccess(ctx, "audit:read");
+      if (!hasWorkspacePermission(access, reference, "audit:read")) throw new ConvexError("FORBIDDEN");
       return await ctx.db
         .query("auditEvents")
         .withIndex("by_workspaceId_and_createdAt", (q) =>
@@ -514,7 +513,7 @@ export const exportPage = query({
         )
         .paginate(args.paginationOpts);
     }
-    await requireWorkspaceAccess(ctx, "finance:read");
+    if (!hasWorkspacePermission(access, reference, "finance:read")) throw new ConvexError("FORBIDDEN");
     if (args.dataset === "provider-usage")
       return providerHistoryPage(ctx, workspace._id, args.paginationOpts, args.providerRange);
     if (args.dataset === "gateway-receipts") {

@@ -133,13 +133,14 @@ function identityKey(identity: UserIdentity) {
 
 async function workspaceAccessForUser(
   ctx: QueryCtx | MutationCtx,
-  userId: Id<"users">,
+  user: Pick<Doc<"users">, "_id" | "preferPersonalWorkspace">,
   reference: Pick<AccessReference, "organizationId" | "roles" | "permissions">,
 ) {
   let workspace: Doc<"workspaces"> | null = null;
   let membership: Doc<"workspaceMemberships"> | null = null;
   let profile: Doc<"profiles"> | null = null;
-  const personalSelected = (await ctx.db.get(userId))?.preferPersonalWorkspace === true;
+  const userId = user._id;
+  const personalSelected = user.preferPersonalWorkspace === true;
   if (reference.organizationId && !personalSelected) {
     workspace = await ctx.db.query("workspaces").withIndex("by_workosOrganizationId", (q) =>
       q.eq("workosOrganizationId", reference.organizationId),
@@ -188,7 +189,7 @@ export async function requireWorkspaceMembership(ctx: QueryCtx | MutationCtx) {
   const reference = accessReference(identity);
   const user = await userForIdentity(ctx, reference.identityKey) ?? await userForIdentity(ctx, reference.subject);
   if (!user) throw new ConvexError("PROFILE_REQUIRED");
-  const access = await workspaceAccessForUser(ctx, user._id, reference);
+  const access = await workspaceAccessForUser(ctx, user, reference);
   if (!access?.profile) throw new ConvexError("PROFILE_REQUIRED");
   return { identity, reference, user, ...access, profile: access.profile };
 }
@@ -203,7 +204,7 @@ export async function requireWorkspaceAccess(ctx: QueryCtx | MutationCtx, permis
 export async function requireWorkspaceAccessForReference(ctx: QueryCtx | MutationCtx, reference: AccessReference, permission: WorkspacePermission) {
   const user = await userForIdentity(ctx, reference.identityKey) ?? await userForIdentity(ctx, reference.subject);
   if (!user) throw new ConvexError("PROFILE_REQUIRED");
-  const access = await workspaceAccessForUser(ctx, user._id, reference);
+  const access = await workspaceAccessForUser(ctx, user, reference);
   if (!access?.profile) throw new ConvexError("PROFILE_REQUIRED");
   if (!hasWorkspacePermission(access, reference, permission)) throw new ConvexError("FORBIDDEN");
   return { user, ...access, profile: access.profile };
@@ -222,6 +223,10 @@ export async function audit(ctx: MutationCtx, workspaceId: Id<"workspaces">, act
   await ctx.db.insert("auditEvents", { workspaceId, actorUserId, action, targetType, targetId, summary, createdAt: Date.now() });
 }
 
+// Every workspace query depends on the user and membership documents. A
+// timestamp-only write invalidates all of them, including in other tabs.
+const identityRefreshInterval = 60 * 60_000;
+
 export async function upsertUser(ctx: MutationCtx) {
   const identity = await identityOrThrow(ctx);
   const now = Date.now();
@@ -236,15 +241,19 @@ export async function upsertUser(ctx: MutationCtx) {
     lastSeenAt: now,
   };
   if (existing) {
-    await ctx.db.patch(existing._id, values);
-    return { identity, userId: existing._id };
+    if (existing.name !== values.name || existing.email !== values.email ||
+        existing.avatarUrl !== values.avatarUrl || existing.authIdentityKey !== key ||
+        now - existing.lastSeenAt >= identityRefreshInterval) {
+      await ctx.db.patch(existing._id, values);
+    }
+    return { identity, userId: existing._id, preferPersonalWorkspace: existing.preferPersonalWorkspace };
   }
   const userId = await ctx.db.insert("users", {
     workosUserId: identity.subject,
     ...values,
     createdAt: now,
   });
-  return { identity, userId };
+  return { identity, userId, preferPersonalWorkspace: undefined };
 }
 
 function normalizeHandle(value: string) {
@@ -312,7 +321,15 @@ export async function syncOrganizationMembership(
     updatedAt: now,
   };
   if (existing) {
-    await ctx.db.patch(existing._id, values);
+    const sameClaims = (stored: string[] | undefined, next: string[]) =>
+      stored?.length === next.length && stored.every((value, index) => value === next[index]);
+    if (existing.workosOrganizationId !== values.workosOrganizationId ||
+        existing.source !== values.source || existing.status !== values.status ||
+        existing.role !== values.role || !sameClaims(existing.roles, values.roles) ||
+        !sameClaims(existing.permissions, values.permissions) ||
+        !existing.lastSyncedAt || now - existing.lastSyncedAt >= identityRefreshInterval) {
+      await ctx.db.patch(existing._id, values);
+    }
     return existing._id;
   }
   return await ctx.db.insert("workspaceMemberships", {
@@ -479,6 +496,23 @@ export const inspectCollector = internalQuery({
   },
 });
 
+// Shared by the header, workspace gate and gateway. Keep collector, sync,
+// deletion and billing diagnostics confined to the account page.
+export const session = query({
+  args: {},
+  returns: v.union(v.null(), v.object({
+    profile: v.union(v.null(), v.object({ handle: v.string() })),
+  })),
+  handler: async (ctx) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return null;
+    const reference = accessReference(identity);
+    const user = await userForIdentity(ctx, reference.identityKey) ?? await userForIdentity(ctx, reference.subject);
+    const access = user ? await workspaceAccessForUser(ctx, user, reference) : null;
+    return { profile: access?.profile ? { handle: access.profile.handle } : null };
+  },
+});
+
 export const current = query({
   args: {},
   handler: async (ctx) => {
@@ -486,7 +520,7 @@ export const current = query({
     if (!identity) return null;
     const reference = accessReference(identity);
     const user = await userForIdentity(ctx, reference.identityKey) ?? await userForIdentity(ctx, reference.subject);
-    const access = user ? await workspaceAccessForUser(ctx, user._id, reference) : null;
+    const access = user ? await workspaceAccessForUser(ctx, user, reference) : null;
     const profile = access?.profile ?? null;
     const collectors = profile && access && user
       ? await (hasWorkspacePermission(access, reference, "collectors:manage")
@@ -860,9 +894,9 @@ export const ensureProfile = mutation({
       throw new ConvexError("INVALID_HANDLE");
     }
 
-    const { identity, userId } = await upsertUser(ctx);
+    const { identity, userId, preferPersonalWorkspace } = await upsertUser(ctx);
     const reference = accessReference(identity);
-    if ((await ctx.db.get(userId))?.preferPersonalWorkspace) reference.organizationId = undefined;
+    if (preferPersonalWorkspace) reference.organizationId = undefined;
     const now = Date.now();
     let workspace: Doc<"workspaces"> | null = null;
 
@@ -892,7 +926,7 @@ export const ensureProfile = mutation({
         await syncOrganizationMembership(ctx, workspace, userId, reference, now);
       }
     } else {
-      const existingAccess = await workspaceAccessForUser(ctx, userId, reference);
+      const existingAccess = await workspaceAccessForUser(ctx, { _id: userId, preferPersonalWorkspace }, reference);
       if (existingAccess?.profile) return { handle: existingAccess.profile.handle, created: false };
     }
 
@@ -955,7 +989,7 @@ export const deviceLinkStatus = query({
     if (!identity) return null;
     const reference = accessReference(identity);
     const user = await userForIdentity(ctx, reference.identityKey) ?? await userForIdentity(ctx, reference.subject);
-    const access = user ? await workspaceAccessForUser(ctx, user._id, reference) : null;
+    const access = user ? await workspaceAccessForUser(ctx, user, reference) : null;
     const link = await ctx.db.get(args.linkId);
     if (!user || !access || !link || link.userId !== user._id || link.workspaceId !== access.workspace._id) return null;
     const collector = link.collectorId ? await ctx.db.get(link.collectorId) : null;

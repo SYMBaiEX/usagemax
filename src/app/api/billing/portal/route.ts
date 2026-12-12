@@ -16,7 +16,7 @@ export async function POST(request: Request) {
     return fail("unauthorized", 401);
   try {
     const options = { token: accessToken };
-    const overview = await fetchQuery(api.workspaces.overview, {}, options);
+    const overview = await fetchQuery(api.workspaces.overview, { section: "shell" }, options);
     if (!overview.capabilities["billing:manage"]) return fail("billing_access_required", 403);
     const billing = await fetchQuery(api.billing.get, {}, options);
     if (!billing?.stripeCustomerId)

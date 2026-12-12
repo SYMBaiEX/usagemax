@@ -32,6 +32,64 @@ describe("WorkOS-backed accounts", () => {
     expect(account?.profile).toMatchObject({ handle: "ada-builds", isPublic: false, isVerified: false });
   });
 
+  test("limits the shared session to the selected profile handle", async () => {
+    const identity = { subject: "session-test", issuer: "test", tokenIdentifier: "test|session-test" };
+    const session = t.withIdentity(identity);
+    expect(await t.query(api.account.session, {})).toBeNull();
+    expect(await session.query(api.account.session, {})).toEqual({ profile: null });
+    await session.mutation(api.account.ensureProfile, { handle: "my-private-account" });
+    await session.action(api.account.createCollector, { name: "Private computer" });
+    const company = t.withIdentity({ ...identity, org_id: "org_session", role: "owner" });
+    expect(await company.query(api.account.session, {})).toEqual({ profile: null });
+    await company.mutation(api.account.ensureProfile, { handle: "my-private-company" });
+    expect(await company.query(api.account.session, {})).toEqual({ profile: { handle: "my-private-company" } });
+    await company.mutation(api.workspaces.selectPersonal, { personal: true });
+    expect(await company.query(api.account.session, {})).toEqual({ profile: { handle: "my-private-account" } });
+  });
+
+  test("unchanged workspace visits do not rewrite identity timestamps but changed claims apply immediately", async () => {
+    const identity = { subject: "org-test", issuer: "test", tokenIdentifier: "test|org-test", org_id: "org_test", role: "owner" };
+    const session = t.withIdentity(identity);
+    await session.mutation(api.account.ensureProfile, { handle: "company-owner" });
+    const recent = Date.now() - 60_000;
+    const { userId, memberId } = await t.run(async (ctx) => {
+      const user = (await ctx.db.query("users").unique())!;
+      const member = (await ctx.db.query("workspaceMemberships").unique())!;
+      await ctx.db.patch(user._id, { lastSeenAt: recent, updatedAt: recent });
+      await ctx.db.patch(member._id, { lastSyncedAt: recent, updatedAt: recent });
+      return { userId: user._id, memberId: member._id };
+    });
+    await session.mutation(api.workspaces.bootstrap, {});
+    expect(await t.run((ctx) => ctx.db.get(userId))).toMatchObject({ lastSeenAt: recent, updatedAt: recent });
+    expect(await t.run((ctx) => ctx.db.get(memberId))).toMatchObject({ lastSyncedAt: recent, updatedAt: recent });
+    const changed = t.withIdentity({ ...identity, name: "Updated", role: "member", permissions: ["collectors:self"] });
+    await changed.mutation(api.workspaces.bootstrap, {});
+    expect(await t.run((ctx) => ctx.db.get(userId))).toMatchObject({ name: "Updated" });
+    expect(await t.run((ctx) => ctx.db.get(memberId))).toMatchObject({ role: "member", permissions: ["collectors:self"] });
+    await expect(changed.query(api.personal.summary, {})).rejects.toThrow("FORBIDDEN");
+  });
+
+  test("the workspace shell omits unrelated data while selected sections and existing clients retain access", async () => {
+    const session = t.withIdentity({ subject: "shell", issuer: "test", tokenIdentifier: "test|shell" });
+    await session.mutation(api.account.ensureProfile, { handle: "shell-test" });
+    const { workspace } = await session.query(api.workspaces.overview, { section: "shell" });
+    await session.mutation(api.workspaces.createTeam, { name: "Team", description: "" });
+    await session.mutation(api.workspaces.saveProject, { name: "Project", key: "project", costCenter: "", archived: false });
+    await t.run((ctx) => ctx.db.insert("workspaceBilling", {
+      workspaceId: workspace.id, stripeCustomerId: "cus_test", tier: "team", status: "active", updatedAt: 1, createdAt: 1,
+    }));
+    const all = await session.query(api.workspaces.overview, {});
+    expect(all.teams).toHaveLength(1);
+    expect(all.projects).toHaveLength(1);
+    expect(all.billing?.stripeCustomerId).toBe("cus_test");
+    for (const section of ["shell", "teams", "ledger", "billing"] as const) {
+      expect(await session.query(api.workspaces.overview, { section })).toEqual({
+        ...all, teams: section === "teams" ? all.teams : [], projects: section === "ledger" ? all.projects : [],
+        billing: section === "billing" ? all.billing : null,
+      });
+    }
+  });
+
   test("does not let a new identity claim another first-party profile handle", async () => {
     const owner = t.withIdentity({
       subject: "user_01OWNER",
