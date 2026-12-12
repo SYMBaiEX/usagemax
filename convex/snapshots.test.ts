@@ -379,6 +379,34 @@ describe("authoritative collector snapshots", () => {
     expect((await post({ operation: "complete", runId: "partitions-20" })).status).toBe(200);
   });
 
+  test("HTTP rejects truncated identities, invalid date ranges and malformed session batches before writes", async () => {
+    await seed(t, Date.now());
+    const post = (payload: unknown) => t.fetch("/v2/usage/snapshots", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-usagemax-device-id": "01234567-89ab-4cde-8fab-0123456789ab" },
+      body: JSON.stringify(payload),
+    });
+    const begin = { operation: "begin", runId: "guard", mode: "full", partitionCount: 1, sourceCount: 1,
+      inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false, parserCoverageCertified: true };
+    for (const invalid of [{ runId: "x".repeat(81) }, { runId: "guard/pre" }, { coverageStartDay: "2026-02-31" },
+      { coverageStartDay: "2026-03-01", coverageEndDay: "2026-02-28" }]) {
+      expect((await post({ ...begin, ...invalid })).status).toBe(400);
+    }
+    expect(await t.run(ctx => ctx.db.query("snapshotRuns").first())).toBeNull();
+    expect((await post(begin)).status).toBe(202);
+    expect((await post(begin)).status).toBe(200);
+    expect((await post({ ...begin, partitionCount: 2 })).status).toBe(409);
+    for (const sessions of [null, {}, [{ source: "codex", sessionKey: "a".repeat(65) }]]) {
+      expect((await post({ operation: "sessions", runId: "guard", sessions })).status).toBe(400);
+    }
+    const plan = buildSnapshotPlan({ daily: [{ agent: "codex", period: "2026-09-14",
+      modelBreakdowns: [{ modelName: "gpt-test", inputTokens: 1 }] }] }, {}, { full: true, complete: false, runId: "guard" });
+    // A certified manifest with an incomplete partition is a permanent client error.
+    expect((await post({ operation: "partitions", runId: "guard", partitions: plan.partitions })).status).toBe(400);
+    expect(await t.run(ctx => ctx.db.query("snapshotReceipts").first())).toBeNull();
+    expect(await t.run(ctx => ctx.db.query("collectorSessions").first())).toBeNull();
+  });
+
   test("retries only an exhausted write conflict and only once for the entire request", async () => {
     vi.useFakeTimers();
     try {
@@ -523,6 +551,57 @@ describe("authoritative collector snapshots", () => {
     expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({ totalTokens: 10 });
   });
 
+  test("replays only matching manifests and never reuses another run's partition receipt", async () => {
+    const now = Date.UTC(2026, 8, 20, 12);
+    await seed(t, now);
+    const begin = { keyHash, runId: "bound", mode: "full" as const, sourceCount: 1, partitionCount: 1,
+      inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false, now };
+    await t.mutation(internal.snapshots.beginRun, begin);
+    for (const change of [{ mode: "archives" as const }, { sourceCount: 2 }, { partitionCount: 0 },
+      { requestedBaselineMode: "adopt-current" as const }, { parserCoverageCertified: true }, { coverageStartDay: "2026-09-01" },
+      { inventoryComplete: false }, { inventoryErrors: 1 }, { inventoryTruncated: true }]) {
+      await expect(t.mutation(internal.snapshots.beginRun, { ...begin, ...change })).rejects.toThrow("SNAPSHOT_MANIFEST_CONFLICT");
+    }
+    const part = { keyHash, runId: begin.runId, source: "test", day: "2026-09-20", partitionId: "fixed", payloadHash: "fixed",
+      revision: 1, complete: false, rows: [rowForCoverage("one", 10, now)], now };
+    await t.mutation(internal.snapshots.commitPartition, part);
+    await t.mutation(internal.snapshots.completeRun, { keyHash, runId: begin.runId, now });
+    expect(await t.mutation(internal.snapshots.beginRun, { ...begin, now: now + 1, requestedBaselineMode: "apply" }))
+      .toMatchObject({ replay: true, status: "complete", acceptedPartitions: 1 });
+    const next = { ...begin, runId: "another", requestedBaselineMode: "adopt-current" as const, now: now + 2 };
+    expect(await t.mutation(internal.snapshots.beginRun, next)).toMatchObject({ baselineMode: "apply" });
+    expect(await t.mutation(internal.snapshots.beginRun, next)).toMatchObject({ replay: true });
+    await expect(t.mutation(internal.snapshots.commitPartition, { ...part, runId: next.runId })).rejects.toThrow("IDEMPOTENCY_CONFLICT");
+    expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({ totalTokens: 10 });
+    // Pre-upgrade receipts and manifests must still acknowledge their original callers.
+    await t.run(async ctx => {
+      const receipt = await ctx.db.query("snapshotReceipts").unique();
+      await ctx.db.patch(receipt!._id, { runId: undefined });
+      const run = await ctx.db.query("snapshotRuns").first();
+      await ctx.db.patch(run!._id, { requestedBaselineMode: undefined, parserCoverageCertified: undefined });
+    });
+    expect(await t.mutation(internal.snapshots.beginRun, begin)).toMatchObject({ replay: true });
+    expect(await t.mutation(internal.snapshots.commitPartition, part)).toMatchObject({ replay: true });
+  });
+
+  test("impossible chunk counts, duplicate models and singleton bypasses cannot consume manifest slots", async () => {
+    const now = Date.UTC(2026, 8, 20, 12);
+    await seed(t, now);
+    const args = { keyHash, runId: "slots", now };
+    await t.mutation(internal.snapshots.beginRun, { ...args, mode: "full", sourceCount: 1, partitionCount: 2,
+      inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false });
+    const first = { ...args, source: "test", day: "2026-09-20", partitionId: "one", payloadHash: "one",
+      revision: 1, complete: false, rows: [rowForCoverage("one", 10, now)] };
+    await expect(t.mutation(internal.snapshots.commitPartition, { ...first, chunkIndex: 0, chunkCount: 3 })).rejects.toThrow("SNAPSHOT_MANIFEST_CONFLICT");
+    await t.mutation(internal.snapshots.commitPartition, { ...first, chunkIndex: 0, chunkCount: 2 });
+    const second = { ...first, partitionId: "two", payloadHash: "two" };
+    await expect(t.mutation(internal.snapshots.commitPartition, second)).rejects.toThrow("SNAPSHOT_CHUNK_OUT_OF_ORDER");
+    await expect(t.mutation(internal.snapshots.commitPartition, { ...second, chunkIndex: 1, chunkCount: 2 })).rejects.toThrow("DUPLICATE_SNAPSHOT_ROW");
+    await t.mutation(internal.snapshots.commitPartition, { ...second, chunkIndex: 1, chunkCount: 2, rows: [rowForCoverage("two", 20, now)] });
+    expect(await t.mutation(internal.snapshots.completeRun, args)).toMatchObject({ changedRows: 2 });
+    expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({ totalTokens: 30 });
+  });
+
   test("late cleanup and telemetry preserve today's counter and the latest sync after midnight", async () => {
     vi.useFakeTimers();
     try {
@@ -567,6 +646,7 @@ describe("authoritative collector snapshots", () => {
       expect(await t.mutation(internal.snapshots.completeRun, { keyHash, runId: "prune", now })).toMatchObject({
         changedRows: 1, correctionRows: 1,
       });
+      expect(await t.run(ctx => ctx.db.get(collectorId))).toMatchObject({ lastSyncRunId: "new", lastSyncPhase: "complete" });
       expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({
         lastSyncAt: tomorrow, snapshotSummaryDay: today.eventsDay,
       });
@@ -711,6 +791,34 @@ describe("authoritative collector snapshots", () => {
     const stored = await t.run(async (ctx) => ctx.db.query("collectorUsageSnapshots").collect());
     expect(stored).toHaveLength(1);
     expect(stored[0]).toMatchObject({ provider: "openai", totalTokens: 80 });
+  });
+
+  test("coalesces 250 repeated session identities per source and retains the full activity window", async () => {
+    const now = Date.UTC(2026, 8, 14, 12);
+    await seed(t, now);
+    const args = { keyHash, runId: "duplicate-sessions", now };
+    await t.mutation(internal.snapshots.beginRun, { ...args, mode: "incremental", sourceCount: 2,
+      partitionCount: 0, inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false });
+    const sessions = Array.from({ length: 250 }, (_, i) => ({
+      source: i === 249 ? "codex" : "claude", sessionKey: "a".repeat(64), firstActivityAt: now - i, lastActivityAt: now + i,
+    }));
+    const measured = await t.run(async ctx => {
+      const result = await ctx.runMutation(internal.snapshots.commitSessions, { ...args, sessions });
+      return { result, metrics: await ctx.meta.getTransactionMetrics() };
+    });
+    expect(measured.result).toEqual({ accepted: 2, duplicates: 248 });
+    expect(measured.metrics.documentsWritten.used).toBeLessThan(10);
+    expect(await t.mutation(internal.snapshots.commitSessions, { ...args, sessions: sessions.reverse() })).toMatchObject({ accepted: 0, duplicates: 250 });
+    const saved = await t.run(ctx => ctx.db.query("collectorSessions").take(3));
+    expect(saved).toHaveLength(2);
+    expect(saved.find(s => s.source === "claude")).toMatchObject({ firstActivityAt: now - 248, lastActivityAt: now + 248 });
+    expect(await t.run(ctx => ctx.db.query("networkCounterShards").unique())).toMatchObject({ totalSessions: 2 });
+    await t.mutation(internal.snapshots.beginRun, { ...args, runId: "current", mode: "incremental", sourceCount: 1,
+      partitionCount: 0, inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false, now: now + 1 });
+    const late = { ...args, failureCode: "old_failure", now: now + 2 };
+    expect(await t.mutation(internal.snapshots.failRun, late)).toEqual({ recorded: true });
+    expect(await t.mutation(internal.snapshots.failRun, late)).toEqual({ recorded: false });
+    expect(await t.run(ctx => ctx.db.query("collectors").unique())).toMatchObject({ lastSyncRunId: "current", lastSyncPhase: "uploading" });
   });
 
   test("counts opaque sessions once and replays partitions safely", async () => {
