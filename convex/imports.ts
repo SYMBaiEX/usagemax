@@ -4,6 +4,8 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { DAY_MS, cleanText, isValidHistoricalDay, sha256, trailingDayCutoff } from "./lib";
 
+const DEVICE_BATCH_SIZE = 100;
+
 const importedDayValidator = v.object({
   day: v.string(),
   model: v.string(),
@@ -243,27 +245,30 @@ export const registerDevices = internalMutation({
     workspaceId: v.id("workspaces"),
     profileId: v.id("profiles"),
     deviceHashes: v.array(v.string()),
+    conflictingLabels: v.optional(v.array(v.string())),
     now: v.number(),
   },
+  returns: v.array(v.object({ deviceHash: v.string(), publicLabel: v.string() })),
   handler: async (ctx, args) => {
-    const existing = await ctx.db
-      .query("profileDevices")
-      .withIndex("by_profileId", (q) => q.eq("profileId", args.profileId))
-      .take(100);
-    const byHash = new Map(existing.map((device) => [device.deviceHash, device]));
-    let nextNumber = existing.reduce((max, device) => {
-      const match = /^(?:Device) (\d+)$/.exec(device.publicLabel);
-      return Math.max(max, match ? Number(match[1]) : 0);
-    }, 0) + 1;
+    if (args.deviceHashes.length > DEVICE_BATCH_SIZE || (args.conflictingLabels?.length ?? 0) > DEVICE_BATCH_SIZE) {
+      throw new ConvexError("IMPORT_DEVICE_BATCH_LIMIT");
+    }
+    const conflicts = new Set(args.conflictingLabels);
     const labels: Array<{ deviceHash: string; publicLabel: string }> = [];
-    for (const deviceHash of [...new Set(args.deviceHashes)].slice(0, 100)) {
-      const prior = byHash.get(deviceHash);
+    for (const deviceHash of new Set(args.deviceHashes)) {
+      // Earlier imports could repeat an existing hash after the first 100.
+      // Keep the original public alias and never expose the source identifier.
+      const prior = await ctx.db.query("profileDevices")
+        .withIndex("by_profileId_and_deviceHash", q => q.eq("profileId", args.profileId).eq("deviceHash", deviceHash))
+        .first();
+      const publicLabel = prior && !conflicts.has(prior.publicLabel)
+        ? prior.publicLabel
+        : `Device ${crypto.randomUUID().slice(0, 18)}`;
       if (prior) {
-        await ctx.db.patch(prior._id, { lastSeenAt: args.now });
-        labels.push({ deviceHash, publicLabel: prior.publicLabel });
+        await ctx.db.patch(prior._id, { lastSeenAt: Math.max(args.now, prior.lastSeenAt), publicLabel });
+        labels.push({ deviceHash, publicLabel });
         continue;
       }
-      const publicLabel = `Device ${nextNumber++}`;
       await ctx.db.insert("profileDevices", {
         workspaceId: args.workspaceId,
         profileId: args.profileId,
@@ -624,21 +629,44 @@ export const importTokenMaxxing = action({
     const sourceAvailable = Boolean(sourceResponse?.ok && Array.isArray(sourceRoot?.days));
     const deviceAvailable = Boolean(deviceResponse?.ok && Array.isArray(deviceRoot?.days));
     const sourceRows = rawSourceRows.map((row) => ({ ...row, key: cleanText(row.key, "unknown", 60) }));
-    const hashedDeviceRows = await Promise.all(rawDeviceRows.map(async (row) => ({
-      ...row,
-      keyHash: await sha256(`${process.env.USAGEMAX_IMPORT_SECRET}\u0000device\u0000${handle}\u0000${row.key}`),
-    })));
-    const deviceLabels = deviceAvailable
-      ? await ctx.runMutation(internal.imports.registerDevices, {
-          ...ids,
-          deviceHashes: [...new Set(hashedDeviceRows.map((row) => row.keyHash))],
-          now,
-        })
-      : [];
-    const labelByHash = new Map(deviceLabels.map((device) => [device.deviceHash, device.publicLabel]));
-    const deviceRows = hashedDeviceRows.flatMap((row) => {
-      const key = labelByHash.get(row.keyHash);
-      return key ? [{ ...row, key }] : [];
+    const deviceKeys = [...new Set(rawDeviceRows.map(row => row.key))];
+    const hashes = new Map<string, string>();
+    const labels = new Map<string, string>();
+    const usedLabels = new Set<string>();
+    for (let index = 0; index < deviceKeys.length; index += DEVICE_BATCH_SIZE) {
+      // Hash each distinct key once, even if it appears on thousands of days.
+      const keys = deviceKeys.slice(index, index + DEVICE_BATCH_SIZE);
+      const deviceHashes = await Promise.all(keys.map(key =>
+        sha256(`${process.env.USAGEMAX_IMPORT_SECRET}\u0000device\u0000${handle}\u0000${key}`)));
+      keys.forEach((key, i) => hashes.set(key, deviceHashes[i]));
+      const registered = await ctx.runMutation(internal.imports.registerDevices, { ...ids, deviceHashes, now });
+      const duplicates: Array<{ deviceHash: string; publicLabel: string }> = [];
+      for (const device of registered) {
+        if (usedLabels.has(device.publicLabel)) {
+          duplicates.push(device);
+          continue;
+        }
+        labels.set(device.deviceHash, device.publicLabel);
+        usedLabels.add(device.publicLabel);
+      }
+      if (duplicates.length) {
+        // The old numeric allocator reused labels beyond its first page. Repair
+        // only conflicting aliases before a day/key upsert can overwrite data.
+        const repaired = await ctx.runMutation(internal.imports.registerDevices, {
+          ...ids, now, deviceHashes: duplicates.map(d => d.deviceHash), conflictingLabels: duplicates.map(d => d.publicLabel),
+        });
+        for (const device of repaired) {
+          if (usedLabels.has(device.publicLabel)) throw new ConvexError("IMPORT_DUPLICATE_DEVICE_LABEL");
+          labels.set(device.deviceHash, device.publicLabel);
+          usedLabels.add(device.publicLabel);
+        }
+      }
+    }
+    const deviceRows = rawDeviceRows.map(row => {
+      const keyHash = hashes.get(row.key);
+      const key = keyHash && labels.get(keyHash);
+      if (!key || !keyHash) throw new ConvexError("IMPORT_DEVICE_LABEL_MISSING");
+      return { ...row, keyHash, key };
     });
     for (const [dimension, available, dimensionValues] of [
       ["source", sourceAvailable, sourceRows],
@@ -731,7 +759,7 @@ export const importTokenMaxxing = action({
       activeDays: Math.max(0, Math.round(number(sourceStats.activeDays))) || validDays.length,
       currentStreakDays: Math.max(0, Math.round(number(sourceStats.currentStreakDays))) || streak.current,
       longestStreakDays: Math.max(0, Math.round(number(sourceStats.longestStreakDays))) || streak.longest,
-      deviceCount: Math.max(1, Math.round(number(sourceStats.deviceCount))),
+      deviceCount: Math.max(1, deviceKeys.length, Math.round(number(sourceStats.deviceCount))),
       sources: [...new Set(importedSources)].sort(),
       topModel,
       firstDay: sourceFirstDay,

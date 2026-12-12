@@ -120,6 +120,7 @@ export const store = internalMutation({
       syncAmountMicros: undefined,
       syncSeen: undefined,
       syncExpected: undefined,
+      syncReportRestarts: undefined,
       nextSyncAt: Date.now(),
       consecutiveFailures: 0,
       syncLeaseId: undefined,
@@ -265,6 +266,45 @@ export const finish = internalMutation({
       !productPolicy(workspace.plan).enterprise
     )
       return;
+    if (row.syncDay !== undefined && row.syncDay !== args.day) return;
+    if (args.page !== undefined && args.page !== (row.syncPage ?? 1)) return;
+    if (row.provider === "cursor") {
+      // The provider pages a changing report. Check the persisted checkpoint in
+      // the same transaction that accepts a page or publishes the final amount.
+      let changed = args.error === "CURSOR_REPORT_CHANGED";
+      if (!args.error) {
+        const { seen, expected, costMicros } = args;
+        if (args.page === undefined || args.hasMore === undefined ||
+          seen === undefined || !Number.isSafeInteger(seen) || seen < 0 ||
+          expected === undefined || !Number.isSafeInteger(expected) || expected < 0 ||
+          costMicros === undefined || !Number.isSafeInteger(costMicros) || costMicros < 0)
+          throw new ConvexError("INVALID_CURSOR_REPORT");
+        const progress = seen - (row.syncSeen ?? 0);
+        changed = (row.syncExpected !== undefined && expected !== row.syncExpected)
+          || progress < 0 || progress > 500 || costMicros < (row.syncAmountMicros ?? 0)
+          || (args.hasMore ? progress === 0 || seen >= expected : seen !== expected);
+      }
+      if (changed) {
+        // A successful first page clears HTTP failures but must not reset this
+        // per-day budget, otherwise a changing page two could loop forever.
+        const restarts = row.syncReportRestarts ?? 0;
+        const retry = restarts < 3;
+        await ctx.db.patch(row._id, {
+          state: retry ? "connected" : "error",
+          syncDay: args.day,
+          syncPage: undefined,
+          syncSeen: undefined,
+          syncExpected: undefined,
+          syncAmountMicros: undefined,
+          syncReportRestarts: retry ? restarts + 1 : restarts,
+          syncLeaseId: undefined,
+          syncLeaseUntil: undefined,
+          nextSyncAt: Date.now() + 60_000 * 2 ** Math.min(restarts, 3) + Math.floor(Math.random() * 5_000),
+          lastError: retry ? "CURSOR_REPORT_CHANGED_RETRYING" : "REPORT_CHANGED_DURING_IMPORT_RECONNECT",
+        });
+        return;
+      }
+    }
     if (args.error) {
       const attempts = (row.consecutiveFailures ?? 0) + 1;
       const retry = args.retryable === true && attempts <= 8 && (args.retryAfterMs ?? 0) <= 86_400_000;
@@ -279,11 +319,11 @@ export const finish = internalMutation({
       });
       return;
     }
-    if (args.page !== undefined && args.page !== (row.syncPage ?? 1)) return;
     if (args.hasMore) {
       await ctx.db.patch(row._id, {
         consecutiveFailures: 0,
         lastError: undefined,
+        syncDay: args.day,
         syncPage: (args.page ?? 1) + 1,
         syncAmountMicros: args.costMicros,
         syncSeen: args.seen,
@@ -322,6 +362,7 @@ export const finish = internalMutation({
       syncAmountMicros: undefined,
       syncSeen: undefined,
       syncExpected: undefined,
+      syncReportRestarts: undefined,
       nextSyncAt: Date.now() + (caughtUp ? 15 * 60_000 : 60_000),
       lastSuccessAt: Date.now(),
       lastError: undefined,

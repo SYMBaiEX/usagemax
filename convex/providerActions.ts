@@ -187,29 +187,18 @@ export const sync = internalAction({
           typeof json.pagination !== "object"
         )
           throw new Error("INVALID_PROVIDER_REPORT");
-        const expected = Number(json.totalUsageEventsCount);
-        if (
-          !Number.isSafeInteger(expected) ||
-          expected < 0 ||
-          (row.syncExpected !== undefined && expected !== row.syncExpected)
-        )
-          throw new Error("REPORT_CHANGED_DURING_IMPORT_RECONNECT");
+        const count = json.totalUsageEventsCount;
+        const expected = typeof count === "string" && /^\d+$/.test(count) ? Number(count) : count;
+        if (typeof expected !== "number" || !Number.isSafeInteger(expected) || expected < 0 || json.usageEvents.length > 500)
+          throw new Error("INVALID_PROVIDER_REPORT");
         const pagination = json.pagination as {
           currentPage?: number;
           hasNextPage?: boolean;
         };
-        if (
-          pagination.currentPage !== page ||
-          typeof pagination.hasNextPage !== "boolean"
-        )
+        if (typeof pagination.hasNextPage !== "boolean" || !Number.isSafeInteger(pagination.currentPage))
           throw new Error("INVALID_PROVIDER_PAGINATION");
+        if (pagination.currentPage !== page) throw new Error("CURSOR_REPORT_CHANGED");
         const seen = (row.syncSeen ?? 0) + json.usageEvents.length;
-        if (
-          seen > expected ||
-          (pagination.hasNextPage && !json.usageEvents.length) ||
-          (!pagination.hasNextPage && seen !== expected)
-        )
-          throw new Error("INCOMPLETE_PROVIDER_REPORT");
         costMicros = row.syncAmountMicros ?? 0;
         for (const event of json.usageEvents) {
           if (typeof event.isChargeable !== "boolean")
@@ -262,6 +251,7 @@ export const sync = internalAction({
         ...args,
         day,
         error: safeError,
+        ...(row.provider === "cursor" ? { page: row.syncPage ?? 1 } : {}),
         retryable: error instanceof ProviderRequestError
           ? error.status === 429 || error.status >= 500
           : error instanceof TypeError || (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)),

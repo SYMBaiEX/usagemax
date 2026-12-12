@@ -301,6 +301,7 @@ export const productTables = {
     syncAmountMicros: v.optional(v.number()),
     syncSeen: v.optional(v.number()),
     syncExpected: v.optional(v.number()),
+    syncReportRestarts: v.optional(v.number()),
     reportedSeats: v.optional(v.number()),
     lastSuccessAt: v.optional(v.number()),
     lastAttemptAt: v.optional(v.number()),
