@@ -26,6 +26,10 @@ test("validates one-use link code and secure endpoints", () => {
   assert.ok(validHttpsUrl("https://example.com/v1/link"));
   assert.equal(validHttpsUrl("http://example.com/v1/link"), null);
   assert.ok(validHttpsUrl("http://localhost:3210/v1/link", { allowLocalhost: true }));
+  assert.ok(validHttpsUrl("http://[::1]:3210/v1/link", { allowLocalhost: true }));
+  assert.equal(validHttpsUrl("http://[::1]:3210/v1/link"), null);
+  assert.equal(validHttpsUrl("https://name:pass@example.com/v1/link"), null);
+  assert.equal(validHttpsUrl("http://name@localhost:3210/v1/link", { allowLocalhost: true }), null);
 });
 
 test("creates additive, idempotent usage deltas without content fields", () => {
@@ -397,6 +401,19 @@ test("daily snapshot timestamps never land later in the current UTC day", () => 
     assert.equal(row.lastUsedAt, Date.parse("2026-09-15T00:00:00.000Z"));
     assert.ok(row.lastUsedAt <= morning);
   }
+});
+
+test("combines split session bounds once without leaking identity or depending on report order", () => {
+  const part = metadata => ({ agent: "codex", period: "sensitive-path", metadata });
+  const first = "2026-09-14T11:00:00.000Z";
+  const last = "2026-09-15T02:00:00.000Z";
+  const session = [part({ firstActivity: first }), part({ lastActivity: last }), part({ firstActivity: last, lastActivity: first }), part({})];
+  const merged = buildSessionPlan({ session }, "device-1");
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].firstActivityAt, Date.parse(first));
+  assert.equal(merged[0].lastActivityAt, Date.parse(last));
+  assert.deepEqual(buildSessionPlan({ session: session.reverse() }, "device-1"), merged);
+  assert.doesNotMatch(JSON.stringify(merged), /sensitive-path/);
 });
 
 test("uploads only opaque session identities", () => {

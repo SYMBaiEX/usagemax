@@ -204,8 +204,9 @@ export function normalizeLinkCode(value) {
 export function validHttpsUrl(value, { allowLocalhost = false } = {}) {
   try {
     const url = new URL(value);
+    if (url.username || url.password) return null;
     if (url.protocol === "https:") return url.toString();
-    if (allowLocalhost && url.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
+    if (allowLocalhost && url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
       return url.toString();
     }
   } catch {}
@@ -528,12 +529,11 @@ export function buildSessionPlan(report, deviceId) {
     const firstActivityAt = Date.parse(metadata.firstActivity ?? metadata.createdAt ?? "");
     const lastActivityAt = Date.parse(metadata.lastActivity ?? row.lastActivity ?? "");
     const sessionKey = sha256(`${deviceId}\u001f${source}\u001f${stableIdentity}`);
-    sessions.set(`${source}\u001f${sessionKey}`, {
-      source,
-      sessionKey,
-      ...(Number.isFinite(firstActivityAt) ? { firstActivityAt } : {}),
-      ...(Number.isFinite(lastActivityAt) ? { lastActivityAt } : {}),
-    });
+    const key = `${source}\u001f${sessionKey}`;
+    const session = sessions.get(key) ?? { source, sessionKey };
+    if (Number.isFinite(firstActivityAt)) session.firstActivityAt = Math.min(session.firstActivityAt ?? firstActivityAt, firstActivityAt);
+    if (Number.isFinite(lastActivityAt)) session.lastActivityAt = Math.max(session.lastActivityAt ?? lastActivityAt, lastActivityAt);
+    sessions.set(key, session);
   }
   return [...sessions.values()].sort((left, right) => `${left.source}/${left.sessionKey}`.localeCompare(`${right.source}/${right.sessionKey}`));
 }
