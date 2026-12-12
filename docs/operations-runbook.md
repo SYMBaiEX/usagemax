@@ -130,6 +130,51 @@ Use Vercel WAF rate limits on `/api/v1/devices/link`, `/api/v1/telemetry/llm`,
 Convex independently enforces transactional per-collector request and item
 budgets, so bypassing or discovering the facade does not bypass authorization.
 
+### Cost and capacity checks
+
+Inspect the selected deployment before setting thresholds. The following
+commands are read-only. Use a staging deployment name for capacity trials.
+
+```bash
+bun x convex deployment usage --deployment "$DEPLOYMENT" --json
+bun x convex deployment usage-limits list --deployment "$DEPLOYMENT"
+bun x convex insights --deployment "$DEPLOYMENT" --json
+```
+
+Use warning limits for both a daily spike and a slow increase. Initial
+investigation thresholds for this workload are 50,000 function calls per
+day, 1 GB of database I/O per day and 3 GB per month. Revisit these after a
+week of representative traffic and whenever the plan or active user count
+changes. Warnings leave ingestion running. Treat a hard stop as a separate
+availability decision.
+
+- Check scheduled work first when calls rise without new data. An idle
+  provider queue should poll once a minute. A backlog can trigger eleven
+  more dispatches five seconds apart. New connections request immediate work.
+- For bandwidth, separate cold imports from repeated syncs and compare the
+  cost per changed row. Check public cache hits, visible dashboard sessions,
+  export traffic, retained traces and Vercel transfer separately.
+- Stop a trial on any accounting discrepancy or lost receipt. Investigate
+  first-attempt errors even after successful retries. If the oldest queued
+  import keeps aging or conflicts concentrate in one workspace, reduce
+  simultaneous imports there before raising global concurrency. A split by
+  collector may be necessary for sustained contention on a single profile.
+- Compare usage against the current plan's included units and marginal rates.
+  For a 15-minute schedule, 1,000 always-on devices have 96,000 opportunities
+  to sync per day. Multiply by the observed fraction with changed data and
+  measured cost per sync. Add onboarding, reads and background tasks separately.
+
+### Upgrading the gateway alert scheduler
+
+After deploying the active-project index, seed legacy projects with receipts
+or open alerts that predate the queue. Run the internal mutation with
+`{"cursor":null}`, then use the returned `continueCursor` until `isDone`.
+Each call checks up to 25 projects. Repeating a page is safe.
+
+```bash
+bun x convex run --deployment "$DEPLOYMENT" gatewayOperations:backfillAlertChecks '{"cursor":null}'
+```
+
 ## Ingestion incident
 
 1. Confirm whether failures affect native events, snapshots, or both.
@@ -150,6 +195,9 @@ reading credentials, creating users or sending requests.
 bun run loadtest:ingest --dry-run
 USAGEMAX_LOADTEST_REQUESTS=1000 USAGEMAX_LOADTEST_CONCURRENCY=25 \
 USAGEMAX_LOADTEST_HTTP_BUDGET=8000 bun run loadtest:ingest --local --dry-run
+USAGEMAX_LOADTEST_LOCAL_MIXED=1 USAGEMAX_LOADTEST_REQUESTS=1000 \
+USAGEMAX_LOADTEST_CONCURRENCY=25 USAGEMAX_LOADTEST_HTTP_BUDGET=8000 \
+bun run loadtest:ingest --local --dry-run
 USAGEMAX_LOADTEST_MODE=mixed USAGEMAX_LOADTEST_REQUESTS=1000 \
 USAGEMAX_LOADTEST_CONCURRENCY=25 USAGEMAX_LOADTEST_HTTP_BUDGET=6000 \
 bun run loadtest:ingest --dry-run
@@ -180,6 +228,14 @@ cost deltas. The planned 7,820 HTTP requests include 5,000 uploads and 2,820
 setup and verification calls. Use `USAGEMAX_LOADTEST_LEGACY_DASHBOARD=1` only
 for comparison with a backend predating the split dashboard queries. Destroy
 the disposable instance and its synthetic database after testing.
+
+Use `USAGEMAX_LOADTEST_LOCAL_MIXED=1` with `--local` to exercise the same
+90-day imports and single-day increments as hosted mixed mode. This variant
+includes one session per device and checks 90-day totals. It skips explicit
+receipt replays and staging preflights. At 1,000 devices the first 50 import
+three sources, including ten writers on the first profile. The 14,450 rows
+require 4,650 uploads plus 2,820 setup and verification calls. Run both
+workloads, since this variant covers different failure modes.
 
 ### Hosted staging
 
@@ -256,6 +312,11 @@ hosted throughput or spend.
 
 ## Recovery
 
+- When Cursor changes a paginated report, the importer keeps the last complete
+  amount and retries from page one after one, two and four minutes plus jitter.
+  Repeated changes to the open day defer another attempt until after UTC midnight.
+  Check the provider report and reconnect if a closed day keeps changing.
+  Changes that preserve page counts and totals can escape this check.
 - A lost snapshot response is replay-safe through collector-scoped partition receipts.
 - A failed run may have committed complete source/day partitions; retrying a new run compares against server-owned snapshots and does not duplicate them.
 - Raw telemetry expires independently of authoritative accounting snapshots.
