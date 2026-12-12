@@ -477,7 +477,8 @@ export const commitBatch = internalMutation({
       .withIndex("by_profileId_and_day", (q) => q.eq("profileId", collector.profileId))
       .order("desc")
       .take(730);
-    const streaks = streakMetrics(activityRows.filter((row) => row.totalTokens > 0).map((row) => row.day), args.receivedAt);
+    const summaryAt = Math.max(stats?.lastSyncAt ?? 0, args.receivedAt);
+    const streaks = streakMetrics(activityRows.filter((row) => row.totalTokens > 0).map((row) => row.day), summaryAt);
     const bestRecentDay = [...activityRows].sort((left, right) => right.costMicros - left.costMicros)[0];
     const priorPeakWins = (stats?.peakDayCostMicros ?? -1) > (bestRecentDay?.costMicros ?? -1);
     const lastEventAt = acceptedEvents.reduce((max, event) => Math.max(max, event.occurredAt), stats?.lastEventAt ?? 0);
@@ -517,18 +518,18 @@ export const commitBatch = internalMutation({
       peakDay: priorPeakWins ? stats?.peakDay : bestRecentDay?.day,
       peakDayCostMicros: priorPeakWins ? stats?.peakDayCostMicros : bestRecentDay?.costMicros,
       avgCostPerActiveDayMicros: Math.round(((stats?.totalCostMicros ?? 0) + total.costMicros) / Math.max(1, (stats?.activeDays ?? 0) + uniqueNewDays)),
-      lastSyncAt: args.receivedAt,
+      lastSyncAt: summaryAt,
       syncStatus: "healthy" as const,
       syncErrorCode: undefined,
-      updatedAt: args.receivedAt,
+      updatedAt: summaryAt,
     };
     if (stats) await ctx.db.patch(stats._id, nextStats);
     else await ctx.db.insert("profileStats", { workspaceId: collector.workspaceId, profileId: collector.profileId, ...nextStats });
 
     const profile = await ctx.db.get(collector.profileId);
     if (profile) {
-      const thirtyCutoff = dayFromTimestamp(args.receivedAt - 29 * DAY_MS);
-      const sevenCutoff = dayFromTimestamp(args.receivedAt - 6 * DAY_MS);
+      const thirtyCutoff = dayFromTimestamp(summaryAt - 29 * DAY_MS);
+      const sevenCutoff = dayFromTimestamp(summaryAt - 6 * DAY_MS);
       const recentDays = await ctx.db
         .query("profileDailyTotals")
         .withIndex("by_profileId_and_day", (q) => q.eq("profileId", collector.profileId).gte("day", thirtyCutoff))
@@ -567,7 +568,7 @@ export const commitBatch = internalMutation({
             activeDays: nextStats.activeDays,
             lastEventAt: nextStats.lastEventAt,
             isPublic: profile.isPublic,
-            updatedAt: args.receivedAt,
+            updatedAt: summaryAt,
           };
           if (prior) await ctx.db.patch(prior._id, update);
           else await ctx.db.insert("leaderboardEntries", {
@@ -592,9 +593,13 @@ export const commitBatch = internalMutation({
         totalTokens: network.totalTokens + total.totalTokens,
         totalCostMicros: network.totalCostMicros + total.costMicros,
         totalSessions: network.totalSessions + newSessions,
-        eventsDay,
-        eventsToday: network.eventsDay === eventsDay ? network.eventsToday + total.requests : total.requests,
-        updatedAt: args.receivedAt,
+        // An earlier request can finish after a midnight rollover on this
+        // shared shard. Keep its lifetime totals without rewinding the day.
+        ...(eventsDay < network.eventsDay ? {} : {
+          eventsDay,
+          eventsToday: network.eventsDay === eventsDay ? network.eventsToday + total.requests : total.requests,
+        }),
+        updatedAt: Math.max(network.updatedAt, args.receivedAt),
       });
     } else {
       await ctx.db.insert("networkCounterShards", {
@@ -610,7 +615,10 @@ export const commitBatch = internalMutation({
     }
     }
 
-    await ctx.db.patch(collector._id, { lastSeenAt: args.receivedAt, lastSuccessAt: args.receivedAt });
+    await ctx.db.patch(collector._id, {
+      lastSeenAt: Math.max(collector.lastSeenAt ?? 0, args.receivedAt),
+      lastSuccessAt: Math.max(collector.lastSuccessAt ?? 0, args.receivedAt),
+    });
     await ctx.db.insert("ingestReceipts", {
       workspaceId: collector.workspaceId,
       collectorId: collector._id,

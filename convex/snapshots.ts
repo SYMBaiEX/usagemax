@@ -214,15 +214,18 @@ type ProjectionDelta = {
 // Batching never permits a positive partition to hide an earlier bad correction.
 async function updateNetwork(ctx: MutationCtx, collector: Collector, deltas: ProjectionDelta[], sessionDelta: number, now: number) {
   const shard = [...String(collector._id)].reduce((sum, character) => sum + character.charCodeAt(0), 0) % 128;
-  const eventsDay = dayFromTimestamp(now);
   const network = await ctx.db.query("networkCounterShards").withIndex("by_shard", (q) => q.eq("shard", shard)).unique();
+  // Cleanup continuations carry the original upload time. If another writer
+  // already advanced the shard, only the lifetime counters need correction.
+  const uploadDay = dayFromTimestamp(now);
+  const eventsDay = network && network.eventsDay > uploadDay ? network.eventsDay : uploadDay;
   const counters = {
     totalTokens: network?.totalTokens ?? 0,
     totalCostMicros: network?.totalCostMicros ?? 0,
     totalSessions: nextValue(network?.totalSessions ?? 0, sessionDelta),
     eventsDay,
     eventsToday: network?.eventsDay === eventsDay ? network.eventsToday : 0,
-    updatedAt: now,
+    updatedAt: Math.max(network?.updatedAt ?? 0, now),
   };
   for (const { delta, day } of deltas) {
     counters.totalTokens = nextValue(counters.totalTokens, delta.totalTokens);
@@ -264,8 +267,9 @@ async function flushProjections(ctx: MutationCtx, collector: Collector, deltas: 
     }
   }
   await ctx.db.patch(stats._id, {
-    ...update, sources: [...sources].sort(), lastSyncAt: now, syncStatus: "healthy",
-    pricingVersion: deltas.at(-1)?.pricingVersion, updatedAt: now,
+    ...update, sources: [...sources].sort(), lastSyncAt: Math.max(stats.lastSyncAt ?? 0, now), syncStatus: "healthy",
+    pricingVersion: (stats.lastSyncAt ?? 0) > now ? stats.pricingVersion : deltas.at(-1)?.pricingVersion,
+    updatedAt: Math.max(stats.updatedAt, now),
   });
   await updateNetwork(ctx, collector, deltas, 0, now);
 }
@@ -324,7 +328,7 @@ export const beginRun = internalMutation({
       updatedAt: args.now,
     });
     await ctx.db.patch(collector._id, {
-      lastSeenAt: args.now,
+      lastSeenAt: Math.max(collector.lastSeenAt ?? 0, args.now),
       lastSyncRunId: args.runId,
       lastSyncPhase: "uploading",
     });
@@ -356,9 +360,11 @@ export const commitSessions = internalMutation({
         const firstActivityAt = minOptional(prior.firstActivityAt, session.firstActivityAt);
         const lastActivityAt = maxOptional(prior.lastActivityAt, session.lastActivityAt);
         if (firstActivityAt !== prior.firstActivityAt || lastActivityAt !== prior.lastActivityAt) {
+          if (run.status !== "uploading") throw new ConvexError("SNAPSHOT_RUN_CLOSED");
           await ctx.db.patch(prior._id, { firstActivityAt, lastActivityAt, updatedAt: args.now });
         }
       } else {
+        if (run.status !== "uploading") throw new ConvexError("SNAPSHOT_RUN_CLOSED");
         await ctx.db.insert("collectorSessions", {
           workspaceId: collector.workspaceId,
           profileId: collector.profileId,
@@ -372,7 +378,7 @@ export const commitSessions = internalMutation({
     }
     if (inserted > 0) {
       const stats = await ctx.db.query("profileStats").withIndex("by_profileId", (q) => q.eq("profileId", collector.profileId)).unique();
-      if (stats) await ctx.db.patch(stats._id, { sessions: stats.sessions + inserted, updatedAt: args.now });
+      if (stats) await ctx.db.patch(stats._id, { sessions: stats.sessions + inserted, updatedAt: Math.max(stats.updatedAt, args.now) });
       await updateNetwork(ctx, collector, [], inserted, args.now);
     }
     return { accepted: inserted, duplicates: args.sessions.length - inserted };
@@ -459,7 +465,11 @@ async function commitBatch(ctx: MutationCtx, batch: Batch, partitions: Partition
     const receipt = receipts[index];
     const pending = fresh.get(partition.partitionId);
     if (receipt || pending) {
-      if ((receipt ?? pending!.partition).payloadHash !== partition.payloadHash) throw new ConvexError("IDEMPOTENCY_CONFLICT");
+      // The wire hash covers content, but the revision is carried separately.
+      const prior = receipt ?? pending!.partition;
+      if (prior.payloadHash !== partition.payloadHash || prior.revision !== partition.revision) {
+        throw new ConvexError("IDEMPOTENCY_CONFLICT");
+      }
       result.replays++;
       if (receipt) {
         result.changedRows += receipt.changedRows;
@@ -491,7 +501,7 @@ async function commitBatch(ctx: MutationCtx, batch: Batch, partitions: Partition
     pendingCleanups: run.pendingCleanups,
     changedRows: run.changedRows,
     correctionRows: run.correctionRows,
-    updatedAt: batch.now,
+    updatedAt: Math.max(run.updatedAt, batch.now),
   });
   return result;
 }
@@ -523,6 +533,9 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
     if (head?.runId === args.runId && !cleaning && args.chunkIndex === 0) {
       throw new ConvexError("SNAPSHOT_CHUNK_OUT_OF_ORDER");
     }
+    // Each fresh chunk consumes one declared slot. A bad final partition
+    // rolls back the transaction, including earlier chunks in this batch.
+    if (!cleaning && run.acceptedPartitions >= run.partitionCount) throw new ConvexError("SNAPSHOT_MANIFEST_CONFLICT");
     if (!head) await ctx.db.insert("snapshotPartitionHeads", { collectorId: collector._id, source: args.source, day: args.day, runId: args.runId, revision: args.revision });
     else if (head.runId !== args.runId) await ctx.db.patch(head._id, { runId: args.runId, revision: args.revision });
     if (!/^\d{4}-\d{2}-\d{2}$/.test(args.day) || args.rows.length > 100) throw new ConvexError("INVALID_SNAPSHOT_PARTITION");
@@ -923,7 +936,8 @@ async function refreshProfileSummary(
   preserveSyncStatus = false, completion?: Pick<Doc<"profileStats">, "sessionCoverage" | "lastSyncAt">,
 ) {
     const profileId = profile._id;
-    const { activity, recentDays } = await activitySummary(ctx, stats, now);
+    const summaryAt = Math.max(stats.lastSyncAt ?? 0, now);
+    const { activity, recentDays } = await activitySummary(ctx, stats, summaryAt);
     const topByCost = await ctx.db.query("modelTotals").withIndex("by_profileId_and_costMicros", (q) =>
       q.eq("profileId", profileId),
     ).order("desc").first();
@@ -939,10 +953,10 @@ async function refreshProfileSummary(
       topModelProvider: topModel?.provider,
       topModelMetric: ((topByCost?.costMicros ?? 0) > 0 ? "spend" : "tokens") as "spend" | "tokens",
       ...(preserveSyncStatus ? {} : { syncStatus: "healthy" as const, syncErrorCode: undefined }),
-      updatedAt: now,
+      updatedAt: summaryAt,
     };
     await ctx.db.patch(stats._id, nextStats);
-    const sevenCutoff = dayFromTimestamp(now - 6 * DAY_MS);
+    const sevenCutoff = dayFromTimestamp(summaryAt - 6 * DAY_MS);
     const periodScores = [
       { period: "all" as const, tokens: stats.totalTokens, spend: stats.totalCostMicros },
       { period: "30d" as const, tokens: recentDays.reduce((sum, row) => sum + row.totalTokens, 0), spend: recentDays.reduce((sum, row) => sum + row.costMicros, 0) },
@@ -969,11 +983,11 @@ async function refreshProfileSummary(
         };
         if (prior) {
           if (Object.entries(update).some(([key, value]) => prior[key as keyof typeof update] !== value)) {
-            await ctx.db.patch(prior._id, { ...update, updatedAt: now });
+            await ctx.db.patch(prior._id, { ...update, updatedAt: summaryAt });
           }
         } else {
           await ctx.db.insert("leaderboardEntries", {
-            workspaceId: profile.workspaceId, profileId, period: score.period, metric, ...update, updatedAt: now,
+            workspaceId: profile.workspaceId, profileId, period: score.period, metric, ...update, updatedAt: summaryAt,
           });
         }
       }
@@ -1034,11 +1048,12 @@ export const completeRun = internalMutation({
     }
     await ctx.db.patch(run._id, { status: "complete", completedAt: args.now, updatedAt: args.now });
     await ctx.db.patch(collector._id, {
-      lastSeenAt: args.now,
-      lastSuccessAt: args.now,
+      lastSeenAt: Math.max(collector.lastSeenAt ?? 0, args.now),
+      lastSuccessAt: Math.max(collector.lastSuccessAt ?? 0, args.now),
       lastSyncRunId: args.runId,
       lastSyncPhase: "complete",
-      lastFullSyncAt: run.mode === "full" || run.mode === "archives" ? args.now : collector.lastFullSyncAt,
+      lastFullSyncAt: run.mode === "full" || run.mode === "archives"
+        ? Math.max(collector.lastFullSyncAt ?? 0, args.now) : collector.lastFullSyncAt,
       coverageStatus,
       parserCoverageCertified: run.parserCoverageCertified ?? false,
       coverageStartDay: run.coverageStartDay,

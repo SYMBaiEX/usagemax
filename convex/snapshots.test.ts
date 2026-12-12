@@ -376,6 +376,101 @@ describe("authoritative collector snapshots", () => {
     expect(await t.run(ctx => ctx.db.query("snapshotRuns").unique())).toMatchObject({ acceptedPartitions: 0 });
   });
 
+  test("enforces manifest slots and revision identity while admitting exact partition retries", async () => {
+    const now = Date.UTC(2026, 8, 20, 12);
+    await seed(t, now);
+    const args = { keyHash, runId: "bounded", now };
+    await t.mutation(internal.snapshots.beginRun, {
+      ...args, mode: "full", sourceCount: 1, partitionCount: 1, inventoryComplete: true,
+      inventoryErrors: 0, inventoryTruncated: false,
+    });
+    const first = {
+      source: "test", day: "2026-09-20", partitionId: "one", payloadHash: "one",
+      revision: 1, chunkIndex: 0, chunkCount: 1, complete: false, rows: [rowForCoverage("one", 10, now)],
+    };
+    const second = { ...first, day: "2026-09-19", partitionId: "two", payloadHash: "two" };
+    await expect(t.mutation(internal.snapshots.commitPartitionBatch, {
+      ...args, partitions: [first, second],
+    })).rejects.toThrow("SNAPSHOT_MANIFEST_CONFLICT");
+    await expect(t.mutation(internal.snapshots.commitPartitionBatch, {
+      ...args, partitions: [first, { ...first, revision: 2 }],
+    })).rejects.toThrow("IDEMPOTENCY_CONFLICT");
+    expect(await t.run(ctx => ctx.db.query("snapshotReceipts").first())).toBeNull();
+    expect(await t.run(ctx => ctx.db.query("dailyUsage").first())).toBeNull();
+    expect(await t.run(ctx => ctx.db.query("snapshotRuns").unique())).toMatchObject({ acceptedPartitions: 0 });
+    expect(await t.mutation(internal.snapshots.commitPartitionBatch, {
+      ...args, partitions: [first, first],
+    })).toMatchObject({ replays: 1 });
+    await expect(t.mutation(internal.snapshots.commitPartition, { ...args, ...second })).rejects.toThrow("SNAPSHOT_MANIFEST_CONFLICT");
+    await expect(t.mutation(internal.snapshots.commitPartition, { ...args, ...first, revision: 2 })).rejects.toThrow("IDEMPOTENCY_CONFLICT");
+    expect(await t.mutation(internal.snapshots.completeRun, args)).toMatchObject({ changedRows: 1 });
+    await expect(t.mutation(internal.snapshots.commitPartition, { ...args, ...second })).rejects.toThrow("SNAPSHOT_RUN_CLOSED");
+    expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({ totalTokens: 10 });
+  });
+
+  test("late cleanup and telemetry preserve today's counter and the latest sync after midnight", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.parse("2026-09-14T23:59:59Z");
+      vi.setSystemTime(now);
+      const { collectorId } = await seed(t, now);
+      const begin = {
+        keyHash, mode: "full" as const, sourceCount: 1, partitionCount: 1, inventoryComplete: true,
+        inventoryErrors: 0, inventoryTruncated: false, parserCoverageCertified: true, now,
+      };
+      const chunk = { keyHash, source: "test", day: "2026-09-14", complete: true, chunkIndex: 0, chunkCount: 1, now };
+      await t.mutation(internal.snapshots.beginRun, { ...begin, runId: "old" });
+      await t.mutation(internal.snapshots.commitPartition, {
+        ...chunk, runId: "old", partitionId: "old", payloadHash: "old", revision: 1,
+        rows: [{ ...rowForCoverage("old", 5, now), current: { ...counters(5), requests: 1 } }],
+      });
+      await t.mutation(internal.snapshots.completeRun, { keyHash, runId: "old", now });
+      await t.mutation(internal.snapshots.beginRun, { ...begin, runId: "prune" });
+      await t.mutation(internal.snapshots.commitPartition, {
+        ...chunk, runId: "prune", partitionId: "prune", payloadHash: "prune", revision: 2, rows: [],
+      });
+      await expect(t.mutation(internal.snapshots.completeRun, { keyHash, runId: "prune", now })).rejects.toThrow("SNAPSHOT_RUN_INCOMPLETE");
+
+      // Advance the shard before yesterday's scheduled correction gets to run.
+      const tomorrow = now + 2000;
+      vi.setSystemTime(tomorrow);
+      await t.mutation(internal.snapshots.beginRun, { ...begin, runId: "new", now: tomorrow });
+      await t.mutation(internal.snapshots.commitPartition, {
+        ...chunk, day: "2026-09-15", runId: "new", partitionId: "new", payloadHash: "new", revision: 3,
+        pricingVersion: "new-price", now: tomorrow,
+        rows: [{ ...rowForCoverage("new", 20, tomorrow), current: { ...counters(20), requests: 7 } }],
+      });
+      await t.mutation(internal.snapshots.completeRun, { keyHash, runId: "new", now: tomorrow });
+      const today = { eventsDay: "2026-09-15", eventsToday: 7, updatedAt: tomorrow };
+      const network = () => t.run(ctx => ctx.db.query("networkCounterShards").unique());
+      expect(await network()).toMatchObject({ ...today, totalTokens: 25 });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      expect(await network()).toMatchObject({ ...today, totalTokens: 20 });
+      expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({
+        totalTokens: 20, lastSyncAt: tomorrow, pricingVersion: "new-price",
+      });
+      expect(await t.mutation(internal.snapshots.completeRun, { keyHash, runId: "prune", now })).toMatchObject({
+        changedRows: 1, correctionRows: 1,
+      });
+      expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({
+        lastSyncAt: tomorrow, snapshotSummaryDay: today.eventsDay,
+      });
+
+      await t.mutation(internal.telemetry.commitBatch, {
+        keyHash, batchId: "delayed", payloadHash: "delayed", receivedAt: now,
+        events: [{
+          eventKey: "event", eventHash: "hash", eventType: "model_request", source: "terminal", provider: "openai",
+          model: "telemetry", inputTokens: 3, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+          reasoningTokens: 0, totalTokens: 3, costMicros: 30, costBasis: "reported", status: "ok",
+          occurredAt: now, schemaVersion: 1, completeness: "reported",
+        }],
+      });
+      expect(await network()).toMatchObject({ ...today, totalTokens: 23 });
+      expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({ lastSyncAt: tomorrow, totalTokens: 23 });
+      expect(await t.run(ctx => ctx.db.get(collectorId))).toMatchObject({ lastSeenAt: tomorrow, lastSuccessAt: tomorrow });
+    } finally { vi.useRealTimers(); }
+  });
+
   test("same-day completions read only the rolling window and historical corrections invalidate the shortcut", async () => {
     const now = Date.UTC(2026, 8, 20, 12);
     const { profileId, workspaceId } = await seed(t, now);
@@ -514,6 +609,16 @@ describe("authoritative collector snapshots", () => {
     expect(await t.mutation(internal.snapshots.commitPartition, partitionArgs)).toMatchObject({ replay: false, changedRows: 1 });
     expect(await t.mutation(internal.snapshots.commitPartition, partitionArgs)).toMatchObject({ replay: true, changedRows: 1 });
     await t.mutation(internal.snapshots.completeRun, { keyHash, runId: "session-run", now });
+    expect(await t.mutation(internal.snapshots.commitSessions, sessionArgs)).toMatchObject({ accepted: 0, duplicates: 1 });
+    expect(await t.mutation(internal.snapshots.commitPartition, partitionArgs)).toMatchObject({ replay: true, changedRows: 1 });
+    await expect(t.mutation(internal.snapshots.commitSessions, {
+      ...sessionArgs, sessions: [{ ...sessionArgs.sessions[0], lastActivityAt: now + 1 }],
+    })).rejects.toThrow("SNAPSHOT_RUN_CLOSED");
+    await expect(t.mutation(internal.snapshots.commitSessions, {
+      ...sessionArgs, sessions: [{ ...sessionArgs.sessions[0], sessionKey: "b".repeat(64) }],
+    })).rejects.toThrow("SNAPSHOT_RUN_CLOSED");
+    expect(await t.run(ctx => ctx.db.query("collectorSessions").unique())).toMatchObject({ lastActivityAt: now });
+    expect(await t.run(ctx => ctx.db.query("networkCounterShards").unique())).toMatchObject({ totalSessions: 1 });
     const profile = await t.query(api.public.profile, { handle: "snapshot" });
     expect(profile?.stats).toMatchObject({ sessions: 1, totalTokens: 20 });
   });
