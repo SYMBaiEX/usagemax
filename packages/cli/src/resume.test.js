@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { resumeUpload, restartExpiredUpload, withConfigLock } from "./resume.js";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scanPolicy } from "./core.js";
+import { buildSnapshotUploadRequests } from "./upload.js";
 
 function fixture() {
   return {
@@ -77,6 +78,80 @@ test("failure of final checkpoint write resumes without issuing new network requ
     save: async (config) => { disk = structuredClone(config); }, request: async () => assert.fail("already acknowledged"),
   });
   assert.equal(disk.snapshots.old.totalTokens, 120);
+});
+
+async function journalDirectory(t) {
+  const directory = await mkdtemp(join(tmpdir(), "usagemax-journal-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+test("large uploads keep the journal immutable and resume only unacknowledged requests", async (t) => {
+  const checkpointDirectory = await journalDirectory(t);
+  const path = join(checkpointDirectory, "sync-cursor.json");
+  let disk = fixture();
+  const runId = disk.pendingSync.runId;
+  const plan = buildSnapshotUploadRequests({
+    runId, begin: { runId },
+    sessions: Array.from({ length: 4613 }, (_, index) => ({ sessionKey: String(index).padStart(64, "0") })),
+    partitions: Array.from({ length: 235 }, (_, index) => ({ partitionId: `p${index}` })),
+  });
+  disk.pendingSync.requests = plan.requests;
+  let saves = 0;
+  const save = async (value) => { saves++; disk = structuredClone(value); };
+  const sent = [];
+  const options = {
+    checkpointDirectory, save, request: async (_, operation, payload) => {
+      sent.push({ operation, payload });
+      if (sent.length === 22) throw new Error("interrupted");
+      return { ok: true, runId };
+    },
+  };
+  await assert.rejects(resumeUpload(structuredClone(disk), options), /interrupted/);
+  assert.equal(saves, 0);
+  assert.equal(disk.pendingSync.cursor, 0);
+  const cursor = await readFile(path, "utf8");
+  assert.ok(Buffer.byteLength(cursor) < 128);
+  assert.equal(JSON.parse(cursor).cursor, 21);
+  assert.equal(cursor.includes(runId), false);
+  if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const resumed = await resumeUpload(JSON.parse(JSON.stringify(disk)), options);
+  assert.deepEqual(sent, [...plan.requests.slice(0, 21), ...plan.requests.slice(21, 22), ...plan.requests.slice(21)]);
+  assert.equal(resumed.uploadMetrics.operationsAcknowledged, 12);
+  assert.equal(saves, 1);
+  assert.equal(disk.snapshots.old.totalTokens, 120);
+  await assert.rejects(readFile(path), { code: "ENOENT" });
+});
+
+test("acknowledged completion survives interrupted baseline commit and cursor damage safely replays", async (t) => {
+  const checkpointDirectory = await journalDirectory(t);
+  const path = join(checkpointDirectory, "sync-cursor.json");
+  const save = async () => { throw new Error("disk full"); };
+  await assert.rejects(resumeUpload(fixture(), { checkpointDirectory, save, request: async () => ({ ok: true }) }), /disk full/);
+  const original = await readFile(path, "utf8");
+  await resumeUpload(fixture(), { checkpointDirectory, save: async () => {}, request: async () => assert.fail("already acknowledged") });
+  for (const cursor of ["{", original.replace('"cursor":4', '"cursor":3'), original]) {
+    await writeFile(path, cursor);
+    const changed = fixture();
+    if (cursor === original) changed.pendingSync.requests[1].payload.stamp = "another journal";
+    const sent = [];
+    await resumeUpload(changed, { checkpointDirectory, save: async () => {}, request: async (_, op) => { sent.push(op); return { ok: true }; } });
+    assert.deepEqual(sent, ["begin", "sessions", "partitions", "complete"]);
+  }
+});
+
+test("invalid journals and unrelated acknowledgments cannot advance the local baseline", async () => {
+  for (const patch of [{ cursor: 10 }, { cursor: -1 }, { cursor: 1.5 }, { cursor: undefined }, { requests: [] }, { runId: "stale" }, { checkpoint: null }]) {
+    const config = fixture();
+    Object.assign(config.pendingSync, patch);
+    await assert.rejects(resumeUpload(config, { save: assert.fail, request: assert.fail }), /Invalid saved sync/);
+  }
+  for (const response of [{}, { ok: true, runId: "other" }]) {
+    const config = fixture();
+    await assert.rejects(resumeUpload(config, { save: assert.fail, request: async () => response }), /Unexpected snapshot/);
+    assert.equal(config.pendingSync.cursor, 0);
+    assert.equal(config.snapshots.old.totalTokens, 100);
+  }
 });
 
 test("concurrent commands cannot overwrite pending runs; failures release lock", async () => {

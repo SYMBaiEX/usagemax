@@ -22,7 +22,7 @@ test("Retry-After dates, malformed values and excessive server waits", async () 
     fetchImpl: async () => response(429, {}, "120"), sleep: async () => assert.fail("must not retry early"),
   }), /after 120 seconds/);
 });
-test("only completion cleanup conflict is retryable among 4xx responses", async () => {
+test("completion cleanup conflicts retry, other 409 and invalid snapshot responses stop immediately", async () => {
   for (const [status, error, operation, count] of [[401, "unauthorized", "begin", 1], [403, "forbidden", "begin", 1], [400, "invalid_snapshot", "partitions", 1], [409, "snapshot_conflict", "partitions", 1], [409, "snapshot_run_incomplete", "complete", 5], [409, "SNAPSHOT_RUN_INCOMPLETE", "complete", 5], [409, "snapshot_run_incomplete", "partitions", 1]]) {
     let calls = 0;
     await assert.rejects(requestSnapshot("https://example.invalid", config, operation, {}, {
@@ -44,6 +44,17 @@ test("exhausted network and malformed success responses never claim success", as
 const token = `umx_${"a".repeat(64)}`;
 const deviceId = "01234567-89ab-4cde-8fab-0123456789ab";
 
+test("timeouts and mismatched acknowledgments retry the same run without exposing credentials", async () => {
+  const sent = [];
+  const replies = [response(408, {}), response(202, { ok: true, runId: "wrong" }), response(400, { error: token })];
+  await assert.rejects(requestSnapshot("https://example.invalid", { token, deviceId }, "begin", { runId: "stable" }, {
+    fetchImpl: async (_, options) => { sent.push(options.body); return replies.shift(); },
+    sleep: async () => {},
+  }), (error) => error.code === "[redacted]" && !error.message.includes(token));
+  assert.equal(sent.length, 3);
+  assert.equal(new Set(sent).size, 1);
+});
+
 test("collector status sends the credential only as a bearer header", async () => {
   let request;
   const result = await requestCollectorStatus("https://usagemax.com/api/v1/devices/status", { token, deviceId }, {
@@ -55,7 +66,7 @@ test("collector status sends the credential only as a bearer header", async () =
         writeOnly: true,
         activation: "not_required",
         expiresAt: null,
-        scopes: ["telemetry:write"],
+        scopes: ["telemetry:write", token],
         scopeStatus: "valid",
         ingestAuthorized: true,
         deviceBinding: "matched",
@@ -66,6 +77,7 @@ test("collector status sends the credential only as a bearer header", async () =
 
   assert.equal(request.url, "https://usagemax.com/api/v1/devices/status");
   assert.equal(request.options.method, "GET");
+  assert.equal(request.options.redirect, "error");
   assert.equal(request.options.headers.authorization, `Bearer ${token}`);
   assert.equal(request.options.headers["x-usagemax-device-id"], deviceId);
   assert.equal(new URL(request.url).search, "");
