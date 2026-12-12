@@ -57,10 +57,10 @@ test("Devin CLI history uploads each model request once through the snapshot pla
   assert.equal(plan.partitions.length, 1);
   assert.equal(plan.partitions[0].day, "2026-11-22");
   assert.deepEqual(plan.partitions[0].rows.map(({ model, provider, costBasis, current }) => ({
-    model, provider, costBasis, tokens: current.totalTokens, cacheRead: current.cacheReadTokens,
+    model, provider, costBasis, tokens: current.totalTokens, cacheRead: current.cacheReadTokens, requests: current.requests,
   })), [
-    { model: "swe-2.0", provider: "cognition", costBasis: "unknown", tokens: 28, cacheRead: 4 },
-    { model: "swe-2.1", provider: "cognition", costBasis: "unknown", tokens: 32, cacheRead: 4 },
+    { model: "swe-2.0", provider: "cognition", costBasis: "unknown", tokens: 28, cacheRead: 4, requests: 1 },
+    { model: "swe-2.1", provider: "cognition", costBasis: "unknown", tokens: 32, cacheRead: 4, requests: 1 },
   ]);
   assert.equal((await readDevinUsage([filename], { since: "2026-11-23", through: "2026-11-23" })).daily.length, 0);
   assert.doesNotMatch(JSON.stringify({ plan: plan.partitions, sessions: buildSessionPlan(report, "fixture-device") }), /private message text|private-session|request-1/);
@@ -73,4 +73,46 @@ test("Devin CLI history uploads each model request once through the snapshot pla
   });
   assert.deepEqual(JSON.parse(stdout).parsedSources, ["devin"]);
   assert.doesNotMatch(stdout, /private message text|private-session|request-1/);
+});
+
+test("a late generation reconciles the previous day once, including pre-request-count checkpoints", { skip: !sqlite }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "usagemax-devin-late-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const filename = join(home, "sessions.db");
+  const db = new sqlite.DatabaseSync(filename);
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, last_activity_at INTEGER);
+    CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT, created_at INTEGER, chat_message TEXT);
+    INSERT INTO sessions VALUES ('private', 1795392100);
+  `);
+  const insert = db.prepare("INSERT INTO message_nodes (session_id, created_at, chat_message) VALUES ('private', ?, ?)");
+  const add = (requestId, generationModel, written) => insert.run(date(written), JSON.stringify({
+    role: "assistant",
+    metadata: {
+      started_generation_at: "2026-11-22T23:59:30Z", request_id: requestId, generation_model: generationModel,
+      metrics: { input_tokens: 12, output_tokens: 4 },
+    },
+  }));
+  add("earlier", "swe-2.1-low", "2026-11-22T23:59:31Z");
+  const range = { since: "2026-11-23", through: "2026-11-23", includePreviousDay: true };
+  const first = buildSnapshotPlan(await readDevinUsage([filename], range), {});
+  const previous = first.nextSnapshots;
+  Object.values(previous)[0].requests = 0;
+  add("late", "swe-2-1-high", "2026-11-23T00:00:30Z");
+  add("late", "swe-2-1-high", "2026-11-23T00:00:31Z");
+  // An anonymous generation carries token evidence but no request identity.
+  add(undefined, "swe-2.1", "2026-11-23T00:00:32Z");
+  const report = await readDevinUsage([filename], range);
+  const next = buildSnapshotPlan(report, previous, { complete: false });
+  assert.equal(next.partitions.length, 1);
+  assert.equal(next.partitions[0].day, "2026-11-22");
+  assert.equal(next.partitions[0].rows.length, 1);
+  const [row] = next.partitions[0].rows;
+  assert.equal(row.model, "swe-2.1");
+  assert.equal(row.previous.totalTokens, 16);
+  assert.equal(row.current.totalTokens, 48);
+  assert.equal(row.current.requests, 2);
+  assert.deepEqual(buildSnapshotPlan(report, next.nextSnapshots, { complete: false }).partitions, []);
+  await assert.rejects(readDevinUsage([filename], { ...range, through: "2026-11-22" }), /Invalid Devin/);
 });

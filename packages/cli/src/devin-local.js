@@ -41,6 +41,7 @@ function usageSql(from, until) {
         AND (cache_write IS NULL OR (typeof(cache_write) = 'integer' AND cache_write BETWEEN 0 AND 1000000000000))
     )
     SELECT date(occurred_at, 'unixepoch') AS day, session_id AS sessionId, model,
+      sum(CASE WHEN typeof(request_id) = 'text' AND trim(request_id) <> '' THEN 1 ELSE 0 END) AS requests,
       sum(input) AS inputTokens, sum(output) AS outputTokens,
       sum(coalesce(cache_read, 0)) AS cacheReadTokens, sum(coalesce(cache_write, 0)) AS cacheCreationTokens,
       min(occurred_at) AS firstActivity, max(occurred_at) AS lastActivity
@@ -78,10 +79,13 @@ function devinModel(model) {
   return swe ? `swe-2.${swe[1] ?? "0"}${swe[2] ? "-" + swe[2].toLowerCase() : ""}` : model;
 }
 
-export async function readDevinUsage(filenames, { since, through }) {
-  const from = Date.parse(since) / 1000;
+export async function readDevinUsage(filenames, { since, through, includePreviousDay = false }) {
+  const start = Date.parse(since) / 1000;
   const until = Date.parse(through) / 1000 + 86_400;
-  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from >= until) throw new Error("Invalid Devin usage dates.");
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(until) || start >= until) throw new Error("Invalid Devin usage dates.");
+  // A generation started before midnight may be persisted after today's first
+  // sync. Recalculate the whole previous snapshot, preserving the bootstrap floor.
+  const from = includePreviousDay && start > Date.parse("2024-01-01") / 1000 ? start - 86_400 : start;
 
   for (const filename of filenames) {
     try {
@@ -96,7 +100,7 @@ export async function readDevinUsage(filenames, { since, through }) {
     for (const { day, sessionId, model, firstActivity, lastActivity, ...tokens } of rows) {
       const models = days.get(day) ?? new Map();
       const modelName = devinModel(model);
-      const breakdown = models.get(modelName) ?? { modelName, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
+      const breakdown = models.get(modelName) ?? { modelName, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, requests: 0 };
       for (const [kind, count] of Object.entries(tokens)) breakdown[kind] += count;
       models.set(modelName, breakdown);
       days.set(day, models);

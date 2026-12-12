@@ -134,7 +134,7 @@ function normalizedSnapshotRows(report, priorRows) {
         key = oldKey;
       }
     }
-    const current = snapshotCounters(row.current);
+    const current = snapshotCounters({ ...row.current, requests: row.requests });
     const existing = rows.get(key);
     if (existing) {
       for (const field of snapshotCounterFields) existing.current[field] += current[field];
@@ -270,6 +270,9 @@ function currentRows(report) {
           source,
           period,
           model,
+          // Only the native Devin reader can identify distinct requests. Keep
+          // the additional evidence out of the legacy delta event identity.
+          requests: source === "devin" ? rawBreakdown.requests : undefined,
           tierEvidence: source === "codex" ? codexTierEvidence(rawBreakdown) : undefined,
           missingPricingTokens: rawBreakdown.missingPricing === true ? totalTokens : 0,
           current: {
