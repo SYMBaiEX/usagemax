@@ -289,18 +289,25 @@ export const finish = internalMutation({
         // per-day budget, otherwise a changing page two could loop forever.
         const restarts = row.syncReportRestarts ?? 0;
         const retry = restarts < 3;
+        // A busy team's current-day report may grow faster than we can page.
+        // Try the same day once it closes, with a fresh bounded retry budget.
+        const defer = !retry && args.day === new Date().toISOString().slice(0, 10);
+        const retryAt = defer
+          ? Date.parse(nextDay(args.day) + "T00:01:00Z")
+          : Date.now() + 60_000 * 2 ** Math.min(restarts, 3);
         await ctx.db.patch(row._id, {
-          state: retry ? "connected" : "error",
+          state: retry || defer ? "connected" : "error",
           syncDay: args.day,
           syncPage: undefined,
           syncSeen: undefined,
           syncExpected: undefined,
           syncAmountMicros: undefined,
-          syncReportRestarts: retry ? restarts + 1 : restarts,
+          syncReportRestarts: defer ? undefined : retry ? restarts + 1 : restarts,
           syncLeaseId: undefined,
           syncLeaseUntil: undefined,
-          nextSyncAt: Date.now() + 60_000 * 2 ** Math.min(restarts, 3) + Math.floor(Math.random() * 5_000),
-          lastError: retry ? "CURSOR_REPORT_CHANGED_RETRYING" : "REPORT_CHANGED_DURING_IMPORT_RECONNECT",
+          nextSyncAt: retryAt + Math.floor(Math.random() * (defer ? 300_000 : 5_000)),
+          lastError: defer ? "CURSOR_REPORT_WAITING_FOR_DAY_END"
+            : retry ? "CURSOR_REPORT_CHANGED_RETRYING" : "REPORT_CHANGED_DURING_IMPORT_RECONNECT",
         });
         return;
       }

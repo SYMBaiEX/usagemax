@@ -93,6 +93,27 @@ test("successful intermediate pages cannot renew the Cursor restart budget", asy
   expect((await read()).lastSuccessAt).toBeUndefined();
 });
 
+test("an active Cursor day that keeps growing is retried after UTC midnight", async () => {
+  const { t, read, dispatch } = await cursorFixture();
+  const id = (await read())._id;
+  await t.run(ctx => ctx.db.patch(id, {
+    syncDay: day, nextSyncAt: Date.parse(day + "T12:00:00Z"), syncReportRestarts: 3,
+  }));
+  const lease = await dispatch();
+  await t.mutation(internal.connections.finish, { ...lease, day, page: 1, error: "CURSOR_REPORT_CHANGED" });
+  const deferred = await read();
+  expect(deferred).toMatchObject({ state: "connected", syncDay: day, lastError: "CURSOR_REPORT_WAITING_FOR_DAY_END" });
+  expect(deferred.syncReportRestarts).toBeUndefined();
+  expect(deferred.nextSyncAt).toBeGreaterThanOrEqual(Date.parse("2025-01-03T00:01:00Z"));
+  expect(deferred.nextSyncAt).toBeLessThan(Date.parse("2025-01-03T00:06:00Z"));
+  expect(await t.run(ctx => ctx.db.query("financialEntries").first())).toBeNull();
+  const fresh = await dispatch();
+  await t.mutation(internal.connections.finish, {
+    ...fresh, day, page: 1, seen: 2, expected: 2, costMicros: 300, hasMore: false,
+  });
+  expect(await t.run(ctx => ctx.db.query("financialEntries").unique())).toMatchObject({ day, amountMicros: 300 });
+});
+
 test("retired import batches all devices and preserves stable, distinct labels on a reordered replay", async () => {
   const t = convexTest(schema, modules);
   const args = { handle: "large-import", secret: "test-secret", collectorToken: "a".repeat(64) };
