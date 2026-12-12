@@ -15,7 +15,9 @@ The collector groups usage by UTC day, source, provider, and model. Each sync re
 | --- | --- |
 | Reported | Spend supplied by the source or provider billing data. |
 | Estimated | A calculation from token rates for a model and provider. |
-| Unknown | The source did not establish a cost. |
+| API-equivalent | What comparable direct API usage would cost at published rates. |
+| Mixed | The total combines rows with different cost bases. |
+| Unknown | The price or its basis could not be established. |
 
 Collector estimates use ccusage's LiteLLM and models.dev pricing. A sync that parses history checks live rates and can fall back to the bundled catalog. Token totals still count when pricing is unknown. If an incomplete scan produces a lower estimate, UsageMax preserves the previously tracked cost and can still reconcile newly observed tokens. For known ambiguous bare model IDs, UsageMax uses the direct provider catalog entry and preserves the model label in your reports. Explicit provider routes and custom ccusage aliases remain available.
 
@@ -23,7 +25,15 @@ UsageMax also reviews historical collector estimates using dated public rate car
 
 Provider-reported charges keep their reported amounts. A rate correction updates the dashboard and spend summaries automatically.
 
-Current OpenAI and Anthropic Standard catalogs refresh daily. Changed catalog rates take effect on the next full UTC day. Historical estimates use rates verified for the usage date.
+## Model pricing
+
+Open [Usage history](https://usagemax.com/workspace?tab=usage#usage-history) and expand **Model pricing**. The count covers the rows loaded for your filters. A reported zero counts as priced. **Unpriced** means UsageMax lacks an amount. **Unknown basis** means an amount exists but its origin is unclear. Select **Filter history** to inspect one model and source.
+
+UsageMax checks price lists from OpenAI, Anthropic, Cognition, xAI and Google every six hours. It checks [models.dev](https://models.dev) daily for supplemental rates from other supported providers. New rates apply from the next UTC day. A model added today cannot establish last month's price.
+
+The panel shows the last successful check and any scheduled retry. After 72 hours without a successful check, UsageMax pauses new estimates from that catalog. It automatically retries eligible unpriced snapshots affected by stale rates. A current catalog can still lack the exact variant or enough detail to price a request.
+
+For Devin CLI and Local, eligible SWE usage uses [Cognition's regular list rates](https://docs.devin.ai/desktop/models), even when a promotion or subscription covers the session. Speed variants need their own rates. Devin Cloud charges appear separately in provider reports.
 
 A tracked estimate can differ from your invoice because contracts, cached input, service tiers, and subscriptions change what you pay. Keep any invoice reconciliation tied to a provider export and its billing period.
 

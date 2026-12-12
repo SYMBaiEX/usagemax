@@ -322,11 +322,42 @@ hosted throughput or spend.
 - Raw telemetry expires independently of authoritative accounting snapshots.
 - Restore projections from collector snapshots and retained non-expired request events; do not treat local CLI checkpoints as server authority.
 
+### Model catalog health
+
+Convex checks the OpenAI, Anthropic, Cognition, xAI and Google price lists at
+04:11, 10:11, 16:11 and 22:11 UTC. The 04:11 run also reads one shared
+models.dev document for the supplemental providers in
+[`officialPricingSchema.ts`](../convex/officialPricingSchema.ts). All requests
+use fixed public URLs. No customer data is sent to a pricing source.
+
+1. Run `bun run coverage:models` to check live feeds, eligible rates and
+   ccusage release metadata without writing to Convex. The **Model coverage**
+   workflow runs at 05:29 UTC daily. For a ccusage version mismatch, review
+   the changes and run `node --test packages/cli/src/parser-contract.test.js`
+   against the proposed update before releasing the collector.
+2. In the target Convex deployment, run `officialPricing:status` with `{}`.
+   Compare each provider's last check, last success, model count, effective
+   day and next retry. Changed prices apply from the next full UTC day.
+3. For `source_unavailable`, check connectivity, redirects, content type and
+   response size. For `invalid_source`, compare the published table or JSON
+   with parser fixtures and investigate a sudden drop in model count. Preserve
+   the previous catalog until the replacement passes validation.
+4. The hourly sweep at minute 41 retries failed providers up to three times
+   with increasing delays. After a fix, `refreshOfficialPricing:refresh` with
+   `{"providers":["openai"]}` refreshes just that provider. Confirm a new
+   successful check. An unchanged catalog keeps its original effective day.
+
+After 72 hours without success, UsageMax pauses new quotes from that catalog.
+At minute 51 of each hour, `pricingBackfill:retryMissing` checks up to 250
+indexed snapshots delayed by stale rates or a usage day ahead of UTC. It
+backs off between attempts and stops after six. A missing model, ambiguous
+tier or unverified token breakdown needs separate review.
+In **Workspace → Usage → History → Model pricing**, compare the loaded rows
+with catalog health. Use **Filter history** to isolate a model and source.
+
 ### Historical model pricing
 
 The server checks eligible collector snapshots against verified effective-dated rate cards during sync. The backfill applies the same rules to existing snapshot rows. It archives the original estimate in the snapshot and updates the matching cost projections in one transaction. Provider-reported charges and rows with ambiguous tiers, cache TTL, or projection attribution retain their source amounts.
-
-The official OpenAI and Anthropic Standard catalogs refresh daily at 04:11 UTC. Changed rates start on the next full UTC day and retain their source and version. The collector applies these rates to eligible direct Codex and Claude snapshots with sufficient token detail. It retains the incoming amount when a model or rate component is missing, or the applicable catalog has had three days without a successful fetch. Check both providers with `officialPricing:status`. To retry a fetch, run `refreshOfficialPricing:refresh`.
 
 Devin CLI and Local SWE costs use Cognition's published regular list rates as estimates. They apply to eligible local token snapshots, including sessions covered by subscriptions or promotions. Devin Cloud charges continue to come from provider reports.
 

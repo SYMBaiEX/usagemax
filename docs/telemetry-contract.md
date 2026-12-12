@@ -1,6 +1,6 @@
 # UsageMax telemetry contracts
 
-UsageMax has two deliberately separate ingestion paths:
+UsageMax accepts reconciled daily snapshots and individual request events.
 
 ## HTTP API policy
 
@@ -69,7 +69,7 @@ The canonical row identity is:
 
 Each partition carries a monotonically increasing revision, a stable
 `partitionId`, and a server-recomputed payload hash. Replaying the same payload
-is safe. Reusing an idempotency key for different content is rejected. A
+is safe. Reusing an idempotency key for different content is rejected.
 A parser-certified complete partition can remove rows that disappeared locally;
 without both parser certification and a complete source inventory, lower
 counters and omitted rows are kept at their last accepted values. The native
@@ -83,6 +83,13 @@ Snapshot token buckets mirror ccusage's disjoint local accounting categories:
 input, output, cache read, cache write, reasoning, and unclassified. Their exact
 sum must equal `totalTokens`. Aggregate reports do not fabricate request counts.
 Unknown pricing remains explicitly unknown and contributes no guessed cost.
+
+For recognized collector versions, UsageMax can estimate eligible snapshots
+from a provider-specific source or a qualified model ID. Direct Codex and Claude
+estimates can receive API-equivalent corrections. Reported amounts stay intact.
+The model, usage date and disjoint counters must establish the rate, including
+any context tier and cache-write duration. New prices apply from the next UTC
+day. See [catalog health and retries](operations-runbook.md#model-catalog-health).
 
 The official CLI performs a one-shot scan and exits. It does not install a
 resident filesystem watcher. A first sync, explicit `--full` sync, or inventory
@@ -114,7 +121,7 @@ Useful optional fields:
 - `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `totalTokens`
 - `costMicros`, `latencyMs`, `timeToFirstTokenMs`
 - `costBasis`: `reported`, `estimated`, or `unknown`
-- `pricingSource`, `pricingVersion`, `serviceTier`, `region`, `currency`
+- `pricingSource`, `pricingVersion`, `serviceTier`, `region`, `currency`, `modality`
 - `projectId`, `costCenter` for private allocation and future chargeback
 - `status`: `ok`, `error`, or `cancelled`
 - `state`, `task`, `traceId`, `spanId`
@@ -149,17 +156,36 @@ rather than inventing a split. Legacy ccusage aggregate events retain their
 explicit disjoint-input convention. Native events default to schema v2; the
 legacy aggregate signature or an explicit schema v1 selects the old convention.
 
-`costMicros` is only meaningful together with `costBasis`. An omitted cost is
-stored as unknown, never silently treated as free usage. A provider-returned
-zero is still `reported`; a locally calculated amount is `estimated`.
-`pricingSource` and `pricingVersion` identify the calculator or billing export;
-`serviceTier`, `region`, and `currency` preserve modifiers that can materially
-change the amount. UsageMax does not guess these fields from a model nickname.
+`costMicros` is only meaningful together with `costBasis`. A provider-returned
+zero is still `reported`. Mark a locally calculated amount `estimated`.
+`pricingSource` and `pricingVersion` identify the calculator or billing export.
 
 Only `model_request` events update token and spend accounting. `tool_call`,
 `agent_state`, and `outcome` events may feed bounded enterprise telemetry without
 changing profile totals, sessions, spend, or leaderboards. Display frames and
 animation heartbeats are not part of this API.
+
+### Automatic event estimates
+
+For a successful schema v2 `model_request` with no cost, omit `costMicros`,
+`pricingSource` and `pricingVersion`. Send the exact provider and resolved
+model ID. Supply these values only when the request meets all conditions.
+
+| Native field | OTLP attribute | Required value |
+| --- | --- | --- |
+| `modality` | `usagemax.modality` | `text` |
+| `serviceTier` | `gen_ai.request.service_tier` | `standard` |
+| `region` | `usagemax.region` | `global` |
+| `currency` | `gen_ai.usage.cost.currency` | `USD` |
+| `completeness` | Derived from usage attributes | `reported` |
+
+Include positive reported input and output counts and all applicable cache
+and reasoning subsets. A fresh rate for the usage day must match the route,
+model variant and token breakdown. Requests with a different requested model,
+unresolved cache-write pricing or contradictory totals remain unpriced.
+UsageMax records the rate source, version and `estimated` basis when it can
+calculate a quote. A missing price otherwise stays `unknown`. Replays use
+the original payload and never reprice accepted events.
 
 ### OTLP endpoint
 

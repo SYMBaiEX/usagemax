@@ -16,6 +16,12 @@ Generate a fresh one-use code in [your account](https://usagemax.com/account) an
 
 The collector can only recover history that is still readable. See [Supported coding agents](/supported-agents) for supported paths and WSL selection.
 
+## A model has tokens but no price
+
+Expand **Model pricing** in [Usage history](https://usagemax.com/workspace?tab=usage#usage-history). Load more history if needed, then choose **Filter history** for the affected model. Check the usage date, provider and exact variant. A current price list may lack the historical rate or cache details needed to estimate that row.
+
+If a check failed, look for the next retry time. Eligible snapshots affected by stale rates retry automatically. For custom collectors, check the [pricing fields](/telemetry#request-a-cost-estimate) before sending new requests. Replaying an accepted event preserves its original price.
+
 ## An upload stopped
 
 Run `usagemax sync` again. It resumes the saved upload and reuses its run identifiers. When the CLI says that a saved run expired, use `usagemax sync --restart` to rebuild the scan. For a scheduled job, check `usagemax service status` and run `usagemax service run` to test it.
