@@ -71,7 +71,10 @@ export const save = mutation({
       throw new ConvexError("START_WITH_PROPOSAL");
     const { id: requestedId, ...fields } = args;
     const id = requestedId
-      ? (await ctx.db.patch(requestedId, { ...fields, updatedAt: Date.now() }),
+      ? (await ctx.db.patch(requestedId, {
+          ...fields, baseline: fields.baseline, observedMicros: fields.observedMicros,
+          resultEvidence: fields.resultEvidence, updatedAt: Date.now(),
+        }),
         requestedId)
       : await ctx.db.insert("savingsActions", {
           workspaceId: workspace._id,

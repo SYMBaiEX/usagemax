@@ -3,32 +3,17 @@ import { internal } from "./_generated/api";
 import { internalMutation, mutation, query } from "./_generated/server";
 import type { MutationCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
-import { audit, requireWorkspaceAccess } from "./account";
-import { cleanText } from "./lib";
+import { audit, requireWorkspaceAccess, ROLE_PERMISSIONS } from "./account";
+import { cleanText, trackedCost } from "./lib";
 import { moneyBasis } from "./finance";
 import { productPolicy, validCurrency, validMoney } from "./productPolicy";
 
-export async function evaluateBudget(
-  ctx: MutationCtx,
-  budget: Doc<"budgets">,
-  now: number,
-) {
-  if (!budget.enabled) return;
-  const workspace = await ctx.db.get(budget.workspaceId);
-  if (!workspace || workspace.accessDisabledAt) return;
-  const member = await ctx.db
-    .query("workspaceMemberships")
-    .withIndex("by_userId_and_workspaceId", (q) =>
-      q.eq("userId", budget.ownerId).eq("workspaceId", budget.workspaceId),
-    )
-    .unique();
-  if (member?.status !== "active") return;
-  const month = new Date(now).toISOString().slice(0, 7);
+async function monthlyCost(ctx: MutationCtx, budget: Doc<"budgets">, month: string) {
   let observedMicros: number | undefined;
   if (budget.source === "tracked") {
     const profile = await ctx.db
       .query("profiles")
-      .withIndex("by_workspaceId", (q) => q.eq("workspaceId", workspace._id))
+      .withIndex("by_workspaceId", (q) => q.eq("workspaceId", budget.workspaceId))
       .first();
     if (profile) {
       const rows = await ctx.db
@@ -40,15 +25,19 @@ export async function evaluateBudget(
             .lte("day", `${month}-31`),
         )
         .take(31);
-      if (rows.length)
-        observedMicros = rows.reduce((sum, r) => sum + r.costMicros, 0);
+      // Preserve a reported zero. A month of unpriced tokens has no
+      // observed cost and must not appear to have its entire budget left.
+      for (const row of rows) {
+        const cost = trackedCost(row);
+        if (cost !== null) observedMicros = (observedMicros ?? 0) + cost;
+      }
     }
   } else {
     const total = await ctx.db
       .query("financialMonthly")
       .withIndex("by_workspaceId_and_month_and_currency_and_basis", (q) =>
         q
-          .eq("workspaceId", workspace._id)
+          .eq("workspaceId", budget.workspaceId)
           .eq("month", month)
           .eq("currency", budget.currency)
           .eq("basis", budget.basis),
@@ -56,6 +45,42 @@ export async function evaluateBudget(
       .unique();
     if (total?.entries) observedMicros = total.amountMicros;
   }
+  return observedMicros;
+}
+
+// The scheduler has no session. Use the last synchronized permissions for
+// delivery and independently check the current session when opening the inbox.
+async function budgetRecipient(ctx: MutationCtx, workspace: Doc<"workspaces">, budget: Doc<"budgets">) {
+  for (const userId of new Set([budget.ownerId, workspace.ownerId])) {
+    if (!userId) continue;
+    const member = await ctx.db
+      .query("workspaceMemberships")
+      .withIndex("by_userId_and_workspaceId", q => q.eq("userId", userId).eq("workspaceId", workspace._id))
+      .unique();
+    if (member?.status !== "active") continue;
+    const roles = member.roles?.length ? member.roles : [member.role];
+    const canRead = member.permissions?.includes("finance:read")
+      ?? roles.some(role => ROLE_PERMISSIONS[role]?.has("finance:read"));
+    if (canRead) return userId;
+  }
+}
+
+async function evaluateBudget(
+  ctx: MutationCtx,
+  budget: Doc<"budgets">,
+  now: number,
+  observations = new Map<string, number | undefined>(),
+) {
+  if (!budget.enabled) return;
+  const workspace = await ctx.db.get(budget.workspaceId);
+  if (!workspace || workspace.accessDisabledAt) return;
+  const month = new Date(now).toISOString().slice(0, 7);
+  // Multiple thresholds in the same workspace share a single monthly
+  // evidence read within this cron page, never across transactions.
+  const key = budget.source === "tracked" ? budget.workspaceId
+    : [budget.workspaceId, budget.currency, budget.basis].join(":");
+  if (!observations.has(key)) observations.set(key, await monthlyCost(ctx, budget, month));
+  const observedMicros = observations.get(key);
   const crossed =
     observedMicros !== undefined &&
     observedMicros >= (budget.limitMicros * budget.thresholdPercent) / 100;
@@ -70,14 +95,17 @@ export async function evaluateBudget(
         )
         .unique()
     : null;
-  const preferences = crossed && !existing
-    ? await ctx.db.query("preferences").withIndex("by_userId", q => q.eq("userId", budget.ownerId)).unique()
+  // Keep evaluating the policy even if its creator leaves. Only fall back to
+  // the workspace owner for lost access, never to bypass a user's opt-out.
+  const recipient = crossed && !existing ? await budgetRecipient(ctx, workspace, budget) : undefined;
+  const preferences = recipient
+    ? await ctx.db.query("preferences").withIndex("by_userId", q => q.eq("userId", recipient)).unique()
     : null;
-  const send = crossed && !existing && preferences?.notificationBudgets !== false;
+  const send = recipient !== undefined && preferences?.notificationBudgets !== false;
   if (send)
     await ctx.db.insert("notifications", {
       workspaceId: workspace._id,
-      userId: budget.ownerId,
+      userId: recipient,
       dedupeKey,
       kind: "budget",
       title: `${budget.name} reached ${budget.thresholdPercent}%`,
@@ -141,7 +169,11 @@ export const save = mutation({
     if (budgetId) {
       if ((await ctx.db.get(budgetId))?.workspaceId !== workspace._id)
         throw new ConvexError("BUDGET_NOT_FOUND");
-      await ctx.db.patch(budgetId, values);
+      // An edited or paused budget must never display observations taken
+      // under the previous currency, basis or cost source.
+      await ctx.db.patch(budgetId, {
+        ...values, observedMicros: undefined, lastEvaluatedMonth: undefined, evaluatedAt: undefined,
+      });
     } else {
       const limit = productPolicy(workspace.plan).budgets;
       const existing = await ctx.db
@@ -199,8 +231,10 @@ export const evaluateAll = internalMutation({
       .query("budgets")
       .withIndex("by_enabled", (q) => q.eq("enabled", true))
       .paginate({ numItems: 20, cursor: args.cursor ?? null });
+    const now = Date.now();
+    const observations = new Map<string, number | undefined>();
     for (const budget of page.page)
-      await evaluateBudget(ctx, budget, Date.now());
+      await evaluateBudget(ctx, budget, now, observations);
     if (!page.isDone)
       await ctx.scheduler.runAfter(0, internal.budgets.evaluateAll, {
         cursor: page.continueCursor,

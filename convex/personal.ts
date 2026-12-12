@@ -555,23 +555,30 @@ export const removeView = mutation({
 export const notifications = query({
   args: { paginationOpts: paginationOptsValidator },
   handler: async (ctx, args) => {
-    const { workspace, user } = await requireWorkspaceMembership(ctx);
-    return await ctx.db
+    const access = await requireWorkspaceMembership(ctx);
+    const { workspace, user, reference } = access;
+    const page = await ctx.db
       .query("notifications")
       .withIndex("by_workspaceId_and_userId_and_createdAt", (q) =>
         q.eq("workspaceId", workspace._id).eq("userId", user._id),
       )
       .order("desc")
       .paginate(args.paginationOpts);
+    // Bound reads to one indexed page even if every notice on it is hidden.
+    return hasWorkspacePermission(access, reference, "finance:read")
+      ? page
+      : { ...page, page: page.page.filter(row => row.kind !== "budget") };
   },
 });
 
 export const readNotification = mutation({
   args: { id: v.id("notifications") },
   handler: async (ctx, args) => {
-    const { workspace, user } = await requireWorkspaceMembership(ctx);
+    const access = await requireWorkspaceMembership(ctx);
+    const { workspace, user, reference } = access;
     const row = await ctx.db.get(args.id);
-    if (row?.workspaceId !== workspace._id || row.userId !== user._id)
+    if (row?.workspaceId !== workspace._id || row.userId !== user._id
+      || (row.kind === "budget" && !hasWorkspacePermission(access, reference, "finance:read")))
       throw new ConvexError("NOTIFICATION_NOT_FOUND");
     if (!row.readAt) await ctx.db.patch(row._id, { readAt: Date.now() });
   },

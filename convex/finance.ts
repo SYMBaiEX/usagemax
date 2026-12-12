@@ -134,6 +134,7 @@ export async function writeLedgerEntry(
     connectionId?: Id<"providerConnections">;
     createdBy?: Id<"users">;
   },
+  createOnly = false,
 ) {
   validateEntry(entry);
   if (
@@ -158,19 +159,28 @@ export async function writeLedgerEntry(
       existing.connectionId !== provenance.connectionId)
   )
     throw new ConvexError("ENTRY_SOURCE_CONFLICT");
-  // Provider refreshes preserve reviewed allocation and do not create audit churn.
-  if (existing && provenance.source === "provider")
+  // Preserve reviewed allocations on provider refresh and on manual replays
+  // that omit them. Clearing an assignment is an explicit allocate operation.
+  if (existing)
     entry = {
       ...entry,
-      projectId: existing.projectId,
-      teamId: existing.teamId,
+      projectId: provenance.source === "provider" ? existing.projectId : entry.projectId ?? existing.projectId,
+      teamId: provenance.source === "provider" ? existing.teamId : entry.teamId ?? existing.teamId,
+      model: entry.model ?? existing.model,
+      person: entry.person ?? existing.person,
     };
   const fields = Object.keys(ledgerInput.fields) as (keyof LedgerInput)[];
   if (existing && fields.every((field) => existing[field] === entry[field]))
     return { id: existing._id, replay: true };
+  if (existing && createOnly) throw new ConvexError("LEDGER_ID_IN_USE");
   if (existing) await updateRollups(ctx, workspaceId, existing, -1);
   await updateRollups(ctx, workspaceId, entry, 1);
-  const values = { ...entry, ...provenance, updatedAt: Date.now() };
+  // A correction may explicitly remove a previous invoice reference. Missing
+  // optional fields otherwise survive db.patch and make every replay look new.
+  const values = {
+    ...entry, ...provenance, invoiceId: entry.invoiceId,
+    updatedAt: Math.max(Date.now(), (existing?.updatedAt ?? 0) + 1),
+  };
   const id = existing
     ? (await ctx.db.patch(existing._id, values), existing._id)
     : await ctx.db.insert("financialEntries", {
@@ -191,7 +201,7 @@ export async function writeLedgerEntry(
 }
 
 export const record = mutation({
-  args: { entries: v.array(ledgerInput) },
+  args: { entries: v.array(ledgerInput), createOnly: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const { workspace, user } = await requireWorkspaceAccess(
       ctx,
@@ -201,15 +211,38 @@ export const record = mutation({
       throw new ConvexError("IMPORT_BATCH_LIMIT_50");
     let changed = 0;
     for (const row of args.entries) {
+      if (!row.externalKey.trim()) throw new ConvexError("INVALID_ENTRY");
       const result = await writeLedgerEntry(
         ctx,
         workspace._id,
         { ...row, externalKey: `manual:${row.externalKey}` },
         { source: "manual", createdBy: user._id },
+        args.createOnly,
       );
       if (!result.replay) changed++;
     }
     return { received: args.entries.length, changed };
+  },
+});
+
+export const correct = mutation({
+  args: {
+    entryId: v.id("financialEntries"),
+    expectedUpdatedAt: v.number(),
+    fields: ledgerInput.pick("provider", "account", "day", "currency", "amountMicros", "kind", "basis", "invoiceId", "note"),
+  },
+  returns: v.object({ id: v.id("financialEntries"), replay: v.boolean() }),
+  handler: async (ctx, { entryId, expectedUpdatedAt, fields }) => {
+    const { workspace, user } = await requireWorkspaceAccess(ctx, "finance:manage");
+    const existing = await ctx.db.get(entryId);
+    if (existing?.workspaceId !== workspace._id || existing.source !== "manual")
+      throw new ConvexError("MANUAL_ENTRY_NOT_FOUND");
+    if (existing.updatedAt !== expectedUpdatedAt) throw new ConvexError("LEDGER_ENTRY_CHANGED");
+    const { externalKey, projectId, teamId, person, model } = existing;
+    return writeLedgerEntry(
+      ctx, workspace._id, { ...fields, externalKey, projectId, teamId, person, model },
+      { source: "manual", createdBy: user._id },
+    );
   },
 });
 
@@ -314,7 +347,7 @@ export const allocate = mutation({
     await ctx.db.patch(row._id, {
       projectId: args.projectId,
       teamId: args.teamId,
-      updatedAt: Date.now(),
+      updatedAt: Math.max(Date.now(), row.updatedAt + 1),
     });
     await audit(
       ctx,
