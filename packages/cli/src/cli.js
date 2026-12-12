@@ -21,7 +21,7 @@ import { productAnalyticsStatus, recordProductAnalytics, setProductAnalyticsEnab
 import { cursorUsage, devinUsage, providerUsageUpload, syncProviderUsage, windsurfUsage } from "./provider-usage.js";
 import { intervalMinutes, manageService, runScheduledSync } from "./service.js";
 import { collectorCanWrite, collectorStatusView, requestCollectorStatus, requestSnapshot, requestTelemetrySmokeTest } from "./transport.js";
-import { resumeUpload, restartExpiredUpload, withConfigLock } from "./resume.js";
+import { clearUploadCursor, resumeUpload, restartExpiredUpload, withConfigLock } from "./resume.js";
 import { CCUSAGE_VERSION, ccusageEnvironment, ccusageHome, devinDatabases, discoverProviderArchives, discoverWslWindowsHomeStatus, LARGE_JSONL_WARNING_BYTES, SOURCE_INVENTORY_VERSION, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
 import { checkForUpdate, packageManagerFor, runLatest, updateCommandWillRun, updateGlobal, updateRequest } from "./updates.js";
 import { buildSnapshotUploadRequests } from "./upload.js";
@@ -66,16 +66,18 @@ function isLegacyDirectApi(config) {
 async function readConfig() {
   try {
     const parsed = JSON.parse(await readFile(configPath(), "utf8"));
-    if (!parsed || parsed.version !== 1 || !TOKEN_PATTERN.test(parsed.token || "")) return null;
-    if (!validHttpsUrl(parsed.ingestUrl, { allowLocalhost: true })) return null;
-    if (typeof parsed.deviceId !== "string" || !parsed.deviceId) return null;
+    if (!parsed || parsed.version !== 1 || !TOKEN_PATTERN.test(parsed.token || "")
+        || !validHttpsUrl(parsed.ingestUrl, { allowLocalhost: true })
+        || typeof parsed.deviceId !== "string" || !parsed.deviceId) {
+      throw new Error("Invalid collector configuration.");
+    }
     parsed.snapshots = parsed.snapshots && typeof parsed.snapshots === "object" ? parsed.snapshots : {};
     if (isLegacyDirectApi(parsed)) {
       parsed.ingestUrl = `${PUBLIC_API_ORIGIN}/v1/telemetry/llm`;
       parsed.snapshotUrl = `${PUBLIC_API_ORIGIN}/v2/usage/snapshots`;
       parsed.statusUrl = `${PUBLIC_API_ORIGIN}/v1/devices/status`;
       parsed.revokeUrl = `${PUBLIC_API_ORIGIN}/v1/devices/revoke`;
-      await writeConfig(parsed);
+      // Migrate in memory. The next successful checkpoint persists the new URLs.
     }
     parsed.snapshotUrl = validHttpsUrl(parsed.snapshotUrl, { allowLocalhost: true })
       || parsed.ingestUrl.replace(/\/v1\/telemetry\/llm$/, "/v2/usage/snapshots");
@@ -84,8 +86,9 @@ async function readConfig() {
     parsed.revokeUrl = validHttpsUrl(parsed.revokeUrl, { allowLocalhost: true })
       || parsed.ingestUrl.replace(/\/v1\/telemetry\/llm$/, "/v1/devices/revoke");
     return parsed;
-  } catch {
-    return null;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new Error("Cannot read the saved UsageMax config. Check file permissions or restore config.json from a backup. No saved link or checkpoints were changed.", { cause: error });
   }
 }
 
@@ -153,7 +156,7 @@ function help(command) {
   process.stdout.write("                                  Reconcile once; --archives performs one-time recovery\n");
   process.stdout.write("           [--quiet|--no-progress] [--check-updates|--no-update-check]  Control progress and the cached release check\n");
   process.stdout.write("           [--offline-pricing]     Use the bundled model prices without fetching pricing catalogs\n");
-  process.stdout.write("           [--json]                  Emit one JSON object per link/sync phase\n");
+  process.stdout.write("           [--json]                  Emit a single JSON result, including any initial sync\n");
   process.stdout.write("  usagemax status                  Show local link status\n");
   process.stdout.write("           --remote [--json]        Verify the stored collector credential without printing it\n");
   process.stdout.write("           [--quiet|--no-progress]  Disable interactive progress output\n");
@@ -199,7 +202,7 @@ function validateCommandArgs(command, args) {
     if (!["install", "status", "run", "uninstall"].includes(action)) throw new Error(`Unknown service action: ${action}. Run usagemax service --help.`);
     command = `service ${action}`;
     args = args.slice(1);
-    specs[command] = { flags: [], values: ["--config-dir", ...(action === "install" ? ["--every"] : [])], positional: 0 };
+    specs[command] = { flags: ["--json"], values: ["--config-dir", ...(action === "install" ? ["--every"] : [])], positional: 0 };
   }
   const spec = specs[command];
   if (!spec) return;
@@ -258,7 +261,7 @@ async function localUsageReport(config, { full = false, offlinePricing = false, 
   if (!Array.isArray(report?.daily)) throw new Error("ccusage returned an unsupported daily report.");
   try {
     const [, since, , through] = reportDateArgs(config, { full: full || config?.devinBackfillPending, now });
-    const devin = await readDevinUsage(devinDatabases({ env: sourceEnv }), { since, through });
+    const devin = await readDevinUsage(devinDatabases({ env: sourceEnv }), { since, through, includePreviousDay: !full && !config?.devinBackfillPending });
     report.daily.push(...devin.daily);
     if (devin.session.length) report.session = [...(Array.isArray(report.session) ? report.session : []), ...devin.session];
   } catch {
@@ -294,7 +297,7 @@ function formatDuration(ms) {
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return "unknown size";
-  const units = ["B", "MiB", "GiB", "TiB"];
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let value = bytes;
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) {
@@ -344,7 +347,7 @@ function warnVersion(body) {
 }
 
 async function link(args) {
-  const code = normalizeLinkCode(args[0]);
+  const code = normalizeLinkCode(args.find((arg, index) => !arg.startsWith("-") && args[index - 1] !== "--name"));
   if (!code) throw new Error("Paste the one-use UMX link code shown at usagemax.com/account.");
   const json = args.includes("--json");
   const configuredEndpoint = process.env.USAGEMAX_LINK_ENDPOINT || DEFAULT_LINK_ENDPOINT;
@@ -387,21 +390,25 @@ async function link(args) {
     snapshots: sameAccount ? previous.snapshots : {},
   };
   await writeConfig(config);
+  await clearUploadCursor(configDirectory());
   warnVersion(body);
-  if (json) {
-    process.stdout.write(`${JSON.stringify({ linked: true, version: VERSION, deviceName: savedName, profileHandle: config.profileHandle || null, profileUrl: config.profileUrl, deviceIdConfigured: true, sync: args.includes("--no-sync") ? "skipped" : "started" })}\n`);
-  } else {
-    process.stdout.write(`Linked ${savedName} to ${config.profileHandle ? `@${config.profileHandle}` : "UsageMax"}.\n`);
-  }
+  const linked = { linked: true, version: VERSION, deviceName: savedName, profileHandle: config.profileHandle || null, profileUrl: config.profileUrl, deviceIdConfigured: true };
+  if (!json) process.stdout.write(`Linked ${savedName} to ${config.profileHandle ? `@${config.profileHandle}` : "UsageMax"}.\n`);
   if (args.includes("--no-sync")) {
-    if (!json) process.stdout.write("No usage was uploaded. Run `bunx usagemax sync --full` when you are ready.\n");
+    process.stdout.write(json ? `${JSON.stringify({ ...linked, sync: "skipped" })}\n` : "No usage was uploaded. Run `usagemax sync --full` when you are ready.\n");
     return;
   }
   if (!json) process.stdout.write("Running the first one-shot sync…\n");
-  await sync(["--full", ...args.filter((arg) => arg === "--json" || arg === "--offline-pricing")], config);
+  try {
+    const result = await sync(["--full", ...args.filter((arg) => arg === "--json" || arg === "--offline-pricing")], config, { silent: json });
+    if (json) process.stdout.write(`${JSON.stringify({ ...linked, sync: "complete", result })}\n`);
+  } catch (error) {
+    if (json) process.stdout.write(`${JSON.stringify({ ...linked, sync: "failed" })}\n`);
+    throw error;
+  }
 }
 
-async function sync(args, suppliedConfig) {
+async function sync(args, suppliedConfig, options = {}) {
   const progress = createProgress({ json: args.includes("--json"), quiet: args.includes("--quiet"), noProgress: args.includes("--no-progress") });
   progress.start("Preparing local usage sync…");
   let recovery;
@@ -410,7 +417,7 @@ async function sync(args, suppliedConfig) {
     recovery = args.includes("--archives")
       ? await prepareArchiveRecovery(baseEnv)
       : { archives: 0, cleanup: async () => undefined, env: baseEnv, unsupported: 0 };
-    return await syncPrepared(args, suppliedConfig, recovery, progress);
+    return await syncPrepared(args, suppliedConfig, recovery, progress, options);
   } catch (error) {
     // Clear the transient line; the shared top-level handler prints one
     // stable error message so failures are not duplicated.
@@ -422,19 +429,21 @@ async function sync(args, suppliedConfig) {
   }
 }
 
-async function syncPrepared(args, suppliedConfig, recovery, progress = createProgress({ noProgress: true })) {
+async function syncPrepared(args, suppliedConfig, recovery, progress, { silent = false }) {
   const startedAt = Date.now();
   const timingsMs = { inventoryMs: null, parseMs: null, planningMs: null, uploadMs: null, totalMs: null };
   const withTimings = (result) => {
     timingsMs.totalMs = Date.now() - startedAt;
     return { ...result, timingsMs: { ...timingsMs }, durationMs: timingsMs.totalMs };
   };
-  const config = suppliedConfig || await readConfig();
-  if (!config) throw new Error("This computer is not linked. Open https://usagemax.com/account and create a link code.");
-  config.deviceId = await stableInstallationId(configDirectory(), config.deviceId);
+  const dryRun = args.includes("--dry-run");
+  const stored = suppliedConfig || await readConfig();
+  if (!stored && !dryRun) throw new Error("This computer is not linked. Open https://usagemax.com/account and create a link code.");
+  // A preview must never mint a persistent device identity or advance a baseline.
+  const config = stored || { deviceId: "preview", snapshots: {} };
+  if (!dryRun) config.deviceId = await stableInstallationId(configDirectory(), config.deviceId);
   const requestedFull = args.includes("--full");
   const requestedArchives = args.includes("--archives");
-  const dryRun = args.includes("--dry-run");
   const explain = args.includes("--explain");
   const json = args.includes("--json");
   const offlinePricing = args.includes("--offline-pricing") || process.env.USAGEMAX_OFFLINE_PRICING === "1";
@@ -443,6 +452,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
   if (args.includes("--restart") && !dryRun) {
     restartExpiredUpload(config);
     await writeConfig(config);
+    await clearUploadCursor(configDirectory());
   }
   if (config.pendingSync) {
     progress.update("Resuming the saved upload checkpoint…");
@@ -454,6 +464,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     }
     const uploadStarted = Date.now();
     const result = await resumeUpload(config, {
+      checkpointDirectory: configDirectory(),
       save: writeConfig,
       request: snapshotRequest,
       warn: warnVersion,
@@ -463,6 +474,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     const summary = withTimings({ ...result, cliVersion: VERSION, ccusageVersion: CCUSAGE_VERSION });
     const sent = summary.uploadMetrics?.operationsAcknowledged;
     progress.succeed(`Resumed sync · ${timingSummary(summary.timingsMs)}`);
+    if (silent) return summary;
     process.stdout.write(json ? `${JSON.stringify(summary)}\n`
       : `Resumed and completed the saved sync${Number.isFinite(sent) ? ` · ${sent} upload operation(s) acknowledged` : ""} · ${timingSummary(summary.timingsMs)}. Run sync again to scan newer local changes.\n`);
     return summary;
@@ -498,10 +510,12 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
       inventoryFiles: inventory.files,
       largeJsonlFiles: inventory.largeJsonlFiles,
       skipReason: "inventory_unchanged",
+      ...(dryRun ? { dryRun: true, linked: Boolean(stored) } : {}),
       cliVersion: VERSION,
       ccusageVersion: CCUSAGE_VERSION,
       pricingMode,
     });
+    if (silent) return result;
     if (json) process.stdout.write(`${JSON.stringify(result)}\n`);
     else {
       process.stdout.write(`Already up to date. No usage logs were parsed or uploaded · inventory ${formatDuration(timingsMs.inventoryMs)}.\n`);
@@ -561,6 +575,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     discoveredSources: inventory.sources,
     sourcesWithoutUsageRows,
     parserCoverageCertified,
+    devinReadFailed,
     parserWarningCount,
     largeJsonlFiles: inventory.largeJsonlFiles,
     range: { from: days[0] ?? null, to: days.at(-1) ?? null },
@@ -595,7 +610,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
   };
   if (explain && !json) printModelCoverage(modelCoverage);
   if (dryRun) {
-    const summary = withTimings({ ...result, dryRun: true });
+    const summary = withTimings({ ...result, dryRun: true, linked: Boolean(stored) });
     if (json) process.stdout.write(`${JSON.stringify(summary)}\n`);
     else {
       process.stdout.write(`Dry run: ${partitions.length} usage chunk(s), ${result.changedRows} changed row(s), ${sessions.length} session IDs; ${uploadPlan.requestCount} upload request(s) planned · ${timingSummary(summary.timingsMs)}. No upload.\n`);
@@ -630,6 +645,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
   const uploadStarted = Date.now();
   await writeConfig(config);
   const uploaded = await resumeUpload(config, {
+    checkpointDirectory: configDirectory(),
     save: writeConfig,
     request: snapshotRequest,
     warn: warnVersion,
@@ -638,6 +654,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
   timingsMs.uploadMs = Date.now() - uploadStarted;
   result.uploadMetrics = uploaded.uploadMetrics;
   const summary = withTimings(result);
+  if (silent) return summary;
   progress.succeed(`Sync complete · ${uploadPlan.requestCount} request(s) · ${timingSummary(summary.timingsMs)}`);
   if (json) process.stdout.write(`${JSON.stringify(summary)}\n`);
   else {
@@ -962,6 +979,11 @@ async function providerReport(provider, args) {
 
 async function update(args = []) {
   const { json, checkOnly, commandArgs, handoffArgs } = updateRequest(args);
+  const action = commandArgs[0];
+  if (action && !["link", "sync", "status", "service", "provider", "report", "summary", "token", "telemetry", "doctor", "unlink", "--version", "-v"].includes(action)) {
+    throw new Error("Unknown update option or command. Run usagemax update --help.");
+  }
+  // Never echo command arguments. They may include link codes, names or emails.
   const check = await checkForUpdate(configDirectory(), VERSION, { force: true });
   const commandWillRun = updateCommandWillRun({ latest: check.latest, checkOnly, commandArgs });
   if (!check.latest) {
@@ -970,11 +992,18 @@ async function update(args = []) {
       latest: null,
       newer: false,
       status: "unavailable",
-      ...(commandArgs.length ? { command: `usagemax ${commandArgs.join(" ")}`, commandWillRun: false } : {}),
+      ...(commandArgs.length ? { command: `usagemax ${action}`, commandWillRun: false } : {}),
     };
     process.stdout.write(json ? `${JSON.stringify(result)}\n` : `UsageMax CLI ${VERSION} · update check unavailable.\n`);
-    if (!json && commandArgs.length) process.stdout.write(`The requested command was not run because no release could be verified: \`usagemax ${commandArgs.join(" ")}\`.\n`);
+    if (!checkOnly) process.exitCode = 1;
+    if (!json && commandArgs.length) process.stdout.write(`The requested command was not run because no release could be verified: \`usagemax ${action}\`.\n`);
     return;
+  }
+  if (commandWillRun) {
+    // A release candidate can be ahead of npm. Keep its protocol and parser.
+    if (!check.newer) return main(handoffArgs, true);
+    if (!json) process.stdout.write(`Launching UsageMax ${check.latest}…\n`);
+    return runLatest(handoffArgs, { version: check.latest });
   }
   if (!check.newer) {
     const result = {
@@ -982,28 +1011,11 @@ async function update(args = []) {
       latest: check.latest,
       newer: false,
       status: "current",
-      ...(commandArgs.length ? { command: `usagemax ${commandArgs.join(" ")}`, commandWillRun } : {}),
+      ...(commandArgs.length ? { command: `usagemax ${action}`, commandWillRun } : {}),
     };
     process.stdout.write(json ? `${JSON.stringify(result)}\n` : `UsageMax CLI ${VERSION} is current.\n`);
-    if (commandWillRun) {
-      if (!json) process.stdout.write(`Launching UsageMax ${check.latest}…\n`);
-      return runLatest(handoffArgs, { version: check.latest });
-    }
-    if (!json && commandArgs.length) process.stdout.write(`Check-only: the requested command was not run: \`usagemax ${commandArgs.join(" ")}\`.\n`);
+    if (!json && commandArgs.length) process.stdout.write(`Check-only: the requested command was not run: \`usagemax ${action}\`.\n`);
     return;
-  }
-  if (handoffArgs.length) {
-    const result = {
-      version: VERSION,
-      latest: check.latest,
-      newer: true,
-      status: "available",
-      command: `usagemax ${commandArgs.join(" ")}`,
-      commandWillRun: true,
-    };
-    process.stdout.write(json ? `${JSON.stringify(result)}\n` : `UsageMax CLI ${check.latest} is available (current ${VERSION}).\n`);
-    if (!json) process.stdout.write(`Launching UsageMax ${check.latest}…\n`);
-    return runLatest(handoffArgs, { version: check.latest });
   }
   const manager = packageManagerFor({ cliPath: process.argv[1], runtime: process.versions, env: process.env });
   const installCommand = manager === "bun"
@@ -1016,11 +1028,11 @@ async function update(args = []) {
     status: "available",
     manager,
     installCommand,
-    ...(commandArgs.length ? { command: `usagemax ${commandArgs.join(" ")}`, commandWillRun: false } : {}),
+    ...(commandArgs.length ? { command: `usagemax ${action}`, commandWillRun: false } : {}),
   };
   if (checkOnly) {
     process.stdout.write(json ? `${JSON.stringify(available)}\n` : `UsageMax CLI ${check.latest} is available (current ${VERSION}). Run \`${installCommand}\`.\n`);
-    if (!json && commandArgs.length) process.stdout.write(`Check-only: the requested command was not run. After installing, run \`usagemax ${commandArgs.join(" ")}\`.\n`);
+    if (!json && commandArgs.length) process.stdout.write(`Check-only: the requested command was not run. After installing, run \`usagemax ${action}\`.\n`);
     return;
   }
   if (!json) process.stdout.write(`Updating UsageMax ${VERSION} → ${check.latest} via ${manager}…\n`);
@@ -1041,7 +1053,7 @@ async function maybeUpdate(command, args) {
   if (process.env.USAGEMAX_UPDATE_HANDOFF === "1" || process.env.USAGEMAX_DISABLE_UPDATE_CHECK === "1" || args.includes("--no-update-check")) return false;
   if (!["sync", "link", "doctor"].includes(command)) return false;
   const explicitCheck = args.includes("--check-updates");
-  if (!explicitCheck && args.includes("--json")) return false;
+  if (args.includes("--dry-run") || (!explicitCheck && args.includes("--json"))) return false;
   const check = await checkForUpdate(configDirectory(), VERSION, { force: explicitCheck });
   if (!check.newer) return false;
   if (process.env.USAGEMAX_AUTO_UPDATE === "1") {
@@ -1075,6 +1087,7 @@ async function removeLink(args = []) {
     if (!response.ok) throw new Error("UsageMax could not revoke this collector. It remains linked locally.");
   }
   await unlink(path);
+  await clearUploadCursor(configDirectory());
   if (json) {
     process.stdout.write(`${JSON.stringify({ unlinked: true, revoked, retainedInstallationIdentity: true })}\n`);
   } else {
@@ -1103,8 +1116,7 @@ async function manageProductAnalytics(action, args) {
   process.stdout.write(`UsageMax CLI product telemetry is ${state}${reason}.\n`);
 }
 
-async function main() {
-  const args = process.argv.slice(2);
+async function main(args = process.argv.slice(2), handedOff = false) {
   const command = args[0] || "sync";
   if (["--help", "-h", "help"].includes(command)) return help(args[1] === "telemetry" && args[2] ? `telemetry ${args[2]}` : args[1]);
   if (["--version", "-v"].includes(command)) return process.stdout.write(args.includes("--json") ? `${JSON.stringify({ version: VERSION, ccusageVersion: CCUSAGE_VERSION })}\n` : `${VERSION}\n`);
@@ -1115,7 +1127,7 @@ async function main() {
   if (invocationHelp) {
     const helpCommand = command === "token" && args[1] === "status" ? "token status"
       : command === "telemetry" && args[1] && !args[1].startsWith("-") ? `telemetry ${args[1]}`
-        : command === "service" ? `service ${args[1] || "status"}` : command;
+        : command === "service" && !args[1]?.startsWith("-") ? `service ${args[1] || "status"}` : command;
     return help(helpCommand);
   }
   if (command === "provider") {
@@ -1135,14 +1147,14 @@ async function main() {
   }
   validateCommandArgs(command === "token" ? "token status" : command, args.slice(command === "token" ? 2 : 1));
   if (command === "update") return update(args.slice(1));
-  if (await maybeUpdate(command, args)) return;
+  if (!handedOff && await maybeUpdate(command, args.slice(1))) return;
   if (command === "service") {
     const action = args[1] || "status";
     const directory = option(args, "--config-dir") || configDirectory();
     process.env.USAGEMAX_CONFIG_DIR = directory;
     let result;
     if (action === "run") {
-      result = await runScheduledSync(directory, () => withConfigLock(directory, () => sync(["--json"])));
+      result = await runScheduledSync(directory, () => withConfigLock(directory, () => sync(["--json"], undefined, { silent: true })));
       if (result.status === "error") process.exitCode = 1;
     } else if (action === "status") {
       result = await manageService(action, { directory, cli: fileURLToPath(import.meta.url) });

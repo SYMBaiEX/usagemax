@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { spawn } from "node:child_process";
 
 export const REGISTRY_URL = "https://registry.npmjs.org/usagemax/latest";
@@ -47,7 +47,8 @@ async function readCache(directory) {
   try {
     const value = record(JSON.parse(await readFile(cachePath(directory), "utf8")));
     if (!value || !Number.isFinite(value.checkedAt)) return null;
-    return value;
+    if (value.latest !== null && (typeof value.latest !== "string" || !/^\d+\.\d+\.\d+$/.test(value.latest))) return null;
+    return { checkedAt: value.checkedAt, latest: value.latest };
   } catch {
     return null;
   }
@@ -86,7 +87,7 @@ export async function latestVersion({ fetchImpl = fetch, timeout = UPDATE_CHECK_
  */
 export async function checkForUpdate(directory, currentVersion, { force = false, now = Date.now(), fetchImpl = fetch } = {}) {
   const cached = await readCache(directory);
-  if (!force && cached && now - cached.checkedAt < UPDATE_CHECK_TTL_MS) {
+  if (!force && cached && now >= cached.checkedAt && now - cached.checkedAt < UPDATE_CHECK_TTL_MS) {
     return { ...cached, newer: compareVersions(cached.latest, currentVersion) > 0 };
   }
   const latest = await latestVersion({ fetchImpl });
@@ -98,11 +99,21 @@ export async function checkForUpdate(directory, currentVersion, { force = false,
   return { ...result, newer: compareVersions(result.latest, currentVersion) > 0 };
 }
 
+// Windows .cmd launchers require a shell. Invoke npm's JavaScript entry point
+// directly so argv (including link names) never undergoes shell expansion.
+function npmCommand(platform, env) {
+  if (platform !== "win32") return { command: "npm", prefix: [] };
+  const script = env.npm_execpath && win32.isAbsolute(env.npm_execpath) && win32.basename(env.npm_execpath) === "npm-cli.js"
+    ? env.npm_execpath : win32.join(win32.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  return { command: process.execPath, prefix: [script] };
+}
+
 function runner({ manager, env = process.env, platform = process.platform }) {
   const override = env.USAGEMAX_PACKAGE_RUNNER?.trim();
   if (override) return { command: override, prefix: [] };
   if (manager === "bun") return { command: platform === "win32" ? "bunx.exe" : "bunx", prefix: ["--bun"] };
-  return { command: platform === "win32" ? "npm.cmd" : "npm", prefix: ["exec", "--yes"] };
+  const npm = npmCommand(platform, env);
+  return { command: npm.command, prefix: [...npm.prefix, "exec", "--yes"] };
 }
 
 /**
@@ -124,10 +135,10 @@ export function packageManagerFor({ cliPath = process.argv[1], runtime = process
 export async function updateGlobal({ latest = "latest", manager = packageManagerFor(), spawnImpl = spawn, env = process.env, quiet = false, platform = process.platform } = {}) {
   if (manager !== "bun" && manager !== "npm") throw new Error(`Unsupported package manager: ${manager}`);
   if (!/^\d+\.\d+\.\d+$/.test(String(latest)) && latest !== "latest") throw new Error("Invalid UsageMax release version.");
-  const command = manager === "bun" ? (platform === "win32" ? "bun.exe" : "bun") : (platform === "win32" ? "npm.cmd" : "npm");
+  const { command, prefix } = manager === "bun" ? { command: platform === "win32" ? "bun.exe" : "bun", prefix: [] } : npmCommand(platform, env);
   const args = manager === "bun"
     ? ["add", "--global", "--force", `usagemax@${latest}`]
-    : ["install", "--global", "--prefer-online", `usagemax@${latest}`];
+    : [...prefix, "install", "--global", "--prefer-online", `usagemax@${latest}`];
   const child = spawnImpl(command, args, {
     // Do not leave child output pipes undrained: a JSON-mode package update
     // can otherwise block once Bun/npm fills the operating-system pipe buffer.
