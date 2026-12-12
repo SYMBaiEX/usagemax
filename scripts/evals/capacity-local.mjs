@@ -60,9 +60,15 @@ export async function provisionLocal(env, plan) {
     }
     clients.set(profile, client);
   });
-  await pool(assignments, async (profile, i) => {
-    const { token } = await clients.get(profile).action("account:createCollector", { name: "loadtest-" + i });
-    collectors[i] = { token, deviceId: randomUUID(), profile };
+  // Provision credentials in order within each tenant. This avoids races
+  // against the same device quota before the concurrent upload test starts.
+  const byProfile = new Map(profiles.map(profile => [profile, []]));
+  assignments.forEach((profile, i) => byProfile.get(profile).push(i));
+  await pool(profiles, async profile => {
+    for (const i of byProfile.get(profile)) {
+      const { token } = await clients.get(profile).action("account:createCollector", { name: "loadtest-" + i });
+      collectors[i] = { token, deviceId: randomUUID(), profile };
+    }
   });
   return {
     authenticate, viewers, collectors, signupRetries, requests: () => sent,
