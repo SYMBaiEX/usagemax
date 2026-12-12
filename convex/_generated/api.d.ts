@@ -12,6 +12,7 @@ import type * as account from "../account.js";
 import type * as activity from "../activity.js";
 import type * as billing from "../billing.js";
 import type * as budgets from "../budgets.js";
+import type * as cliRelease from "../cliRelease.js";
 import type * as collectorAccess from "../collectorAccess.js";
 import type * as connections from "../connections.js";
 import type * as coverageAlerts from "../coverageAlerts.js";
@@ -75,6 +76,7 @@ declare const fullApi: ApiFromModules<{
   activity: typeof activity;
   billing: typeof billing;
   budgets: typeof budgets;
+  cliRelease: typeof cliRelease;
   collectorAccess: typeof collectorAccess;
   connections: typeof connections;
   coverageAlerts: typeof coverageAlerts;

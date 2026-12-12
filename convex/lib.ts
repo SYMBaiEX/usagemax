@@ -44,7 +44,10 @@ export function largestGaps<T extends Gap>(rows: T[]) {
 export const DAY_MS = 86_400_000;
 export const PRICING_MAX_AGE_MS = 3 * DAY_MS;
 export const MIN_EVENT_TIME = Date.UTC(2024, 0, 1);
-export const RECOMMENDED_CLI_VERSION = "0.3.16";
+// Deploy protocol support first. The registry check promotes a candidate
+// only after npm actually serves that version on the latest channel.
+export const SUPPORTED_CLI_VERSION = "0.3.16";
+export const PRIOR_CLI_VERSION = "0.3.15";
 
 export function dayFromTimestamp(value: number) {
   return new Date(value).toISOString().slice(0, 10);

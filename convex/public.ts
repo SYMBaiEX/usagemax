@@ -2,19 +2,21 @@ import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import { query } from "./_generated/server";
 import type { QueryCtx } from "./_generated/server";
-import { RECOMMENDED_CLI_VERSION } from "./lib";
+import { PRIOR_CLI_VERSION, SUPPORTED_CLI_VERSION } from "./lib";
 
 type CostBasis = "reported" | "estimated" | "api-equivalent" | "mixed" | "unknown";
 
 export const collectorCapabilities = query({
   args: {},
-  handler: async () => ({
+  handler: async (ctx) => ({
     snapshotProtocol: 2,
     snapshotChunks: true,
     maxChunkRows: 100,
     maxSessionsPerRequest: 250,
     maxPartitionsPerRequest: 20,
-    recommendedCliVersion: RECOMMENDED_CLI_VERSION,
+    supportedCliVersion: SUPPORTED_CLI_VERSION,
+    recommendedCliVersion: (await ctx.db.query("cliReleases")
+      .withIndex("by_channel", q => q.eq("channel", "latest")).unique())?.version ?? PRIOR_CLI_VERSION,
   }),
 });
 

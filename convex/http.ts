@@ -1,9 +1,9 @@
 import { boundedBody } from "../src/lib/bounded-body";
 import { httpRouter } from "convex/server";
 import { WorkOS } from "@workos-inc/node";
-import { httpAction } from "./_generated/server";
-import { internal } from "./_generated/api";
-import { MIN_EVENT_TIME, RECOMMENDED_CLI_VERSION, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
+import { httpAction, type ActionCtx } from "./_generated/server";
+import { api, internal } from "./_generated/api";
+import { MIN_EVENT_TIME, PRIOR_CLI_VERSION, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
 import { isAutomaticDeviceName } from "./device_name";
 import type { telemetryEventValidator } from "./telemetry";
 import type { SnapshotPartition } from "./snapshots";
@@ -17,6 +17,16 @@ type NormalizedEvent = typeof telemetryEventValidator.type;
 type JsonObject = Record<string, unknown>;
 const PUBLIC_SNAPSHOT_STATUS_ORIGIN = "https://usagemax.com";
 const SNAPSHOT_RUN_ID = /^[A-Za-z0-9._:-]{1,80}$/;
+
+// Send one recommendation per upload, avoiding extra queries and repeated
+// warnings for each batch. A release lookup must never strand a redeemed code.
+async function recommendedVersion(ctx: ActionCtx): Promise<string> {
+  try {
+    return (await ctx.runQuery(api.public.collectorCapabilities, {})).recommendedCliVersion;
+  } catch {
+    return PRIOR_CLI_VERSION;
+  }
+}
 
 function snapshotDay(value: unknown) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)
@@ -489,7 +499,7 @@ const linkDevice = httpAction(async (ctx, request) => {
       snapshotUrl: new URL("/v2/usage/snapshots", request.url).toString(),
       statusUrl: new URL("/v1/devices/status", request.url).toString(),
       revokeUrl: new URL("/v1/devices/revoke", request.url).toString(),
-      recommendedCliVersion: RECOMMENDED_CLI_VERSION,
+      recommendedCliVersion: await recommendedVersion(ctx),
       profileHandle: result.handle,
       deviceName: result.deviceName,
       profileUrl: `https://usagemax.com/${encodeURIComponent(result.handle)}`,
@@ -550,7 +560,7 @@ const snapshots = httpAction(async (ctx, request) => {
         coverageEndDay,
         now,
       }));
-      return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, result.replay ? 200 : 202);
+      return snapshotResponse(runId, { ok: true, recommendedCliVersion: await recommendedVersion(ctx), ...result }, result.replay ? 200 : 202);
     }
     if (operation === "sessions") {
       const rawSessions = body.sessions;
@@ -568,7 +578,7 @@ const snapshots = httpAction(async (ctx, request) => {
         };
       });
       const result = await write(() => ctx.runMutation(internal.snapshots.commitSessions, { ...auth, runId, sessions, now }));
-      return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 202);
+      return snapshotResponse(runId, { ok: true, ...result }, 202);
     }
     if (operation === "partitions") {
       const rawPartitions = array(body.partitions);
@@ -649,11 +659,11 @@ const snapshots = httpAction(async (ctx, request) => {
         replays += "replays" in result ? result.replays : Number(result.replay);
         start = end;
       }
-      return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, changedRows, correctionRows, replays }, 202);
+      return snapshotResponse(runId, { ok: true, changedRows, correctionRows, replays }, 202);
     }
     if (operation === "complete") {
       const result = await write(() => ctx.runMutation(internal.snapshots.completeRun, { ...auth, runId, now }));
-      return jsonResponse({ ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 200);
+      return jsonResponse({ ok: true, ...result }, 200);
     }
     if (operation === "fail") {
       const result = await write(() => ctx.runMutation(internal.snapshots.failRun, {
@@ -663,7 +673,7 @@ const snapshots = httpAction(async (ctx, request) => {
         failureCode: cleanText(body.failureCode, "sync_failed", 80),
         now,
       }));
-      return jsonResponse({ ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 200);
+      return jsonResponse({ ok: true, ...result }, 200);
     }
     return jsonResponse({ error: "unknown_operation" }, 400);
   } catch (error) {
@@ -996,7 +1006,7 @@ const cors = httpAction(async (_ctx, request) => {
   });
 });
 
-http.route({ path: "/health", method: "GET", handler: httpAction(async () => jsonResponse({ ok: true, service: "usagemax-ingest", storage: "convex", protocol: 2, recommendedCliVersion: RECOMMENDED_CLI_VERSION })) });
+http.route({ path: "/health", method: "GET", handler: httpAction(async (ctx) => jsonResponse({ ok: true, service: "usagemax-ingest", storage: "convex", protocol: 2, recommendedCliVersion: await recommendedVersion(ctx) })) });
 http.route({ path: "/v1/devices/link", method: "POST", handler: linkDevice });
 http.route({ path: "/v1/devices/status", method: "GET", handler: collectorStatus });
 http.route({ path: "/v1/devices/revoke", method: "POST", handler: revokeDevice });

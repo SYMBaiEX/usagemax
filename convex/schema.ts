@@ -14,6 +14,13 @@ export default defineSchema({
   ...productTables,
   ...officialPricingTables,
 
+  cliReleases: defineTable({
+    channel: v.literal("latest"),
+    version: v.string(),
+    integrity: v.string(),
+    observedAt: v.number(),
+  }).index("by_channel", ["channel"]),
+
   providerMeterFeeds: defineTable({
     workspaceId: v.id("workspaces"),
     ownerUserId: v.id("users"),
