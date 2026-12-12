@@ -1,3 +1,4 @@
+import { boundedBody } from "../src/lib/bounded-body";
 import { httpRouter } from "convex/server";
 import { WorkOS } from "@workos-inc/node";
 import { httpAction } from "./_generated/server";
@@ -130,11 +131,9 @@ const uploadProviderUsage = httpAction(async (ctx, request) => {
       ? jsonResponse({ error: "invalid_device_id" }, 400)
       : jsonResponse({ error: "unauthorized" }, 401);
   }
-  if (Number(request.headers.get("content-length")) > MAX_PROVIDER_UPLOAD_BYTES) {
-    return jsonResponse({ error: "payload_too_large" }, 413);
-  }
-  const bytes = await request.arrayBuffer();
-  if (bytes.byteLength > MAX_PROVIDER_UPLOAD_BYTES) return jsonResponse({ error: "payload_too_large" }, 413);
+  const bytes = await boundedBody(request, MAX_PROVIDER_UPLOAD_BYTES).catch(() => undefined);
+  if (bytes === null) return jsonResponse({ error: "payload_too_large" }, 413);
+  if (!bytes) return jsonResponse({ error: "invalid_provider_usage" }, 400);
   let body: unknown;
   try {
     body = JSON.parse(new TextDecoder().decode(bytes));
@@ -368,10 +367,10 @@ async function ingest(ctx: Parameters<Parameters<typeof httpAction>[0]>[0], requ
   }
   const batchId = cleanText(request.headers.get("idempotency-key"), "", 180);
   if (!batchId) return jsonResponse({ error: "idempotency_key_required" }, 400);
-  const declaredLength = Number(request.headers.get("content-length") ?? 0);
-  if (declaredLength > 1_000_000) return jsonResponse({ error: "payload_too_large" }, 413);
-  const rawBody = await request.text();
-  if (rawBody.length > 1_000_000) return jsonResponse({ error: "payload_too_large" }, 413);
+  const bytes = await boundedBody(request, 1_000_000).catch(() => undefined);
+  if (bytes === null) return jsonResponse({ error: "payload_too_large" }, 413);
+  if (!bytes) return jsonResponse({ error: "invalid_request" }, 400);
+  const rawBody = new TextDecoder().decode(bytes);
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawBody);
@@ -416,10 +415,10 @@ const linkDevice = httpAction(async (ctx, request) => {
   if (!request.headers.get("content-type")?.toLowerCase().includes("application/json")) {
     return jsonResponse({ error: "content_type_must_be_application_json" }, 415);
   }
-  const declaredLength = Number(request.headers.get("content-length") ?? 0);
-  if (declaredLength > 16_384) return jsonResponse({ error: "payload_too_large" }, 413);
-  const rawBody = await request.text();
-  if (rawBody.length > 16_384) return jsonResponse({ error: "payload_too_large" }, 413);
+  const bytes = await boundedBody(request, 16_384).catch(() => undefined);
+  if (bytes === null) return jsonResponse({ error: "payload_too_large" }, 413);
+  if (!bytes) return jsonResponse({ error: "invalid_request" }, 400);
+  const rawBody = new TextDecoder().decode(bytes);
   let body: JsonObject | null = null;
   try {
     body = object(JSON.parse(rawBody));
@@ -477,10 +476,10 @@ const snapshots = httpAction(async (ctx, request) => {
   if (!request.headers.get("content-type")?.toLowerCase().includes("application/json")) {
     return jsonResponse({ error: "content_type_must_be_application_json" }, 415);
   }
-  const declaredLength = Number(request.headers.get("content-length") ?? 0);
-  if (declaredLength > 2_000_000) return jsonResponse({ error: "payload_too_large" }, 413);
-  const rawBody = await request.text();
-  if (rawBody.length > 2_000_000) return jsonResponse({ error: "payload_too_large" }, 413);
+  const bytes = await boundedBody(request, 2_000_000).catch(() => undefined);
+  if (bytes === null) return jsonResponse({ error: "payload_too_large" }, 413);
+  if (!bytes) return jsonResponse({ error: "invalid_request" }, 400);
+  const rawBody = new TextDecoder().decode(bytes);
   let body: JsonObject | null;
   let auth: Awaited<ReturnType<typeof authorizationContext>>;
   try {

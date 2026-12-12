@@ -4,7 +4,13 @@ const convexUrl = process.env.NEXT_PUBLIC_CONVEX_URL;
 const convexSiteUrl = process.env.NEXT_PUBLIC_CONVEX_SITE_URL;
 const connectSources = ["'self'", convexUrl, convexSiteUrl]
   .filter((value): value is string => Boolean(value))
-  .flatMap((value) => value.startsWith("https://") ? [value, value.replace("https://", "wss://")] : [value]);
+  .flatMap((value) => {
+    if (value.startsWith("https://")) return [value, value.replace("https://", "wss://")];
+    if (/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/?$/.test(value)) {
+      return [value, value.replace("http://", "ws://")];
+    }
+    return [value];
+  });
 const contentSecurityPolicy = [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline'${process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : ""}`,
