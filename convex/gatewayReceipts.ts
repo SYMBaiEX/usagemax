@@ -106,6 +106,17 @@ export const receive = internalMutation({
       }
       results.push({ requestId, revision, status });
     }
+    if (results.some(({ status }) => status === "accepted")) {
+      // Register only the first batch after inactivity. An open project has
+      // one queue entry regardless of its request rate or number of keys.
+      const check = await ctx.db.query("gatewayAlertChecks")
+        .withIndex("by_projectId", q => q.eq("projectId", projectId)).unique();
+      if (!check) {
+        await ctx.db.insert("gatewayAlertChecks", { projectId, workspaceId, evaluatedAt: 0, truncated: false });
+      } else if (check.idle) {
+        await ctx.db.patch(check._id, { idle: undefined });
+      }
+    }
     if (results.some(({ status }) => status === "accepted" || status === "replay")) {
       await ctx.db.patch("gatewayCredentials", credential._id, { lastSuccessAt: now });
     }

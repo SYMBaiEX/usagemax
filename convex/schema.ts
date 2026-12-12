@@ -86,7 +86,10 @@ export default defineSchema({
     projectId: v.id("projects"),
     evaluatedAt: v.number(),
     truncated: v.boolean(),
-  }).index("by_projectId", ["projectId"]).index("by_workspaceId", ["workspaceId"]),
+    // Existing checks remain active until evaluated once after rollout.
+    idle: v.optional(v.literal(true)),
+  }).index("by_projectId", ["projectId"]).index("by_workspaceId", ["workspaceId"])
+    .index("by_idle", ["idle"]),
 
   cliAnalyticsReceipts: defineTable({
     day: v.string(),

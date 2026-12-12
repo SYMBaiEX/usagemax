@@ -601,8 +601,15 @@ export const saveProject = mutation({
       archivedAt: args.archived ? Date.now() : undefined,
     };
     let id = args.projectId;
-    if (id) await ctx.db.patch(id, values);
-    else {
+    if (id) {
+      await ctx.db.patch(id, values);
+      if ((existing?.archivedAt !== undefined) !== args.archived) {
+        const projectId = id;
+        const check = await ctx.db.query("gatewayAlertChecks")
+          .withIndex("by_projectId", q => q.eq("projectId", projectId)).unique();
+        if (check) await ctx.db.patch(check._id, { idle: args.archived ? true : undefined });
+      }
+    } else {
       const limit = productPolicy(workspace.plan).projects;
       const rows = await ctx.db
         .query("projects")

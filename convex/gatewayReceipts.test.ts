@@ -83,6 +83,31 @@ describe("private gateway receipts", () => {
     });
   }
 
+  test("the alert queue skips idle projects, coalesces batches and wakes on a revision", async () => {
+    const one = await tenant("queue");
+    await tenant("no-receipts");
+    const schedule = async () => {
+      await t.mutation(internal.gatewayOperations.scheduleAlerts, { cursor: null });
+      const queued = await t.run(ctx => ctx.db.system.query("_scheduled_functions").collect());
+      const count = queued.filter(job => job.name.includes("gatewayOperations:evaluateAlerts") && job.state.kind === "pending").length;
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      return count;
+    };
+    expect(await schedule()).toBe(0);
+    await write(one.ingest.token, [receipt]);
+    await write(one.ingest.token, [{ ...receipt, requestId: "second" }]);
+    const before = await one.session.query(api.gatewayOperations.workspaceReport, { projectId: one.projectId, from: day, through: day });
+    expect(before.alerts.evaluatedAt).toBeNull();
+    expect(await schedule()).toBe(1);
+    vi.setSystemTime(now + 3_600_001);
+    expect(await schedule()).toBe(1);
+    expect(await schedule()).toBe(0);
+    await write(one.ingest.token, [receipt]); // replay
+    expect(await schedule()).toBe(0);
+    await write(one.ingest.token, [{ ...receipt, revision: 2 }]);
+    expect(await schedule()).toBe(1);
+  });
+
   test("validates each receipt in order without storing receipts or recording a successful upload", async () => {
     const owner = await tenant("validation");
     const mixed = await validate(owner.ingest.token, JSON.stringify({
