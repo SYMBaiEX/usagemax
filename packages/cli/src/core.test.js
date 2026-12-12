@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { batchId, buildDeltaPlan, buildSessionPlan, buildSnapshotPlan, normalizeLinkCode, scanPolicy, sourceSummary, validHttpsUrl } from "./core.js";
+import { batchId, buildDeltaPlan, buildSessionPlan, buildSnapshotPlan, localModelCoverage, normalizeLinkCode, scanPolicy, sourceSummary, validHttpsUrl } from "./core.js";
 
 const report = {
   daily: [{
@@ -170,6 +170,140 @@ test("classifies provider-prefixed OpenCode model IDs while preserving exact mod
   for (const [, modelName, provider] of models) {
     const event = events.find((item) => item.model === modelName);
     assert.equal(event?.provider, provider, modelName);
+  }
+});
+
+test("new provider routes retain their exact IDs, including nested model families", () => {
+  const daily = [
+    { agent: "pi", period: "2026-11-10", modelBreakdowns: [
+      { modelName: "[pi] edge-one/anthropic/claude-next#high", inputTokens: 30 },
+      { modelName: "[pi] edge-two/anthropic/claude-next#high", inputTokens: 10 },
+    ] },
+    { agent: "codex", period: "2026-11-10", modelBreakdowns: [
+      { modelName: "custom.ai/gpt-9", inputTokens: 25 },
+      { modelName: "new-vendor/unknown-v1", inputTokens: 5 },
+    ] },
+  ];
+  const result = buildSnapshotPlan({ daily }, {}, { complete: false });
+  const rows = result.partitions.flatMap(p => p.rows);
+  assert.deepEqual(rows.map(r => r.provider), ["custom.ai", "new-vendor", "edge-one", "edge-two"]);
+  assert.equal(rows[2].model, "[pi] edge-one/anthropic/claude-next#high");
+  assert.equal(result.modelCoverage.models, 4);
+  assert.equal(rows.reduce((n, row) => n + row.current.totalTokens, 0), 70);
+  assert.ok(rows.every(row => row.costBasis === "unknown"));
+});
+
+test("qualified catalog aliases map only new rows and keep existing provider checkpoints", () => {
+  const period = "2026-11-10";
+  for (const [prefix, provider] of [["moonshotai", "moonshot"], ["togetherai", "together"], ["fireworks-ai", "fireworks"]]) {
+    const modelName = prefix + "/other/model-1";
+    const fixture = { daily: [{ agent: "opencode", period, modelBreakdowns: [{ modelName, inputTokens: 20 }] }] };
+    const fresh = buildSnapshotPlan(fixture, {});
+    assert.equal(fresh.partitions[0].rows[0].provider, provider);
+    const old = { [["opencode", period, prefix, modelName].join("\u001f")]: { inputTokens: 15 } };
+    const update = buildSnapshotPlan(fixture, old, { complete: false });
+    assert.equal(update.partitions[0].rows.length, 1);
+    assert.equal(update.partitions[0].rows[0].provider, prefix);
+    assert.equal(update.partitions[0].rows[0].previous.totalTokens, 15);
+  }
+});
+
+test("a new provider classification cannot duplicate an existing collector checkpoint", () => {
+  const modelName = "gateway-next/gpt-6";
+  const daily = [{ agent: "codex", period: "2026-11-10", modelBreakdowns: [{ modelName, inputTokens: 150 }] }];
+  for (const fields of [["codex", "2026-11-10", modelName], ["codex", "2026-11-10", "openai", modelName]]) {
+    const old = { [fields.join("\u001f")]: { inputTokens: 110 } };
+    const update = buildSnapshotPlan({ daily }, old, { complete: false });
+    const [row] = update.partitions[0].rows;
+    assert.equal(update.partitions[0].rows.length, 1);
+    assert.equal(row.provider, "openai");
+    assert.equal(row.previous.totalTokens, 110);
+    assert.equal(row.current.totalTokens, 150);
+    assert.equal(Object.keys(update.nextSnapshots).length, 1);
+    assert.equal(buildSnapshotPlan({ daily }, update.nextSnapshots, { complete: false }).partitions.length, 0);
+    const nextDay = buildSnapshotPlan({ daily: [{ ...daily[0], period: "2026-11-11" }] }, update.nextSnapshots, { complete: false });
+    assert.equal(nextDay.partitions[0].rows[0].provider, "gateway-next");
+  }
+});
+
+test("local pricing gaps distinguish explicit missing rates, unclassified counts and server estimates", () => {
+  const period = "2026-11-29";
+  const model = { modelName: "new-vendor/next-model", inputTokens: 10, outputTokens: 5, totalTokens: 18, missingPricing: true };
+  const fixture = { daily: [
+    { agent: "pi", period, totalTokens: 41, modelBreakdowns: [model, model] },
+    { agent: "codex", period, modelBreakdowns: [{ ...model, missingPricing: false, cost: 0.25 }] },
+    { agent: "devin", period, modelBreakdowns: [{ modelName: "swe-3.2-fast", inputTokens: 100, cost: 0 }] },
+  ] };
+  const parsed = buildSnapshotPlan(fixture, {}, { complete: false });
+  assert.deepEqual(parsed.modelCoverage, {
+    models: 2, missingPricingModels: 1, missingPricingTokens: 36, unattributedTokens: 5, unclassifiedTokens: 14,
+  });
+  assert.deepEqual(localModelCoverage(fixture), parsed.modelCoverage);
+  assert.deepEqual(parsed.missingPricingDays, [period]);
+  assert.doesNotMatch(JSON.stringify(parsed.partitions), /missingPricing|modelCoverage/);
+  assert.doesNotMatch(JSON.stringify(parsed.modelCoverage), /new-vendor|swe-/);
+  const devin = parsed.partitions.find(p => p.source === "devin").rows[0];
+  assert.equal(devin.provider, "cognition");
+  assert.equal(devin.costBasis, "unknown");
+  const refreshed = structuredClone(fixture);
+  refreshed.daily[0].modelBreakdowns = [{ ...model, missingPricing: false, cost: 0.03 }, { ...model, missingPricing: false, cost: 0.02 }];
+  const priced = buildSnapshotPlan(refreshed, parsed.nextSnapshots, { complete: false });
+  assert.equal(priced.partitions.length, 1);
+  const row = priced.partitions[0].rows.find(r => r.model === model.modelName);
+  assert.equal(row.current.totalTokens, row.previous.totalTokens);
+  assert.equal(row.current.costMicros, 50_000);
+  assert.equal(row.costBasis, "estimated");
+  assert.equal(priced.modelCoverage.missingPricingModels, 0);
+  assert.deepEqual(priced.missingPricingDays, []);
+});
+
+test("Codex tier evidence protects a whole day and changes only the pricing version", () => {
+  const options = { complete: false, pricingVersion: "ccusage@20.1.3:bundled:direct-v1" };
+  const standard = { tier: "standard", inputTokens: 100, outputTokens: 40, cacheCreationTokens: 10, cacheReadTokens: 50 };
+  const baseline = buildSnapshotPlan(report, {}, options);
+  assert.equal(baseline.partitions[0].pricingVersion, options.pricingVersion);
+  const fixture = structuredClone(report);
+  const model = fixture.daily[0].modelBreakdowns[0];
+  model.tierBreakdowns = [standard];
+  assert.equal(buildSnapshotPlan(fixture, {}, options).partitions[0].pricingVersion, options.pricingVersion);
+  for (const tiers of [
+    ...["fast", "priority", "ultrafast", "flex", "unknown", "future-tier"].map(tier => [{ ...standard, tier }]),
+    [standard, { tier: "fast" }], [{ ...standard, inputTokens: 99 }], [], null,
+  ]) {
+    model.tierBreakdowns = tiers;
+    const update = buildSnapshotPlan(fixture, baseline.nextSnapshots, options);
+    assert.equal(update.partitions[0].pricingVersion, options.pricingVersion + ":tier-unverified");
+    assert.deepEqual(update.partitions[0].rows[0].current, baseline.partitions[0].rows[0].current);
+    assert.doesNotMatch(JSON.stringify(update.partitions), /tierBreakdowns|tierUnverified|tierEvidence/);
+    assert.equal(buildSnapshotPlan(fixture, update.nextSnapshots, options).partitions.length, 0);
+    const skipped = buildSnapshotPlan({ daily: [] }, update.nextSnapshots, options);
+    assert.deepEqual(skipped.nextSnapshots, update.nextSnapshots);
+    const omitted = buildSnapshotPlan(report, skipped.nextSnapshots, options);
+    assert.equal(omitted.partitions.length, 0);
+    assert.deepEqual(omitted.nextSnapshots, update.nextSnapshots);
+    const recovered = buildSnapshotPlan({ daily: [{ ...fixture.daily[0], modelBreakdowns: [{ ...model, tierBreakdowns: [standard] }] }] }, omitted.nextSnapshots, options);
+    assert.equal(recovered.partitions[0].pricingVersion, options.pricingVersion);
+    assert.deepEqual(recovered.nextSnapshots, baseline.nextSnapshots);
+  }
+});
+
+test("a single tier gap affects all chunks of its Codex day only", () => {
+  const modelBreakdowns = Array.from({ length: 101 }, (_, i) => ({
+    modelName: "gpt-" + i, inputTokens: 100, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
+  }));
+  modelBreakdowns[0].tierBreakdowns = [{ ...modelBreakdowns[0], tier: "standard" }];
+  const daily = [
+    { period: "2026-11-01", agent: "codex", modelBreakdowns },
+    { period: "2026-11-01", agent: "claude", modelBreakdowns: modelBreakdowns.slice(0, 2) },
+    { period: "2026-11-02", agent: "codex", modelBreakdowns: modelBreakdowns.slice(0, 1) },
+  ];
+  const { partitions } = buildSnapshotPlan({ daily }, {}, { pricingVersion: "ccusage@20.1.3" });
+  assert.equal(partitions.length, 4);
+  for (const p of partitions) {
+    const protectedDay = p.source === "codex" && p.day === "2026-11-01";
+    assert.equal(p.pricingVersion.endsWith(":tier-unverified"), protectedDay);
+    const { source, day, complete, pricingVersion, chunkIndex, chunkCount, rows } = p;
+    assert.equal(p.payloadHash, createHash("sha256").update(JSON.stringify({ source, day, complete, pricingVersion, chunkIndex, chunkCount, rows })).digest("hex"));
   }
 });
 

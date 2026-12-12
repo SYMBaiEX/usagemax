@@ -63,6 +63,6 @@
     "prepublishOnly": "npm test"
   },
   "dependencies": {
-    "ccusage": "20.1.2"
+    "ccusage": "20.1.3"
   }
 }

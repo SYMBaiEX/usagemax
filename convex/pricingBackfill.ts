@@ -4,6 +4,7 @@ import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { automaticSnapshotPrice } from "./snapshotPricing";
+import { priceLookup } from "./officialPricingLookup";
 
 const version = "2026-11-29.1";
 const pageSize = 50;
@@ -87,6 +88,8 @@ async function applyPrice(ctx: MutationCtx, snapshot: Snapshot, plan: NonNullabl
   await ctx.db.patch(snapshot._id, {
     costMicros: quote.costMicros,
     costBasis: quote.costBasis,
+    pricingRetryAt: undefined,
+    pricingRetryAttempts: undefined,
     priceCorrection: {
       originalCostMicros: snapshot.priceCorrection?.originalCostMicros ?? snapshot.costMicros,
       rateCardVersion: quote.pricingVersion,
@@ -100,6 +103,62 @@ async function applyPrice(ctx: MutationCtx, snapshot: Snapshot, plan: NonNullabl
   }
   await ctx.db.patch(plan.network._id, { totalCostMicros: plan.network.totalCostMicros + delta, updatedAt: now });
 }
+
+function safeAdjustment(plan: Awaited<ReturnType<typeof planAdjustment>>, delta: number) {
+  return plan && Number.isSafeInteger(plan.network.totalCostMicros + delta)
+    && plan.rows.every(row => Number.isSafeInteger(projectionAmount(row) + delta)) ? plan : null;
+}
+
+async function refreshProfiles(ctx: MutationCtx, profiles: Map<Id<"profiles">, Id<"profileStats">>, now: number) {
+  for (const [profileId, statsId] of profiles) {
+    await ctx.db.patch(statsId, { summaryScheduledAt: now });
+    await ctx.scheduler.runAfter(5_000, internal.snapshots.refreshSummary, { profileId, preserveSyncStatus: true });
+  }
+}
+
+// Only snapshots delayed by a stale feed or a future local calendar day
+// enter this index range. Never rescan a customer's history on refresh.
+export const retryMissing = internalMutation({
+  args: { page: v.optional(v.number()) },
+  returns: v.number(),
+  handler: async (ctx, { page = 0 }) => {
+    const now = Date.now();
+    const pending = await ctx.db.query("collectorUsageSnapshots")
+      .withIndex("by_pricingRetryAt", q => q.gt("pricingRetryAt", 0).lte("pricingRetryAt", now))
+      .take(25);
+    const lookup = priceLookup(ctx, now);
+    const profiles = new Map<Id<"profiles">, Id<"profileStats">>();
+    let updated = 0;
+    for (const snapshot of pending) {
+      let retry = false;
+      const card = await lookup(snapshot.provider, snapshot.model, snapshot.day, () => { retry = true; });
+      // A growing snapshot can contain an earlier partial estimate. Price
+      // the full counters but subtract only the amount already projected.
+      const quote = snapshot.costBasis === "unknown" && (!snapshot.costMicros || snapshot.priceCorrection)
+        ? automaticSnapshotPrice({ ...snapshot, costMicros: 0 }, card) : null;
+      if (quote) {
+        const plan = safeAdjustment(await planAdjustment(ctx, snapshot), quote.costMicros - snapshot.costMicros);
+        if (plan) {
+          await applyPrice(ctx, snapshot, plan, quote, now);
+          if (plan.stats.summaryScheduledAt === undefined) profiles.set(snapshot.profileId, plan.stats._id);
+          updated++;
+          continue;
+        }
+        // The collector may still be uploading this partition.
+        retry = true;
+      }
+      const attempts = (snapshot.pricingRetryAttempts ?? 0) + 1;
+      await ctx.db.patch(snapshot._id, retry && attempts < 6 ? {
+        pricingRetryAttempts: attempts, pricingRetryAt: now + (2 ** attempts) * 3_600_000,
+      } : { pricingRetryAt: undefined, pricingRetryAttempts: undefined });
+    }
+    await refreshProfiles(ctx, profiles, now);
+    if (pending.length === 25 && page < 9) {
+      await ctx.scheduler.runAfter(10_000, internal.pricingBackfill.retryMissing, { page: page + 1 });
+    }
+    return updated;
+  },
+});
 
 async function scan(ctx: MutationCtx, position: string | null, dryRun: boolean) {
   const page = await ctx.db.query("collectorUsageSnapshots").paginate({ cursor: position, numItems: pageSize });
@@ -121,9 +180,8 @@ async function scan(ctx: MutationCtx, position: string | null, dryRun: boolean) 
       counts.unchanged++;
       continue;
     }
-    const plan = await planAdjustment(ctx, snapshot);
-    if (!plan || !Number.isSafeInteger(plan.network.totalCostMicros + quote.costMicros - snapshot.costMicros)
-      || plan.rows.some((row) => !Number.isSafeInteger(projectionAmount(row) + quote.costMicros - snapshot.costMicros))) {
+    const plan = safeAdjustment(await planAdjustment(ctx, snapshot), quote.costMicros - snapshot.costMicros);
+    if (!plan) {
       counts.missingProjection++;
       continue;
     }
@@ -132,10 +190,7 @@ async function scan(ctx: MutationCtx, position: string | null, dryRun: boolean) 
     await applyPrice(ctx, snapshot, plan, quote, now);
     if (plan.stats.summaryScheduledAt === undefined) profiles.set(snapshot.profileId, plan.stats._id);
   }
-  for (const [profileId, statsId] of profiles) {
-    await ctx.db.patch(statsId, { summaryScheduledAt: now });
-    await ctx.scheduler.runAfter(5_000, internal.snapshots.refreshSummary, { profileId, preserveSyncStatus: true });
-  }
+  await refreshProfiles(ctx, profiles, now);
   return { ...counts, cursor: page.continueCursor, done: page.isDone };
 }
 

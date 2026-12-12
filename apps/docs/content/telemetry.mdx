@@ -11,6 +11,7 @@ Create a key under **Advanced · custom telemetry collector** in [your account](
 curl --fail-with-body https://usagemax.com/api/v1/telemetry/llm \
   -H "Authorization: Bearer ${USAGEMAX_COLLECTOR_TOKEN}" \
   -H "x-usagemax-device-id: ${USAGEMAX_DEVICE_ID}" \
+  -H 'Idempotency-Key: my-stable-batch-id' \
   -H 'Content-Type: application/json' \
   --data '{
     "events": [{
@@ -25,7 +26,24 @@ curl --fail-with-body https://usagemax.com/api/v1/telemetry/llm \
   }'
 ```
 
-Use the actual event time in ISO 8601 or Unix milliseconds. Reuse the same event key and payload when retrying a request. Changes to the payload under the same key can produce a conflict.
+Use the actual event time in ISO 8601 or Unix milliseconds. Give each batch a unique idempotency key and each request a unique event key. Reuse both keys and the same payload when retrying a batch.
+
+## Request a cost estimate
+
+If the provider reports a cost, send `costMicros` and `costBasis: "reported"`, even for zero. Otherwise you can request an estimate for a successful, standard global text request. Omit the cost and pricing source fields and add the following fields only when they describe the actual request.
+
+```json
+{
+  "schemaVersion": 2,
+  "completeness": "reported",
+  "modality": "text",
+  "serviceTier": "standard",
+  "region": "global",
+  "currency": "USD"
+}
+```
+
+Send the exact provider and model ID and positive input and output counts. Include cache reads and writes in input, reasoning in output, and report each subset separately. UsageMax needs a matching [rate for that day](/accounting#model-pricing). If it cannot establish a price, tokens still count. Replaying a request leaves its original cost unchanged.
 
 ## Set up agent and outcome tracking
 
@@ -37,6 +55,8 @@ Open [Workspace Activity](https://usagemax.com/workspace?tab=activity) to see th
 ## OpenTelemetry
 
 Send an OTLP JSON envelope containing `resourceSpans` to `POST /api/v1/traces`. Allowlist standard GenAI model and usage attributes and drop prompt and response body attributes at the source. See the [telemetry contract](https://github.com/SYMBaiEX/usagemax/blob/main/docs/telemetry-contract.md) for supported attributes and limits.
+
+For the same estimate, set `usagemax.modality` to `text`, `gen_ai.request.service_tier` to `standard`, `usagemax.region` to `global` and `gen_ai.usage.cost.currency` to `USD`. Omit both OTLP cost attributes if the provider supplied no cost.
 
 ## Snapshots and diagnosis
 

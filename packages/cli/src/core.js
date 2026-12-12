@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 
 const MAX_SAFE_COUNTER = 1_000_000_000_000;
 const MAX_SAFE_COST_MICROS = 1_000_000_000_000_000;
+const QUALIFIED_PROVIDER_ALIASES = new Map([
+  ["moonshotai", "moonshot"], ["fireworks-ai", "fireworks"], ["togetherai", "together"],
+]);
 const MODEL_PROVIDER_PREFIXES = new Map([
   ["openrouter", "openrouter"], ["openai", "openai"], ["anthropic", "anthropic"], ["opencode", "opencode"],
   ["azure", "azure-openai"], ["azure-openai", "azure-openai"], ["aws", "aws-bedrock"], ["bedrock", "aws-bedrock"],
@@ -33,15 +36,19 @@ function text(value, fallback, maximum = 120) {
   return clean || fallback;
 }
 
-function providerFor(model, source) {
+function providerFor(model, source, legacy = false) {
   const displayName = model.toLowerCase().replace(/^\[[^\]]+\]\s*/, "");
   const name = displayName.replace(/^api[-_:]/, "").split("#", 1)[0];
   const parts = name.split("/").filter(Boolean);
   const prefixProvider = MODEL_PROVIDER_PREFIXES.get(parts[0]);
   if (prefixProvider) return prefixProvider;
+  if (!legacy && parts.length > 1 && QUALIFIED_PROVIDER_ALIASES.has(parts[0])) return QUALIFIED_PROVIDER_ALIASES.get(parts[0]);
   // OpenCode IDs are provider/model references. Preserve custom providers too,
   // so newly added catalog entries do not get collapsed into "opencode".
   if (source === "opencode" && parts.length > 1) return parts[0];
+  // Other adapters can also emit qualified IDs. The route takes precedence
+  // over the model family, e.g. a new gateway serving a Claude model.
+  if (!legacy && /^[a-z0-9][a-z0-9._-]{0,59}\/[^/]/.test(name)) return parts[0];
   const modelId = parts.at(-1) || name;
   if (source === "devin" && /^swe-\d/.test(modelId)) return "cognition";
   if (modelId.includes("claude")) return "anthropic";
@@ -108,19 +115,31 @@ function snapshotKey(source, period, provider, model) {
 function readSnapshotKey(key) {
   const parts = String(key).split("\u001f");
   if (parts.length === 4) return { source: parts[0], period: parts[1], provider: parts[2], model: parts[3] };
-  if (parts.length === 3) return { source: parts[0], period: parts[1], provider: providerFor(parts[2], parts[0]), model: parts[2] };
+  if (parts.length === 3) return { source: parts[0], period: parts[1], provider: providerFor(parts[2], parts[0], true), model: parts[2] };
   return null;
 }
 
-function normalizedSnapshotRows(report) {
+function normalizedSnapshotRows(report, priorRows) {
   const rows = new Map();
   for (const row of currentRows(report)) {
-    const provider = providerFor(row.model, row.source);
-    const key = snapshotKey(row.source, row.period, provider, row.model);
+    let provider = providerFor(row.model, row.source);
+    let key = snapshotKey(row.source, row.period, provider, row.model);
+    // Incomplete scans cannot retire a previous identity. Keep the previous
+    // provider for this exact source/day/label to avoid adding its tokens twice.
+    if (priorRows && row.model.includes("/") && !priorRows.has(key)) {
+      const oldProvider = providerFor(row.model, row.source, true);
+      const oldKey = snapshotKey(row.source, row.period, oldProvider, row.model);
+      if (priorRows.has(oldKey)) {
+        provider = oldProvider;
+        key = oldKey;
+      }
+    }
     const current = snapshotCounters(row.current);
     const existing = rows.get(key);
     if (existing) {
       for (const field of snapshotCounterFields) existing.current[field] += current[field];
+      existing.missingPricingTokens += row.missingPricingTokens ?? 0;
+      if (existing.tierEvidence !== row.tierEvidence) existing.tierEvidence = "unverified";
     } else {
       rows.set(key, {
         key,
@@ -128,11 +147,49 @@ function normalizedSnapshotRows(report) {
         period: row.period,
         provider,
         model: row.model,
+        tierEvidence: row.tierEvidence,
+        missingPricingTokens: row.missingPricingTokens ?? 0,
         current,
       });
     }
   }
   return rows;
+}
+
+function summarizeModels(rows) {
+  const models = new Set();
+  const gaps = new Set();
+  const days = new Set();
+  let missingPricingTokens = 0;
+  let unattributedTokens = 0;
+  let unclassifiedTokens = 0;
+  for (const row of rows.values()) {
+    const identity = row.provider + "\u001f" + row.model;
+    unclassifiedTokens += row.current.unclassifiedTokens;
+    if (["mixed", "unknown", "unattributed"].includes(row.model)) {
+      unattributedTokens += row.current.totalTokens;
+      continue;
+    }
+    models.add(identity);
+    // A zero estimate alone is not evidence that ccusage lacks a rate.
+    // Devin's local counters, for instance, are priced on the server.
+    if (row.missingPricingTokens > 0) {
+      gaps.add(identity);
+      days.add(row.period);
+      missingPricingTokens += row.missingPricingTokens;
+    }
+  }
+  return {
+    modelCoverage: {
+      models: models.size, missingPricingModels: gaps.size, missingPricingTokens,
+      unattributedTokens, unclassifiedTokens,
+    },
+    missingPricingDays: [...days].sort(),
+  };
+}
+
+export function localModelCoverage(report) {
+  return summarizeModels(normalizedSnapshotRows(report)).modelCoverage;
 }
 
 function sha256(value) {
@@ -153,6 +210,20 @@ export function validHttpsUrl(value, { allowLocalhost = false } = {}) {
     }
   } catch {}
   return null;
+}
+
+// ccusage records tier tokens separately from its model cost. Only a complete
+// standard breakdown supports applying a standard comparison to that model.
+function codexTierEvidence(model) {
+  const tiers = model.tierBreakdowns;
+  if (tiers === undefined) return undefined;
+  if (!Array.isArray(tiers) || tiers.length !== 1 || tiers[0]?.tier !== "standard") return "unverified";
+  const fields = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens"];
+  const matches = fields.every(field => Number.isSafeInteger(tiers[0][field])
+    && tiers[0][field] >= 0 && tiers[0][field] === model[field]);
+  if (!matches || (model.totalTokens !== undefined
+    && model.totalTokens !== fields.reduce((sum, field) => sum + model[field], 0))) return "unverified";
+  return "standard";
 }
 
 function currentRows(report) {
@@ -177,6 +248,8 @@ function currentRows(report) {
             cacheCreationTokens: rawAgent.cacheCreationTokens,
             cacheReadTokens: rawAgent.cacheReadTokens,
             cost: rawAgent.totalCost,
+            missingPricing: rawAgent.missingPricing,
+            tierBreakdowns: rawAgent.tierBreakdowns,
           }];
       let allocatedTokens = 0;
       let allocatedCostMicros = 0;
@@ -197,6 +270,8 @@ function currentRows(report) {
           source,
           period,
           model,
+          tierEvidence: source === "codex" ? codexTierEvidence(rawBreakdown) : undefined,
+          missingPricingTokens: rawBreakdown.missingPricing === true ? totalTokens : 0,
           current: {
             inputTokens,
             outputTokens,
@@ -273,7 +348,7 @@ export function buildDeltaPlan(report, priorSnapshots, deviceId, pricingVersion 
         cacheWriteTokens: delta.cacheWriteTokens,
         totalTokens: delta.totalTokens,
         costMicros: delta.costMicros,
-        costBasis: "estimated",
+        costBasis: delta.costMicros > 0 ? "estimated" : "unknown",
         pricingSource: "ccusage / LiteLLM",
         pricingVersion,
         status: "ok",
@@ -291,11 +366,10 @@ export function buildSnapshotPlan(report, priorSnapshots, {
   bootstrap = false,
   complete = true,
   full = false,
-  pricingVersion = "ccusage",
+  pricingVersion: basePricingVersion = "ccusage",
   revision = Date.now(),
   runId = randomPlanId(),
 } = {}) {
-  const rows = normalizedSnapshotRows(report);
   const priorRows = new Map();
   const snapshots = priorSnapshots && typeof priorSnapshots === "object" ? priorSnapshots : {};
   for (const [rawKey, rawValue] of Object.entries(snapshots)) {
@@ -306,9 +380,11 @@ export function buildSnapshotPlan(report, priorSnapshots, {
       key,
       ...identity,
       current: snapshotCounters(rawValue),
+      tierUnverified: identity.source === "codex" && rawValue?.tierUnverified === true,
     });
   }
 
+  const rows = normalizedSnapshotRows(report, priorRows);
   const currentPartitions = new Set([...rows.values()].map((row) => `${row.source}\u001f${row.period}`));
   const allKeys = new Set(rows.keys());
   for (const [key, prior] of priorRows) {
@@ -318,7 +394,9 @@ export function buildSnapshotPlan(report, priorSnapshots, {
   const grouped = new Map();
   // Carry forward history outside this scan's window. Only reconciled keys may
   // replace or remove a checkpoint, including legacy three-part identities.
-  const nextSnapshots = Object.fromEntries([...priorRows].map(([key, row]) => [key, row.current]));
+  const nextSnapshots = Object.fromEntries([...priorRows].map(([key, row]) => [
+    key, row.tierUnverified ? { ...row.current, tierUnverified: true } : row.current,
+  ]));
   const regressions = [];
   const regressionDetails = [];
   for (const key of allKeys) {
@@ -353,6 +431,7 @@ export function buildSnapshotPlan(report, priorSnapshots, {
       snapshotKey: key,
       provider: identity.provider,
       model: identity.model,
+      tierEvidence: !complete && usageRegressed && currentRow?.tierEvidence ? "unverified" : currentRow?.tierEvidence,
       previous,
       current,
       costBasis: current.costMicros > 0 ? "estimated" : "unknown",
@@ -367,7 +446,19 @@ export function buildSnapshotPlan(report, priorSnapshots, {
   const partitions = [];
   for (const [partitionKey, partitionRows] of grouped) {
     const [source, day] = partitionKey.split("\u001f");
-    const changed = partitionRows.some((row) => !sameCounters(row.previous, row.current));
+    // All chunks for the day share a pricing version. Keep this marker in
+    // the local checkpoints so tier-only changes are uploaded exactly once.
+    const wasUnverified = partitionRows.some(row => priorRows.get(row.snapshotKey)?.tierUnverified);
+    const hasTiers = partitionRows.some(row => row.tierEvidence !== undefined);
+    const unverified = source === "codex" && (hasTiers || (!complete && wasUnverified))
+      && partitionRows.some(row => row.tierEvidence !== "standard");
+    const pricingVersion = unverified ? basePricingVersion + ":tier-unverified" : basePricingVersion;
+    if (unverified) {
+      for (const { snapshotKey } of partitionRows) {
+        if (nextSnapshots[snapshotKey]) nextSnapshots[snapshotKey] = { ...nextSnapshots[snapshotKey], tierUnverified: true };
+      }
+    }
+    const changed = unverified !== wasUnverified || partitionRows.some((row) => !sameCounters(row.previous, row.current));
     if (!bootstrap && !full && !changed) continue;
     partitionRows.sort((left, right) => `${left.provider}/${left.model}`.localeCompare(`${right.provider}/${right.model}`));
     const wireRows = partitionRows.map(({ provider, model, previous, current, costBasis, contentHash, lastUsedAt }) => ({
@@ -398,7 +489,7 @@ export function buildSnapshotPlan(report, priorSnapshots, {
     }
   }
   partitions.sort((left, right) => left.day === right.day ? left.source.localeCompare(right.source) : left.day.localeCompare(right.day));
-  return { partitions, nextSnapshots, regressions, regressionDetails };
+  return { partitions, nextSnapshots, regressions, regressionDetails, ...summarizeModels(rows) };
 }
 
 function randomPlanId() {

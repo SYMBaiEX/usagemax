@@ -384,6 +384,7 @@ describe("workspace product surfaces", () => {
       expect(html).toContain('aria-label="Analytics"');
       expect(html).toContain('href="/workspace?tab=teams"');
       expect(html).not.toContain('href="/workspace?tab=usage"');
+      expect(renderToStaticMarkup(<Workspace tab="Usage" />)).not.toContain("Model pricing");
       expect(html).not.toContain('href="/workspace/gateway"');
     } finally {
       fixture.overview.capabilities["finance:read"] = access;
@@ -675,6 +676,8 @@ describe("workspace product surfaces", () => {
 
   test("shows Devin model counts, reported zero, and amounts with an unknown basis", () => {
     const markup = renderToStaticMarkup(<Workspace tab="Usage" />);
+    expect(markup).toContain("Model pricing");
+    expect(markup).toContain("8 of 9 rows with costs");
     expect(markup).toContain('<option value="devin">Devin CLI / Local</option>');
     expect(markup).toMatch(/swe-2\.1<small>Devin CLI \/ Local<\/small><\/td><td>12,345<\/td><td>—<\/td><td>Unknown<\/td>/);
     expect(markup).toMatch(/included-example<small>codex<\/small><\/td><td>67<\/td><td>\$0\.00<\/td><td>Reported<\/td>/);

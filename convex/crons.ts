@@ -1,5 +1,6 @@
 import { cronJobs } from "convex/server";
 import { internal } from "./_generated/api";
+import { primaryProviders } from "./officialPricingSchema";
 
 const crons = cronJobs();
 
@@ -16,6 +17,11 @@ crons.interval("quiet coverage notifications", { hours: 24 }, internal.coverageA
 crons.interval("evaluate gateway alerts", { minutes: 5 }, internal.gatewayOperations.scheduleAlerts, { cursor: null });
 
 crons.cron("refresh official model pricing", "11 4 * * *", internal.refreshOfficialPricing.refresh, {});
+crons.cron("refresh provider rate changes", "11 10,16,22 * * *", internal.refreshOfficialPricing.refresh, {
+  providers: [...primaryProviders],
+});
+crons.cron("retry unavailable model catalogs", "41 * * * *", internal.officialPricing.retryDue, {});
+crons.cron("recover delayed model estimates", "51 * * * *", internal.pricingBackfill.retryMissing, {});
 
 crons.interval("resume historical pricing review", { hours: 1 }, internal.pricingBackfill.resume, {});
 

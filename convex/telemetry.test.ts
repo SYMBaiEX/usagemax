@@ -4,6 +4,8 @@ import rateLimiterTest from "@convex-dev/rate-limiter/test";
 import { convexTest } from "convex-test";
 import schema from "./schema";
 import { api, internal } from "./_generated/api";
+import { DAY_MS, PRICING_MAX_AGE_MS } from "./lib";
+import { officialPricingSources } from "./officialPriceCatalog";
 
 const modules = import.meta.glob("./**/*.ts");
 const token = `umx_${"d".repeat(64)}`;
@@ -36,6 +38,21 @@ function event(overrides: Record<string, unknown> = {}) {
     costBasis: "reported" as const,
     ...overrides,
   };
+}
+
+function unpricedRequest(occurredAt: number, overrides: Record<string, unknown> = {}) {
+  return event({
+    occurredAt, schemaVersion: 2, costMicros: 0, costBasis: "unknown",
+    serviceTier: "standard", region: "global", currency: "USD", modality: "text",
+    cacheReadTokens: 40, reasoningTokens: 5, ...overrides,
+  });
+}
+
+async function observeRates(t: ReturnType<typeof convexTest>, observedAt: number) {
+  await t.mutation(internal.officialPricing.recordObservation, {
+    provider: "openai", observedAt, revision: "a".repeat(64),
+    models: [{ model: "gpt-test", standard: { input: 2, output: 10, cacheRead: 0.5 } }],
+  });
 }
 
 async function seedCollector(t: ReturnType<typeof convexTest>, now: number) {
@@ -622,6 +639,120 @@ describe("telemetry ingestion", () => {
       projectId: "agent-platform",
       costCenter: "engineering",
     });
+  });
+
+  test("estimates newly accepted standard text requests once and deduplicates the original native payload", async () => {
+    const now = Date.now();
+    await observeRates(t, now - DAY_MS);
+    const submit = async (batch: string, overrides: Record<string, unknown> = {}) => {
+      const response = await t.fetch("/v1/telemetry/llm", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + token, "content-type": "application/json", "idempotency-key": batch,
+          "x-usagemax-device-id": "01234567-89ab-4cde-8fab-0123456789ab",
+        },
+        body: JSON.stringify({ events: [unpricedRequest(now, { costMicros: undefined, costBasis: undefined, ...overrides })] }),
+      });
+      return response.json();
+    };
+    expect(await submit("initial")).toMatchObject({ accepted: 1, replay: false });
+    expect(await submit("initial")).toMatchObject({ accepted: 1, replay: true });
+    expect(await submit("retry")).toMatchObject({ accepted: 0, duplicates: 1, conflicts: 0 });
+    expect(await submit("conflict", { costMicros: 340 })).toMatchObject({ accepted: 0, duplicates: 0, conflicts: 1 });
+    const source = officialPricingSources.openai.pricingSource;
+    // 60 fresh input + 40 cached + 20 output (including 5 reasoning) = 340 micros.
+    expect(await t.run(ctx => ctx.db.query("telemetryEvents").unique())).toMatchObject({
+      inputTokens: 100, outputTokens: 20, modality: "text", costBasis: "estimated", costMicros: 340,
+      pricingSource: source, pricingVersion: expect.stringMatching(/^official-observed-v1:openai:.*:flat$/),
+    });
+    expect(await t.run(ctx => ctx.db.query("dailyUsage").unique())).toMatchObject({
+      inputTokens: 60, cacheReadTokens: 40, outputTokens: 15, reasoningTokens: 5, totalTokens: 120,
+      costMicros: 340, costBasis: "estimated",
+    });
+    expect(await t.run(ctx => ctx.db.query("profileStats").unique())).toMatchObject({
+      totalCostMicros: 340, costBasis: "estimated", costSource: source,
+    });
+  });
+
+  test("OTLP pricing requires an explicit text request and a matching speed variant", async () => {
+    const now = Date.now();
+    await t.mutation(internal.officialPricing.recordObservation, {
+      provider: "cognition", observedAt: now - DAY_MS, revision: "b".repeat(64),
+      models: [
+        { model: "swe-2.1", standard: { input: 2, output: 10, cacheRead: 0.2 } },
+        { model: "swe-2.1-ultrafast", standard: { input: 5, output: 25, cacheRead: 0.5 } },
+      ],
+    });
+    const string = (key: string, stringValue: string) => ({ key, value: { stringValue } });
+    const span = (id: string, requested: string, model: string, text = true) => ({
+      traceId: "0123456789abcdef0123456789abcdef", spanId: id.padStart(16, "0"),
+      startTimeUnixNano: now + "000000", name: "chat " + model,
+      attributes: [
+        string("gen_ai.provider.name", "cognition"), string("gen_ai.request.model", requested),
+        string("gen_ai.response.model", model), string("gen_ai.request.service_tier", "standard"),
+        string("usagemax.region", "global"), string("usagemax.currency", "USD"),
+        ...(text ? [string("usagemax.modality", "text")] : []),
+        { key: "gen_ai.usage.input_tokens", value: { intValue: 100 } },
+        { key: "gen_ai.usage.output_tokens", value: { intValue: 20 } },
+      ],
+    });
+    const spans = [
+      span("1", "swe-2.1", "swe-2.1"), span("2", "swe-2.1-ultrafast", "swe-2.1-ultrafast"),
+      span("3", "swe-2.1-ultrafast", "swe-2.1"), span("4", "swe-2.1-fast", "swe-2.1-fast"),
+      span("5", "swe-2.1", "swe-2.1", false),
+    ];
+    const response = await t.fetch("/v1/traces", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + token, "content-type": "application/json", "idempotency-key": "otel-speed",
+        "x-usagemax-device-id": "01234567-89ab-4cde-8fab-0123456789ab",
+      },
+      body: JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans }] }] }),
+    });
+    expect(response.status).toBe(202);
+    const stored = await t.run(ctx => ctx.db.query("telemetryEvents").collect());
+    expect(spans.map(span => stored.find(e => e.spanId === span.spanId)?.costMicros)).toEqual([400, 1000, 0, 0, 0]);
+  });
+
+  test("keeps provided prices, incomplete evidence, aggregates and out-of-window requests unchanged", async () => {
+    const receivedAt = Date.now();
+    await observeRates(t, receivedAt - DAY_MS);
+    const cases = [
+      { costBasis: "reported" }, { costBasis: "estimated", costMicros: 80 }, { costMicros: 25 },
+      { pricingSource: "client" }, { pricingVersion: "client-v1" }, { modality: undefined },
+      { serviceTier: "priority" }, { region: "us-east" }, { currency: "GBP" },
+      { serviceTier: undefined }, { region: undefined }, { currency: undefined },
+      { status: "error" }, { status: "cancelled" }, { eventType: "tool_call" },
+      { eventKey: "ccusage-v1:installation:row" }, { state: "synced" }, { source: "ccusage" },
+      { completeness: "estimated" }, { schemaVersion: 1 }, { cacheWriteTokens: 1 },
+      { outputTokens: 0, reasoningTokens: 0, totalTokens: 100 }, { totalTokens: 121 },
+      { cacheReadTokens: 101 }, { occurredAt: receivedAt - DAY_MS }, { model: "missing" },
+    ];
+    const events = cases.map((overrides, i) => unpricedRequest(receivedAt, { eventKey: "skip-" + i, ...overrides }));
+    await t.mutation(internal.telemetry.commitBatch, { keyHash, batchId: "skip", payloadHash: "skip", receivedAt, events });
+    const stored = await t.run(ctx => ctx.db.query("telemetryEvents").collect());
+    expect(stored).toHaveLength(events.length);
+    for (const { eventKey, costBasis, costMicros } of events) {
+      expect(stored.find(row => row.eventKey === eventKey)).toMatchObject({ costBasis, costMicros });
+    }
+  });
+
+  test("does not reprice historic events on schema upgrades or use stale rates on new requests", async () => {
+    const now = Date.now();
+    await observeRates(t, now - DAY_MS);
+    const submit = (id: string, receivedAt: number, overrides: Record<string, unknown>) =>
+      t.mutation(internal.telemetry.commitBatch, {
+        keyHash, batchId: id, payloadHash: id, receivedAt, events: [unpricedRequest(now, { eventHash: id, ...overrides })],
+      });
+    expect(await submit("old", now, { schemaVersion: 1, modality: undefined })).toMatchObject({ accepted: 1 });
+    expect(await submit("upgrade", now, {})).toMatchObject({ accepted: 0, duplicates: 1 });
+    expect(await submit("old-v2", now, { eventKey: "old-v2", modality: undefined })).toMatchObject({ accepted: 1 });
+    expect(await submit("text", now, { eventKey: "old-v2" })).toMatchObject({ accepted: 0, duplicates: 1 });
+    expect(await submit("changed", now, { eventKey: "old-v2", serviceTier: undefined })).toMatchObject({ conflicts: 1 });
+    expect(await submit("expired", now + PRICING_MAX_AGE_MS, { eventKey: "new" })).toMatchObject({ accepted: 1 });
+    const stored = await t.run(ctx => ctx.db.query("telemetryEvents").collect());
+    expect(stored).toHaveLength(3);
+    for (const row of stored) expect(row).toMatchObject({ costMicros: 0, costBasis: "unknown" });
   });
 });
 

@@ -28,6 +28,12 @@ The CLI normally sends authoritative aggregate snapshot partitions for local
 coding-agent history. Native and OTLP event batches record content-free live
 telemetry. Both paths are authenticated and bounded before persistence.
 
+Convex refreshes shared price catalogs independently of ingestion. A batch
+looks up each provider and UTC usage day once, so adding customers does not
+increase upstream requests. Dated revisions preserve the source used for an
+estimate. See [model catalog health](operations-runbook.md#model-catalog-health)
+for refresh, retry and stale-rate behavior.
+
 ## Trust and privacy boundaries
 
 - WorkOS credentials and session secrets stay server-side.
@@ -40,7 +46,7 @@ telemetry. Both paths are authenticated and bounded before persistence.
 - Ingestion excludes prompts, completions, source code, file contents, project
   paths, tool arguments/output, environment variables, and arbitrary OTLP
   attributes.
-- Costs retain their provenance (`reported`, `estimated`, `unknown`, or the
+- Costs retain their provenance (`reported`, `estimated`, `api-equivalent`, `unknown`, or the
   applicable aggregate basis). Unknown pricing is not guessed.
 
 ## Deliberate boundaries

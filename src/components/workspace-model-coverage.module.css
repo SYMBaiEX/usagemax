@@ -1,0 +1,48 @@
+.panel {
+  margin-block: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--paper);
+  color: var(--ink-soft);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+
+.panel > summary, .panel li, .panel > summary > span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+}
+.panel > summary, .panel li { justify-content: space-between; }
+.panel summary { cursor: pointer; padding-block: 10px; }
+.panel > summary { padding-inline: 12px; list-style: none; }
+.panel > summary::-webkit-details-marker { display: none; }
+.panel > summary > span:last-child { gap: 6px; font-weight: 550; }
+.panel > summary:hover { background: var(--surface-tint); }
+.panel[open] > summary svg { transform: rotate(180deg); }
+.panel strong { color: var(--ink); font-weight: 650; }
+.panel [data-issue="true"], .panel button { color: var(--orange-dark); }
+.panel :is(button, summary):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.panel button { min-height: 32px; border: 0; background: transparent; cursor: pointer; font: inherit; font-weight: 600; }
+.panel button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.details { padding-inline: 12px; }
+.details p { margin: 0; padding-block: 10px; border-top: 1px solid var(--line); }
+.panel ul { list-style: none; padding: 0; margin: 0; }
+.panel li { padding-block: 8px; border-top: 1px solid var(--line); }
+.panel li > div:first-child { flex: 1 1 160px; min-width: 0; }
+.status { display: block; }
+.group { border-top: 1px solid var(--line); }
+.group summary { font-weight: 600; color: var(--ink); }
+.group summary span { margin-inline-start: 6px; font-weight: 500; color: var(--ink-soft); }
+.group li > div:last-child { display: grid; text-align: end; }
+@container (max-width: 480px) {
+  .panel > summary > span:first-child { display: grid; gap: 0; }
+  .panel > summary > span:last-child { justify-content: space-between; flex: 1 1 100%; }
+  .panel button { min-height: 44px; }
+  .group summary span { display: block; margin-inline-start: 0; }
+  .group li > div:last-child { flex: 1 1 100%; text-align: start; }
+}

@@ -9,8 +9,8 @@ import { DAY_MS, dayFromTimestamp } from "./lib";
 import { enforceCollectorRateLimit } from "./rateLimits";
 import { assertCollectorMembership } from "./collectorAccess";
 import { ensureProfileDevice } from "./devices";
-import { automaticSnapshotPrice } from "./snapshotPricing";
-import { officialCatalogForDay, officialRateCard } from "./officialPricingLookup";
+import { automaticSnapshotPrice, usesCatalog } from "./snapshotPricing";
+import { priceLookup } from "./officialPricingLookup";
 
 const costBasisValidator = v.union(
   v.literal("reported"),
@@ -410,6 +410,7 @@ export type SnapshotPartition = typeof partitionValidator.type;
 type Partition = SnapshotPartition & { cleanupCursor?: string | null };
 type PartitionState = {
   collector: Collector;
+  lookup: ReturnType<typeof priceLookup>;
   run: Doc<"snapshotRuns">;
   deltas: ProjectionDelta[];
   deviceLabel?: string;
@@ -452,7 +453,7 @@ async function commitBatch(ctx: MutationCtx, batch: Batch, partitions: Partition
   ).unique();
   if (!savedRun || savedRun.status === "failed") throw new ConvexError("SNAPSHOT_RUN_EXPIRED");
   const run = { ...savedRun };
-  const state: PartitionState = { collector, run, deltas: [] };
+  const state: PartitionState = { collector, run, deltas: [], lookup: priceLookup(ctx, batch.now) };
   const result = { replays: 0, changedRows: 0, correctionRows: 0 };
   const fresh = new Map<string, { partition: Partition; copies: number }>();
   const receipts = await Promise.all(partitions.map(p =>
@@ -564,11 +565,6 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
       : await partitionQuery.take(101);
     if (!chunked && !cleaning && priorSnapshots.length > 100) throw new ConvexError("SNAPSHOT_CHUNKING_REQUIRED");
     if (priorSnapshots.some((row) => row.revision > args.revision)) throw new ConvexError("STALE_SNAPSHOT_REVISION");
-    const officialProvider = args.source === "codex" ? "openai" : args.source === "claude" ? "anthropic" : null;
-    const officialCatalog = officialProvider && run.baselineMode !== "adopt-current"
-      && args.rows.some((row) => row.provider === officialProvider && row.costBasis !== "reported")
-      ? await officialCatalogForDay(ctx, officialProvider, args.day, args.now)
-      : undefined;
     const changes: Array<{
       provider: string;
       model: string;
@@ -576,6 +572,8 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
       delta: Counters;
       basis: typeof costBasisValidator.type;
       priceCorrection?: Doc<"collectorUsageSnapshots">["priceCorrection"];
+      pricingVersion?: string;
+      retryPricing?: boolean;
       contentHash: string;
       lastUsedAt: number;
       prior?: (typeof priorSnapshots)[number];
@@ -591,12 +589,22 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
       let current = row.current;
       let basis = row.costBasis;
       let priceCorrection: Doc<"collectorUsageSnapshots">["priceCorrection"];
+      let unavailable = false;
+      // Older clients cannot disprove a service-tier conflict for this day.
+      const pricingVersion = prior?.pricingVersion?.endsWith(":tier-unverified") ? prior.pricingVersion : args.pricingVersion;
+      const tierConflict = pricingVersion?.endsWith(":tier-unverified");
       const unchangedUsage = Boolean(prior && counterFields.every((field) => field === "costMicros" || current[field] === prior[field]));
+      const restoresOriginal = tierConflict && unchangedUsage && basis === "estimated" && current.costMicros > 0
+        && prior?.priceCorrection?.originalCostMicros === current.costMicros;
       if (run.baselineMode !== "adopt-current" && basis !== "reported") {
-        const quote = automaticSnapshotPrice({
+        const input = {
           ...current, source: args.source, day: args.day, provider: row.provider, model: row.model,
-          pricingVersion: args.pricingVersion, costBasis: basis,
-        }, row.provider === officialProvider ? officialRateCard(officialCatalog, row.model, args.day) : undefined);
+          pricingVersion, costBasis: basis,
+        };
+        const card = usesCatalog(input)
+          ? await state.lookup(row.provider, row.model, args.day, () => { unavailable = true; })
+          : undefined;
+        const quote = automaticSnapshotPrice(input, card);
         if (quote && quote.costMicros !== current.costMicros) {
           priceCorrection = {
             originalCostMicros: unchangedUsage && prior?.priceCorrection ? prior.priceCorrection.originalCostMicros : current.costMicros,
@@ -606,17 +614,23 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
           };
           current = { ...current, costMicros: quote.costMicros };
           basis = quote.costBasis;
-        } else if (prior?.priceCorrection && unchangedUsage) {
+        } else if (prior?.priceCorrection && unchangedUsage && !restoresOriginal) {
           // An existing server correction wins over a replay of the same
           // usage counters from an older collector catalog.
           current = { ...current, costMicros: prior.costMicros };
           basis = prior.costBasis;
           priceCorrection = prior.priceCorrection;
+        } else if (prior?.priceCorrection && (unavailable || tierConflict) && current.costMicros < prior.costMicros
+          && !restoresOriginal && counterFields.every(field => field === "costMicros" || current[field] >= prior[field])) {
+          // Retain the known part of the cost while accepting new usage.
+          current = { ...current, costMicros: prior.costMicros };
+          basis = "unknown";
+          priceCorrection = prior.priceCorrection;
         }
       }
       // Incomplete scans may not remove usage. A known rate correction is
       // permitted only when the complete vector agrees with the saved row.
-      const costOnlyCorrection = priceCorrection && unchangedUsage;
+      const costOnlyCorrection = (priceCorrection && unchangedUsage) || restoresOriginal;
       if ((!args.complete || !run.parserCoverageCertified || !run.inventoryComplete || run.inventoryErrors > 0 || run.inventoryTruncated)
         && counterFields.some(field => current[field] < base[field] && (field !== "costMicros" || !costOnlyCorrection))) continue;
       changes.push({
@@ -626,6 +640,8 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
         delta: subtract(current, base),
         basis,
         priceCorrection,
+        pricingVersion,
+        retryPricing: unavailable && basis === "unknown" && row.current.costMicros === 0,
         contentHash: row.contentHash,
         lastUsedAt: row.lastUsedAt,
         prior,
@@ -662,7 +678,7 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
         if (!priorDaily && counterFields.some((field) => change.delta[field] < 0)) throw new ConvexError("PROJECTION_UNDERFLOW");
         const priorSnapshot = change.prior;
         // The whole prior daily row was unpriced if it matches this collector's snapshot.
-        const fillsMissingEstimate = change.basis === "estimated" && change.priceCorrection !== undefined
+        const fillsMissingEstimate = (change.basis === "estimated" || change.basis === "api-equivalent") && change.priceCorrection !== undefined
           && priorDaily?.costBasis === "unknown" && priorSnapshot?.costBasis === "unknown"
           && counterFields.every((field) => (priorDaily[field] ?? 0) === priorSnapshot[field]);
         const dailyUpdate = {
@@ -733,7 +749,9 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
         const snapshotValue = {
           ...change.current,
           costBasis: change.basis,
-          pricingVersion: args.pricingVersion,
+          pricingVersion: change.pricingVersion,
+          pricingRetryAt: change.retryPricing ? change.prior?.pricingRetryAt ?? args.now + 3_600_000 : undefined,
+          pricingRetryAttempts: change.retryPricing ? change.prior?.pricingRetryAttempts ?? 0 : undefined,
           priceCorrection: change.priceCorrection,
           contentHash: change.contentHash,
           revision: args.revision,

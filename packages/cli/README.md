@@ -128,17 +128,40 @@ remain available if a refresh fails. Use `usagemax sync --offline-pricing` or
 environments. The flag controls pricing lookups only. Sync still contacts
 UsageMax when uploading.
 
-UsageMax pins [ccusage v20.1.2](https://github.com/ccusage/ccusage/releases/tag/v20.1.2)
-and supports its 20 adapters: Amp, Antigravity, Claude Code, Cline, Codebuff,
+UsageMax pins [ccusage v20.1.3](https://github.com/ccusage/ccusage/releases/tag/v20.1.3)
+and supports its 20 adapters, including Amp, Antigravity, Claude Code, Cline, Codebuff,
 Codex, DeepSeek Harness, GitHub Copilot CLI, Factory Droid, Gemini CLI, Goose, Grok Build, Hermes,
 Kilo Code, Kimi CLI, OpenClaw, OpenCode, Pi, Qwen Code, and ZCode. Named
 Pi-format stores are discovered as well. UsageMax disables ccusage's own product telemetry.
+The first sync after a parser version change reconciles retained history
+from 2024-01-01. Subsequent runs return to the normal incremental schedule.
 
-The collector explicitly requests ccusage's per-model breakdown so models used
-on the same day remain individually attributed instead of collapsing into a
-generic `mixed` row. This collector update triggers one full reconciliation of
-retained history from 2024-01-01 on the next sync; subsequent runs return to the
-normal incremental schedule.
+The collector requests ccusage's per-model breakdown. Newly observed models
+can sync before a rate becomes available. Qualified IDs keep the provider
+route and original model label. Previously uploaded source/day/model rows
+keep their checkpoint identity so a classification change cannot count
+the same tokens twice.
+
+Codex can report a mix of service tiers for one day. If its recorded
+tiers include fast, flex, ultrafast, unknown, or incomplete token counts,
+UsageMax keeps ccusage's combined estimate for that Codex day. The upload
+marks the day as `tier-unverified` without sending the tier breakdown.
+For days with no recorded tiers, standard API-equivalent comparisons are
+still available. These comparisons do not measure subscription charges.
+
+When ccusage explicitly flags a missing price, the first online incremental
+scan of a new UTC day rechecks affected dates in the previous three days.
+The collector saves only the retry dates alongside its normal checkpoints.
+Older dates are checked during weekly full scans. No extra background process
+or software installation is needed.
+
+`usagemax doctor --deep --json` and the JSON result of a parsed sync include
+`modelCoverage`. It counts provider/model pairs, pairs and tokens flagged by
+ccusage as missing rates, tokens without a model and tokens without a token
+category. Use `sync --explain` to see these counts in the terminal. The counts
+use local evidence for the scanned range. The server separately estimates
+eligible snapshots such as Devin CLI usage. A missing local price does not
+imply a zero bill.
 
 The collector follows the supported provider environment overrides and bounded
 home locations. It recognizes Claude Desktop sessions, `.cc-mirror`, renamed

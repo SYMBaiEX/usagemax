@@ -620,6 +620,7 @@ export const exportPage = query({
           costBasis: event.costBasis,
           pricingSource: event.pricingSource,
           pricingVersion: event.pricingVersion,
+          modality: event.modality,
           serviceTier: event.serviceTier,
           region: event.region,
           currency: event.currency,

@@ -11,8 +11,8 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { prepareArchiveRecovery } from "./archives.js";
-import { buildSessionPlan, buildSnapshotPlan, normalizeLinkCode, reportDateArgs, scanPolicy, sourceSummary, validHttpsUrl } from "./core.js";
-import { ccusageDailyArgs } from "./ccusage.js";
+import { buildSessionPlan, buildSnapshotPlan, localModelCoverage, normalizeLinkCode, reportDateArgs, scanPolicy, sourceSummary, validHttpsUrl } from "./core.js";
+import { ccusageDailyArgs, nextPricingDays } from "./ccusage.js";
 import { readDevinUsage } from "./devin-local.js";
 import { stableInstallationId } from "./installation.js";
 import { PRICING_ROUTES_VERSION, providerPricingRoutes, restorePricingModelNames } from "./pricing-routes.js";
@@ -230,8 +230,8 @@ async function localUsageReport(config, { full = false, offlinePricing = false, 
   const args = [ccusageCliPath(), ...ccusageDailyArgs(config, { full, offlinePricing, now })];
   const sourceEnv = env || await ccusageEnvironment();
   const pricing = providerPricingRoutes(sourceEnv);
-  // Both readers use the same UTC range from the last checkpoint through today.
-  // The metadata fingerprint skips parsing entirely on unchanged same-day runs.
+  // Only ccusage needs the extra overlap for missing local rates.
+  const pricingRange = { since: option(args, "--since"), through: option(args, "--until") };
   let stdout;
   let stderr;
   try {
@@ -263,9 +263,13 @@ async function localUsageReport(config, { full = false, offlinePricing = false, 
     if (devin.session.length) report.session = [...(Array.isArray(report.session) ? report.session : []), ...devin.session];
   } catch {
     process.stderr.write("Devin history could not be read. Check the local sessions.db and use Node 22.13+, Bun, or sqlite3.\n");
-    return { report, parserWarningCount, devinReadFailed: true };
+    return { report, pricingRange, parserWarningCount, devinReadFailed: true };
   }
-  return { report, parserWarningCount, devinReadFailed: false };
+  return { report, pricingRange, parserWarningCount, devinReadFailed: false };
+}
+
+function printModelCoverage(coverage) {
+  process.stdout.write(`Found ${coverage.models} provider/model pairs. ccusage flagged missing rates for ${coverage.missingPricingModels} pairs (${coverage.missingPricingTokens} tokens). ${coverage.unattributedTokens} tokens lack a model and ${coverage.unclassifiedTokens} lack a token category. Server estimates are separate.\n`);
 }
 
 function reportDays(report) {
@@ -508,7 +512,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
   }
   progress.update(`Parsing ${full ? "retained" : "changed"} local usage history…`);
   const parseStarted = Date.now();
-  const { report, parserWarningCount, devinReadFailed } = await localUsageReport(config, { env: recovery.env, full, offlinePricing });
+  const { report, pricingRange, parserWarningCount, devinReadFailed } = await localUsageReport(config, { env: recovery.env, full, offlinePricing });
   timingsMs.parseMs = Date.now() - parseStarted;
   // ccusage v20 exposes aggregates, not proof that every discovered file was
   // parsed. Inventory success alone cannot authorize destructive corrections.
@@ -520,7 +524,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
   const runId = randomUUID();
   const revision = Date.now();
   const planningStarted = Date.now();
-  const { partitions, nextSnapshots, regressions, regressionDetails } = buildSnapshotPlan(report, config.snapshots, {
+  const { partitions, nextSnapshots, regressions, regressionDetails, modelCoverage, missingPricingDays } = buildSnapshotPlan(report, config.snapshots, {
     bootstrap,
     complete: authoritative,
     full,
@@ -546,6 +550,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     partitions: partitions.length,
     scanned: true,
     full,
+    modelCoverage,
     coverage: authoritative ? "complete" : "partial",
     coverageStatus,
     coverageReason,
@@ -588,6 +593,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
     partitionBatches: uploadPlan.partitionBatches,
     maxPartitionRequestBytes: uploadPlan.maxPartitionRequestBytes,
   };
+  if (explain && !json) printModelCoverage(modelCoverage);
   if (dryRun) {
     const summary = withTimings({ ...result, dryRun: true });
     if (json) process.stdout.write(`${JSON.stringify(summary)}\n`);
@@ -614,6 +620,7 @@ async function syncPrepared(args, suppliedConfig, recovery, progress = createPro
       lastCoverageReason: coverageReason,
       sourceInventoryVersion: SOURCE_INVENTORY_VERSION,
       devinBackfillPending: devinReadFailed,
+      missingPricingDays: nextPricingDays(config, missingPricingDays, pricingRange),
       knownSources: [...new Set([...knownSources, ...inventory.sources, ...sources])].sort(),
       sourceFingerprint: inventoryStable ? inventory.fingerprint : null,
       ...(full ? { lastFullSyncAt: syncedAt } : {}),
@@ -857,6 +864,7 @@ async function doctor(args = []) {
       progress.update("Parsing retained local usage history…");
       const { report, parserWarningCount, devinReadFailed } = await localUsageReport(config, { env, full: true, offlinePricing: true });
       result.parsedSources = sourceSummary(report);
+      result.modelCoverage = localModelCoverage(report);
       result.sessions = buildSessionPlan(report, config?.deviceId || "unlinked").length;
       const days = reportDays(report);
       result.reportedRange = { from: days[0] ?? null, to: days.at(-1) ?? null };
@@ -891,6 +899,7 @@ async function doctor(args = []) {
     if (archives.length) process.stdout.write(`Recovery: ${archives.length} compressed provider archive(s) detected; run \`bunx usagemax sync --archives\` once to reconcile them\n`);
     if (!inventory.complete) process.stdout.write(`Inventory: incomplete (${inventory.errors} read error(s)${inventory.truncated ? ", file limit reached" : ""}); no-change shortcut disabled\n`);
     if (result.parsedSources) {
+      printModelCoverage(result.modelCoverage);
       process.stdout.write(`Full-history report: ${result.parsedSources.join(", ") || "no sources with rows"}; ${result.sessions} private session identifiers; ${result.reportedRange.from || "unknown"} to ${result.reportedRange.to || "unknown"}.\n`);
       process.stdout.write(`Coverage ${result.coverageStatus}: ${result.coverageReason}\n`);
       if (result.sourcesWithoutUsageRows.length) process.stdout.write(`No usage rows for detected source(s): ${result.sourcesWithoutUsageRows.join(", ")}. This can mean no activity in the selected dates; it is not proof of a parser omission.\n`);
