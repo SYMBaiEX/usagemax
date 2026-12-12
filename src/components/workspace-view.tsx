@@ -341,7 +341,7 @@ function WorkspaceGate({ tab = "Overview", billingStatus, usageFilters }: Worksp
 export function Workspace({ tab = "Overview", billingStatus, usageFilters }: WorkspaceSelection) {
   const preferences = useQuery(api.personal.preferences, {});
   const overview = useQuery(api.workspaces.overview, {
-    section: tab === "Teams" ? "teams" : tab === "Ledger" ? "ledger" : tab === "Billing" ? "billing" : "shell",
+    section: tab === "Teams" ? "teams" : tab === "Billing" ? "billing" : "shell",
   });
   const workspaces = useQuery(api.workspaces.list, {});
   const create = useAction(api.organizationActions.create);
@@ -1676,6 +1676,55 @@ function TeamMembers({
   );
 }
 
+type LedgerRow = FunctionReturnType<typeof api.finance.entries>["page"][number];
+
+function LedgerProjectPicker({ row, close }: { row: LedgerRow; close: () => void }) {
+  const [keyPrefix, setKeyPrefix] = useState("");
+  const projects = usePaginatedQuery(api.workspaces.projects, { keyPrefix }, { initialNumItems: 40 });
+  const allocate = useMutation(api.finance.allocate);
+  const { run, busy } = useContext(Operations);
+  const assignedOutsidePage = row.projectId && !projects.results.some((project) => project._id === row.projectId);
+  return (
+    <div className={`${styles.form} ${financeStyles.projectPicker}`} role="group" aria-label="Project allocation">
+      {(keyPrefix || projects.status === "CanLoadMore" || projects.results.length > 40) && (
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          setKeyPrefix(text(new FormData(event.currentTarget), "prefix").toLowerCase());
+        }}>
+          <input
+            type="search" name="prefix" placeholder="Project key prefix" defaultValue={keyPrefix}
+            aria-label="Project key prefix" title="Filter by the beginning of a project key" pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}" maxLength={64}
+          />
+          <button type="submit">Filter</button>
+        </form>
+      )}
+      <select
+        aria-label={`Project for ${row.provider} on ${row.day}`}
+        value={row.projectId ?? ""}
+        disabled={busy || projects.status === "LoadingFirstPage"}
+        onChange={(event) => {
+          const id = event.target.value;
+          const project = projects.results.find((item) => item._id === id);
+          if (id && !project) return;
+          void run(() => allocate({ entryId: row._id, projectId: project?._id, teamId: project?.teamId }))
+            .then((saved) => { if (saved) close(); });
+        }}
+      >
+        <option value="">Unallocated</option>
+        {assignedOutsidePage && <option value={row.projectId}>{row.projectName ?? "Project unavailable"}</option>}
+        {projects.results.map((project) => (
+          <option key={project._id} value={project._id}>
+            {project.name} · {project.key}{project.archivedAt ? " (archived)" : ""}
+          </option>
+        ))}
+      </select>
+      {projects.status === "LoadingFirstPage" ? <small role="status">Loading projects…</small>
+        : !projects.results.length && <small role="status">{keyPrefix ? "No matching projects" : "No projects"}</small>}
+      <More status={projects.status} load={projects.loadMore} />
+    </div>
+  );
+}
+
 export function Ledger({ overview }: { overview: Overview }) {
   const [month, setMonth] = useState(() =>
     new Date().toISOString().slice(0, 7),
@@ -1692,7 +1741,7 @@ export function Ledger({ overview }: { overview: Overview }) {
   );
   const record = useMutation(api.finance.record);
   const remove = useMutation(api.finance.remove);
-  const allocate = useMutation(api.finance.allocate);
+  const [editing, setEditing] = useState<Id<"financialEntries"> | null>(null);
   const { run } = useContext(Operations);
   const editable = overview.capabilities["finance:manage"];
   const exportable = overview.capabilities["data:export"];
@@ -1717,7 +1766,10 @@ export function Ledger({ overview }: { overview: Overview }) {
               required
               value={month}
               onChange={(e) => {
-                if (e.target.value) setMonth(e.target.value);
+                if (e.target.value) {
+                  setEditing(null);
+                  setMonth(e.target.value);
+                }
               }}
             />
           </Field>
@@ -1759,33 +1811,20 @@ export function Ledger({ overview }: { overview: Overview }) {
               <td>{row.kind}</td>
               <td>
                 {editable ? (
-                  <select
-                    aria-label={`Project for ${row.provider} on ${row.day}`}
-                    value={row.projectId ?? ""}
-                    onChange={(e) => {
-                      const project = overview.projects.find(
-                        (p) => p._id === e.target.value,
-                      );
-                      void run(() =>
-                        allocate({
-                          entryId: row._id,
-                          projectId: project?._id,
-                          teamId: project?.teamId,
-                        }),
-                      );
-                    }}
-                  >
-                    <option value="">Unallocated</option>
-                    {overview.projects.map((p) => (
-                      <option key={p._id} value={p._id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  (overview.projects.find((p) => p._id === row.projectId)
-                    ?.name ?? "—")
-                )}
+                  <>
+                    <button
+                      type="button"
+                      aria-label={`Change project for ${row.provider} on ${row.day}, ${row.projectName ?? (row.projectId ? "project unavailable" : "unallocated")}`}
+                      aria-expanded={editing === row._id}
+                      onClick={() => setEditing(editing === row._id ? null : row._id)}
+                    >
+                      {row.projectName ?? (row.projectId ? "Project unavailable" : "Unallocated")}
+                    </button>
+                    {editing === row._id && (
+                      <LedgerProjectPicker row={row} close={() => setEditing((id) => id === row._id ? null : id)} />
+                    )}
+                  </>
+                ) : row.projectName ?? (row.projectId ? "Project unavailable" : "—")}
               </td>
               {editable && <td>
                 {row.source === "manual" && (

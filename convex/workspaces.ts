@@ -180,7 +180,7 @@ export const overview = query({
   // Older clients and the delegated workspace API still receive the complete
   // response. Most pages need only the shell and role capabilities.
   args: {
-    section: v.optional(v.union(v.literal("shell"), v.literal("teams"), v.literal("ledger"), v.literal("billing"))),
+    section: v.optional(v.union(v.literal("shell"), v.literal("teams"), v.literal("billing"))),
   },
   handler: async (ctx, { section }) => {
     const access = await requireWorkspaceMembership(ctx);
@@ -194,7 +194,7 @@ export const overview = query({
       ? await overviewTeams(ctx, workspace._id, user._id, canManage)
       : [];
     const projects =
-      (section === undefined || section === "ledger") &&
+      section === undefined &&
       (canManage || hasWorkspacePermission(access, reference, "finance:read"))
         ? await ctx.db
             .query("projects")
@@ -246,7 +246,7 @@ export const overview = query({
 });
 
 export const projects = query({
-  args: { paginationOpts: paginationOptsValidator },
+  args: { paginationOpts: paginationOptsValidator, keyPrefix: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const access = await requireWorkspaceMembership(ctx);
     if (
@@ -254,11 +254,14 @@ export const projects = query({
       !hasWorkspacePermission(access, access.reference, "finance:read")
     )
       throw new ConvexError("FORBIDDEN");
+    const prefix = args.keyPrefix?.trim().toLowerCase();
+    if (prefix && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(prefix)) throw new ConvexError("INVALID_PROJECT_KEY");
     return await ctx.db
       .query("projects")
-      .withIndex("by_workspaceId_and_key", (q) =>
-        q.eq("workspaceId", access.workspace._id),
-      )
+      .withIndex("by_workspaceId_and_key", (q) => {
+        const scoped = q.eq("workspaceId", access.workspace._id);
+        return prefix ? scoped.gte("key", prefix).lt("key", prefix + "\uffff") : scoped;
+      })
       .paginate(args.paginationOpts);
   },
 });

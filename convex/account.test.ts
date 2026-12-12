@@ -92,9 +92,9 @@ describe("WorkOS-backed accounts", () => {
     expect(all.teams).toHaveLength(1);
     expect(all.projects).toHaveLength(1);
     expect(all.billing?.stripeCustomerId).toBe("cus_test");
-    for (const section of ["shell", "teams", "ledger", "billing"] as const) {
+    for (const section of ["shell", "teams", "billing"] as const) {
       expect(await session.query(api.workspaces.overview, { section })).toEqual({
-        ...all, teams: section === "teams" ? all.teams : [], projects: section === "ledger" ? all.projects : [],
+        ...all, teams: section === "teams" ? all.teams : [], projects: [],
         billing: section === "billing" ? all.billing : null,
       });
     }

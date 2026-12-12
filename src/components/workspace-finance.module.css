@@ -72,6 +72,17 @@
   min-width: 0;
 }
 
+.projectPicker[role="group"] {
+  display: grid;
+  width: 13rem;
+  gap: 4px;
+  white-space: normal;
+}
+
+.projectPicker form {
+  display: flex;
+}
+
 .reconciliation {
   display: grid;
   gap: 10px;

@@ -319,7 +319,8 @@ vi.mock("convex/react", () => ({
                   currency: "USD",
                   kind: "usage",
                   source: "provider",
-                  projectId: "project_1",
+                  projectId: "project_201",
+                  projectName: "Assigned outside first page",
                 },
               ]
             : [];
@@ -448,6 +449,20 @@ describe("workspace product surfaces", () => {
       fixture.failedRenewal = false;
       fixture.enterprise = enterprise;
     }
+  });
+
+  test("ledger keeps existing assignments visible without rendering project pickers on every row", () => {
+    const page = renderToStaticMarkup(<Workspace tab="Ledger" />);
+    expect(page).toContain("Assigned outside first page");
+    expect(page).toContain('aria-label="Change project for anthropic on 2026-09-14, Assigned outside first page"');
+    expect(page).not.toContain('aria-label="Project key prefix"');
+    const overview = {
+      ...fixture.overview,
+      capabilities: { ...fixture.overview.capabilities, "finance:manage": false },
+    } as unknown as Parameters<typeof Ledger>[0]["overview"];
+    const readOnly = renderToStaticMarkup(<Ledger overview={overview} />);
+    expect(readOnly).toContain("Assigned outside first page");
+    expect(readOnly).not.toContain("Change project");
   });
 
   test("team management opens the active team and explains empty membership states", () => {
