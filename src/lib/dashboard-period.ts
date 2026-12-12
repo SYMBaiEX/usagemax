@@ -1,6 +1,6 @@
 import type { FunctionReturnType } from "convex/server";
 import type { api } from "../../convex/_generated/api";
-import { DASHBOARD_DETAIL_LIMIT, DASHBOARD_GROUP_LIMIT, DASHBOARD_RANK_LIMIT, DAY_MS, largestGaps } from "../../convex/lib";
+import { DASHBOARD_DETAIL_LIMIT, DAY_MS, largestGaps, rankDashboardGroups } from "../../convex/lib";
 
 type Dashboard = FunctionReturnType<typeof api.personal.dashboard>;
 type History = FunctionReturnType<typeof api.personal.dashboardHistory>;
@@ -29,13 +29,6 @@ function sumAnalysis(a: Dashboard["analysis"], b: Dashboard["analysis"]): Dashbo
   };
 }
 
-function rank<T extends Usage>(groups: Map<string, T>) {
-  return [...groups]
-    .sort(([a, left], [b, right]) => right.totalTokens - left.totalTokens || a.localeCompare(b))
-    .slice(0, groups.size <= DASHBOARD_GROUP_LIMIT ? DASHBOARD_GROUP_LIMIT : DASHBOARD_RANK_LIMIT)
-    .map(([, row]) => row);
-}
-
 // Never add two partial top-N lists. When either slice hit a group or
 // detail bound the server must rank the whole period in one transaction.
 export function combineDashboard(history: History, latest: Latest): Dashboard | null {
@@ -54,6 +47,7 @@ export function combineDashboard(history: History, latest: Latest): Dashboard | 
       model: model.model,
       provider: prior.provider === model.provider ? model.provider : null,
       activeDays: prior.activeDays + model.activeDays, partialCost: prior.partialCost || model.partialCost,
+      pricedCost: prior.pricedCost + model.pricedCost,
       ...sumUsage(prior, model),
     } : model);
   }
@@ -62,6 +56,7 @@ export function combineDashboard(history: History, latest: Latest): Dashboard | 
     sources.set(source.source, prior ? {
       source: source.source, ...sumUsage(prior, source),
       activeDays: prior.activeDays + source.activeDays, partialCost: prior.partialCost || source.partialCost,
+      pricedCost: prior.pricedCost + source.pricedCost,
     } : source);
   }
   const current = {
@@ -79,7 +74,7 @@ export function combineDashboard(history: History, latest: Latest): Dashboard | 
     current, previous: history.previous, trend: [...history.trend, ...latest.trend],
     previousTrend: history.previousTrend, previousGroups: history.previousGroups,
     previousAnalysis: history.previousAnalysis, analysis: sumAnalysis(history.analysis, latest.analysis),
-    models: rank(models), sources: rank(sources), modelCount: models.size, sourceCount: sources.size,
+    models: rankDashboardGroups(models), sources: rankDashboardGroups(sources), modelCount: models.size, sourceCount: sources.size,
     collection: latest.collection, breakdownTruncated: current.recordedRows === null,
   };
 }

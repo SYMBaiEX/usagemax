@@ -241,3 +241,54 @@
   .readout { column-gap: 12px; }
   .readout time { flex-basis: 100%; }
 }
+
+.track .previousLine {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.track .previousLine path {
+  stroke: var(--ink-soft);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 4 4;
+  stroke-width: 1.6;
+}
+
+.prior {
+  margin: 7px 0;
+  color: var(--ink-soft);
+  font-size: .75rem;
+}
+
+.prior::before {
+  display: inline-block;
+  width: 18px;
+  margin-right: 7px;
+  border-top: 2px dashed currentColor;
+  vertical-align: middle;
+  content: "";
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.footer a {
+  color: var(--orange-dark);
+  font-size: .75rem;
+  font-weight: 600;
+  padding: 5px 0;
+  text-underline-offset: 3px;
+}
+
+@media (max-width: 480px) {
+  .chart { --axis-width: 3.75rem; }
+}

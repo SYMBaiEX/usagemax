@@ -6,6 +6,23 @@ export const DASHBOARD_GROUP_LIMIT = 128;
 export const DASHBOARD_GAP_LIMIT = 4;
 export const DASHBOARD_MAX_DAYS = 90;
 
+// Split reads must keep every group until the two windows have been merged.
+// For large final rankings retain both leaderboards, since a high-priced
+// model can be outside the top eight by token volume.
+export function rankDashboardGroups<T extends { totalTokens: number; costMicros: number | null }>(
+  groups: Map<string, T>, limit = DASHBOARD_RANK_LIMIT,
+) {
+  const byTokens = [...groups].sort(([a, left], [b, right]) => right.totalTokens - left.totalTokens || a.localeCompare(b));
+  if (groups.size <= DASHBOARD_GROUP_LIMIT) return byTokens.map(([, row]) => row);
+  const leaders = new Map(byTokens.slice(0, limit));
+  if (limit === DASHBOARD_RANK_LIMIT) {
+    const bySpend = byTokens.filter(([, row]) => row.costMicros !== null)
+      .sort(([a, left], [b, right]) => (right.costMicros ?? 0) - (left.costMicros ?? 0) || a.localeCompare(b));
+    for (const [key, row] of bySpend.slice(0, limit)) leaders.set(key, row);
+  }
+  return [...leaders.values()];
+}
+
 export function unidentifiedModel(model: string) {
   return ["unknown", "mixed", "unattributed"].includes(model.toLowerCase());
 }

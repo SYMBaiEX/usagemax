@@ -139,3 +139,34 @@ test("attempted first sync alerts once after 48h, honors mute and revocation, an
   await patch({ revokedAt: now, lastSuccessAt: now - 2 * DAY_MS });
   expect(await check()).toHaveLength(2);
 });
+
+test("overview isolates personal devices, unread alerts and enabled budget previews by access", async () => {
+  const { t, owner, creator, userId, workspaceId, charge, evaluate } = await fixture();
+  await charge();
+  await evaluate();
+  const full = await creator.query(api.personal.overviewUpdates, {});
+  expect(full.budgets).toMatchObject([{ name: "Operations", observedMicros: 2_000_000 }]);
+  expect(full.notices).toMatchObject([{ kind: "budget" }]);
+  expect((await owner.query(api.personal.overviewUpdates, {})).notices).toHaveLength(0);
+  await owner.action(api.account.createCollector, { name: "Owner only" });
+  const member = t.withIdentity(identity("creator", "member"));
+  await member.mutation(api.workspaces.bootstrap, {});
+  const device = await member.action(api.account.createCollector, { name: "My computer" });
+  await t.run(async ctx => {
+    await ctx.db.patch(device.collectorId, { lastFailureAt: Date.now() });
+    for (let i = 0; i < 6; i++) await ctx.db.insert("notifications", {
+      workspaceId, userId, kind: i % 2 ? "system" : "coverage", dedupeKey: "test-" + i,
+      title: "Notice " + i, detail: "Private detail", createdAt: i, readAt: i === 5 ? 10 : undefined,
+    });
+  });
+  const limited = await member.query(api.personal.overviewUpdates, {});
+  expect(limited.budgets).toEqual([]);
+  expect(limited.devices).toEqual([{ id: device.collectorId, name: "My computer", failed: true }]);
+  expect(limited.notices.map(row => row.title)).toEqual(["Notice 4", "Notice 3", "Notice 2"]);
+  expect(JSON.stringify(limited)).not.toContain("Private detail");
+  await member.mutation(api.personal.readNotification, { id: limited.notices[0].id });
+  await t.run(ctx => ctx.db.patch(device.collectorId, { revokedAt: Date.now() }));
+  const refreshed = await member.query(api.personal.overviewUpdates, {});
+  expect(refreshed.devices).toEqual([]);
+  expect(refreshed.notices.map(row => row.title)).toEqual(["Notice 3", "Notice 2", "Notice 1"]);
+});

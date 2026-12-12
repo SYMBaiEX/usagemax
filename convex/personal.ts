@@ -10,7 +10,7 @@ import {
 } from "./account";
 import {
   cleanText, DASHBOARD_DETAIL_LIMIT, DASHBOARD_GROUP_LIMIT, DASHBOARD_RANK_LIMIT, DASHBOARD_MAX_DAYS,
-  largestGaps, trackedCost,
+  largestGaps, rankDashboardGroups, trackedCost,
   DAY_MS, dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME,
 } from "./lib";
 import { productPolicy } from "./productPolicy";
@@ -200,7 +200,7 @@ const dashboardPeriod = dashboardUsage.extend({
   uncertainCostRows: dashboardNumber,
   truncated: v.boolean(),
 });
-const group = dashboardUsage.extend({ activeDays: v.number(), partialCost: v.boolean() });
+const group = dashboardUsage.extend({ activeDays: v.number(), partialCost: v.boolean(), pricedCost: v.number() });
 const dashboardModel = group.extend({ model: v.string(), provider: v.union(v.string(), v.null()) });
 const dashboardSource = group.extend({ source: v.string() });
 
@@ -351,9 +351,9 @@ function dashboardBreakdowns(rows: Doc<"dailyUsage">[], limit: number) {
   const sourceDays = new Map<string, string>();
   const sources = new Map<string, typeof dashboardSource.type>();
   for (const row of rows) {
-    const model = models.get(row.model) ?? { model: row.model, provider: row.provider, ...emptyDashboardUsage(), activeDays: 0, partialCost: false };
+    const model = models.get(row.model) ?? { model: row.model, provider: row.provider, ...emptyDashboardUsage(), activeDays: 0, partialCost: false, pricedCost: 0 };
     if (model.provider !== row.provider) model.provider = null;
-    const source = sources.get(row.source) ?? { source: row.source, ...emptyDashboardUsage(), activeDays: 0, partialCost: false };
+    const source = sources.get(row.source) ?? { source: row.source, ...emptyDashboardUsage(), activeDays: 0, partialCost: false, pricedCost: 0 };
     const usage = trackedUsage(row);
     // The index returns consecutive rows for each UTC day.
     if (modelDays.get(row.model) !== row.day) model.activeDays++;
@@ -362,17 +362,19 @@ function dashboardBreakdowns(rows: Doc<"dailyUsage">[], limit: number) {
     sourceDays.set(row.source, row.day);
     if (usage.costMicros === null || !row.costBasis || row.costBasis === "unknown" || row.costBasis === "mixed") {
       model.partialCost = source.partialCost = true;
+    } else if (row.totalTokens > 0) {
+      model.pricedCost += usage.costMicros;
+      source.pricedCost += usage.costMicros;
     }
     addDashboardUsage(model, usage);
     addDashboardUsage(source, usage);
     models.set(row.model, model);
     sources.set(row.source, source);
   }
-  const rank = <Value extends DashboardUsage>(groups: Map<string, Value>) => [...groups]
-    .sort(([leftKey, left], [rightKey, right]) => right.totalTokens - left.totalTokens || leftKey.localeCompare(rightKey))
-    .slice(0, groups.size <= DASHBOARD_GROUP_LIMIT ? DASHBOARD_GROUP_LIMIT : limit)
-    .map(([, value]) => value);
-  return { models: rank(models), sources: rank(sources), modelCount: models.size, sourceCount: sources.size };
+  return {
+    models: rankDashboardGroups(models, limit), sources: rankDashboardGroups(sources, limit),
+    modelCount: models.size, sourceCount: sources.size,
+  };
 }
 
 const dashboardArgs = { days: v.number(), endDay: v.string() };
@@ -382,6 +384,7 @@ const comparison = {
 };
 const dashboardCollection = v.object({
   deviceCount: v.number(),
+  lastSyncAt: v.optional(v.number()),
   firstDay: v.union(v.string(), v.null()),
   lastDay: v.union(v.string(), v.null()),
 });
@@ -418,6 +421,7 @@ async function readCollection(ctx: QueryCtx, profileId: Id<"profiles">) {
   const stats = await ctx.db.query("profileStats").withIndex("by_profileId", (q) => q.eq("profileId", profileId)).unique();
   return {
     deviceCount: stats?.deviceCount ?? 0,
+    ...(stats?.lastSyncAt !== undefined ? { lastSyncAt: stats.lastSyncAt } : {}),
     firstDay: stats?.firstDay ?? null,
     lastDay: stats?.lastDay ?? null,
   };
@@ -549,6 +553,55 @@ export const removeView = mutation({
     if (row?.workspaceId !== workspace._id || row.userId !== user._id)
       throw new ConvexError("VIEW_NOT_FOUND");
     await ctx.db.delete(row._id);
+  },
+});
+
+// Separate from the usage subscriptions so daily uploads don't trigger
+// reads of the inbox or budgets. Never hydrate a finance panel for a member.
+export const overviewUpdates = query({
+  args: {},
+  returns: v.object({
+    notices: v.array(v.object({
+      id: v.id("notifications"), title: v.string(), createdAt: v.number(),
+      kind: v.union(v.literal("system"), v.literal("coverage"), v.literal("budget")),
+    })),
+    devices: v.array(v.object({
+      id: v.id("collectors"), name: v.string(), syncedAt: v.optional(v.number()), failed: v.boolean(),
+    })),
+    budgets: v.array(v.object({
+      id: v.id("budgets"), name: v.string(), currency: v.string(), limitMicros: v.number(),
+      source: v.string(), thresholdPercent: v.number(), month: v.optional(v.string()), observedMicros: v.optional(v.number()),
+    })),
+  }),
+  handler: async ctx => {
+    const access = await requireWorkspaceMembership(ctx);
+    const { workspace, user, reference } = access;
+    const finance = hasWorkspacePermission(access, reference, "finance:read");
+    const kinds: Doc<"notifications">["kind"][] = ["system", "coverage"];
+    if (finance) kinds.push("budget");
+    const [inbox, devices, budgets] = await Promise.all([
+      Promise.all(kinds.map(kind => ctx.db.query("notifications")
+        .withIndex("by_workspace_user_read_kind_time", q => q.eq("workspaceId", workspace._id)
+          .eq("userId", user._id).eq("readAt", undefined).eq("kind", kind))
+        .order("desc").take(3))),
+      !finance && hasWorkspacePermission(access, reference, "collectors:self")
+        ? ctx.db.query("collectors").withIndex("by_workspaceId_and_ownerUserId_and_revokedAt",
+          q => q.eq("workspaceId", workspace._id).eq("ownerUserId", user._id).eq("revokedAt", undefined))
+          .order("desc").take(5) : [],
+      finance ? ctx.db.query("budgets").withIndex("by_workspaceId_and_enabled",
+        q => q.eq("workspaceId", workspace._id).eq("enabled", true)).order("desc").take(3) : [],
+    ]);
+    return {
+      notices: inbox.flat().sort((a, b) => b.createdAt - a.createdAt).slice(0, 3)
+        .map(({ _id, title, kind, createdAt }) => ({ id: _id, title, kind, createdAt })),
+      devices: devices.map(({ _id, name, lastSuccessAt, lastFailureAt }) => ({
+        id: _id, name, syncedAt: lastSuccessAt, failed: (lastFailureAt ?? 0) > (lastSuccessAt ?? 0),
+      })),
+      budgets: budgets.map(({ _id, name, currency, limitMicros, source, basis, thresholdPercent, lastEvaluatedMonth, observedMicros }) => ({
+        id: _id, name, currency, limitMicros, source: source === "tracked" ? "Tracked" : basis + " ledger",
+        thresholdPercent, month: lastEvaluatedMonth, observedMicros,
+      })),
+    };
   },
 });
 

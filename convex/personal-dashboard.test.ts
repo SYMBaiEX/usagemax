@@ -265,3 +265,29 @@ test("attributes disjoint tokens and priced spend without losing free usage or i
   expect(combineDashboard(await session.query(api.personal.dashboardHistory, args),
     await session.query(api.personal.dashboardLatest, { endDay: args.endDay }))).toEqual(result);
 });
+
+test("a low-volume cost leader survives bounded ranking and cost-only rows do not inflate token rates", async () => {
+  const { t, profile } = fixture();
+  const { session, keys } = await profile("dashboard-leaders");
+  await t.run(async ctx => {
+    for (let index = 0; index < 128; index++) {
+      await ctx.db.insert("dailyUsage", dailyUsage(keys, {
+        day: "2026-11-28", model: "common-" + index, totalTokens: 2_000_000, costBasis: "reported", costMicros: 100,
+      }));
+    }
+    await ctx.db.insert("dailyUsage", dailyUsage(keys, {
+      model: "rare", totalTokens: 1_000_000, costBasis: "reported", costMicros: 1_000_000,
+    }));
+    await ctx.db.insert("dailyUsage", dailyUsage(keys, {
+      model: "rare", source: "telemetry", totalTokens: 0, costBasis: "reported", costMicros: 2_000_000,
+    }));
+  });
+  const result = await session.query(api.personal.dashboard, args);
+  expect(result.modelCount).toBe(129);
+  expect(result.models.length).toBeLessThanOrEqual(16);
+  expect(result.models.find(row => row.model === "rare")).toMatchObject({
+    costMicros: 3_000_000, pricedCost: 1_000_000, totalTokens: 1_000_000,
+  });
+  expect(combineDashboard(await session.query(api.personal.dashboardHistory, args),
+    await session.query(api.personal.dashboardLatest, { endDay: args.endDay }))).toEqual(result);
+});
