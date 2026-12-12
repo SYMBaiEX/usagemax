@@ -1,0 +1,31 @@
+---
+title: Read your dashboard
+description: Compare usage and spend, check price coverage, and investigate changes in a signed-in workspace.
+---
+
+Open [Overview](https://usagemax.com/workspace). The workspace selector determines which data you see. Members with finance read access see the workspace's usage and spending. Other members can check their unread notifications and, with device access, the status of their own linked computers.
+
+## Compare two periods
+
+Select **7d**, **30d**, **90d** or **Custom**. Custom dates include both endpoints and cover up to 90 UTC days. The arrows move through time by the same number of days. For longer ranges, open [Usage history](https://usagemax.com/workspace?tab=usage#usage-history).
+
+**Compare** overlays the preceding period as dashed lines. Move across the chart or use the arrow keys to inspect a day and its counterpart. Select the date link under the chart to see that day's records. A gap means a value was unavailable. Today's totals can change as more usage arrives.
+
+The spend total includes all tracked amounts in the selected window. The percentage change uses only matching positions in both windows with complete prices and known cost bases. For example, if day three lacks a price, both periods exclude day three from the spend comparison. A reported zero counts. With no matching days, the dashboard leaves out the change.
+
+**Cost / 1M tokens** divides the spend for rows with known prices, clear cost bases and positive token counts by those rows' tokens in millions. It reflects the mix of models and cache usage. It can differ from an individual model's published input or output rate.
+
+## Investigate a change
+
+1. Use **Token mix** to check input, output, reasoning, cache reads and writes. Overlapping counts stay unclassified to avoid double counting.
+2. Sort **Top models** and **Usage by source** by spend or tokens. Select a name to filter History. Model changes follow the selected ranking measure.
+3. Check **Spend breakdown** for estimates, reported amounts and API equivalents. Select a pricing gap to open its day, source and model. See [cost bases and model pricing](/accounting).
+4. Check **Data coverage** for the latest upload, days recorded, and request counts where available. **Manage devices** opens sync diagnostics.
+
+The dashboard reads up to 3,000 detail rows per period and uses stored day totals when available. It flags partial breakdowns. Above 128 distinct models or sources it shows the top eight for the selected measure. Narrow the window or [export the matching records](/accounting#exporting-a-report) for more detail.
+
+## Monthly budgets and notifications
+
+The budget preview shows the three newest enabled budgets for the current UTC month, independently of the analytics dates. Each keeps its own currency and cost basis. Unpriced usage is excluded. [Budgets](https://usagemax.com/workspace?tab=budgets) shows all thresholds and the last recorded observations.
+
+The overview shows up to three recent unread notices. [Settings](https://usagemax.com/workspace?tab=settings#settings-notifications) holds the full inbox and notification preferences. If a budget creator loses finance access, an eligible workspace owner can receive future alerts. A collector that has contacted UsageMax but never uploaded successfully can trigger a reminder once it is 48 hours old.

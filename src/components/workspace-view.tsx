@@ -4,7 +4,7 @@
 /* eslint-disable @next/next/no-html-link-for-pages */
 
 import Link from "next/link";
-import { accountOnboardingHref, connectComputerHref, connectTelemetryHref, gatewayHref, signInHref, workspaceHref, workspaceUsageHref, type WorkspaceTab, type WorkspaceUsageFilters } from "@/lib/product-navigation";
+import { accountOnboardingHref, billingAccountHref, connectComputerHref, connectTelemetryHref, gatewayHref, signInHref, workspaceHref, workspaceUsageHref, type WorkspaceTab, type WorkspaceUsageFilters } from "@/lib/product-navigation";
 import { createContext, useContext, useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
@@ -14,13 +14,14 @@ import {
   useAction,
   useMutation,
   usePaginatedQuery,
+  useQueries,
   useQuery,
 } from "convex/react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
-import { dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trailingDayCutoff } from "../../convex/lib";
+import { dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trackedCost, trailingDayCutoff } from "../../convex/lib";
 import { AuthNavigation } from "./auth-navigation";
 import { useUtcDay } from "./use-utc-day";
 import { WorkspaceDashboard } from "./workspace-dashboard";
@@ -91,12 +92,28 @@ function readableError(error: unknown) {
       "Organization administration is awaiting WorkOS configuration.",
     INVITATION_ALREADY_PENDING:
       "An invitation is already pending for this address.",
+    INVITATION_NOT_PENDING:
+      "This invitation is no longer pending. Check the member list before sending a new one.",
     FREE_WORKSPACE_MEMBER_LIMIT:
       "Free workspaces support 10 members, including pending invitations.",
+    TEAM_WORKSPACE_MEMBER_LIMIT:
+      "Team workspaces support 100 members, including pending invitations.",
     TRANSFER_OWNERSHIP_FIRST:
       "The workspace owner cannot be removed. Contact support for an ownership transfer.",
     MEASUREMENT_AND_BASELINE_REQUIRED:
       "Move the action to measuring and record a baseline, result evidence and observed savings first.",
+    LEDGER_ENTRY_CHANGED: "This entry changed while you were editing. Cancel and reopen it to review the latest version.",
+    LEDGER_ID_IN_USE: "That record ID is already in use. Edit the existing record or choose a new ID.",
+    INVALID_ENTRY: "Check the record ID, provider and invoice details.",
+    MANUAL_ENTRY_NOT_FOUND: "This manual entry is no longer available. Choose another ledger entry.",
+    CREDIT_MUST_BE_NEGATIVE: "Enter credits as a negative amount.",
+    INVALID_CURRENCY: "Enter a three-letter currency code such as USD or EUR.",
+    INVALID_AMOUNT: "Only credits and adjustments can be negative. Check the amount and try again.",
+    INVALID_DAY: "Enter a date from January 1, 2024 through today.",
+    INVALID_BUDGET: "Enter a positive monthly amount, a valid currency and a whole percentage from 1 to 100.",
+    BUDGET_LIMIT: "This workspace has reached its budget limit. Edit an existing budget or remove one first.",
+    INVALID_SAVINGS_EVIDENCE: "Check the currency, potential amount and evidence for this proposal.",
+    "Enter an amount with up to six decimal places.": "Enter an amount with up to six decimal places.",
     MANAGED_BY_IDENTITY_PROVIDER:
       "Manage this member in your identity provider.",
     INVITATION_SEND_FAILED:
@@ -503,16 +520,18 @@ export function Workspace({ tab = "Overview", billingStatus, usageFilters }: Wor
                       personal={!overview.workspace.organizationId}
                       canExport={cap["data:export"]}
                     />
+                    <WorkspaceUpdates overview={overview} />
                     <WorkspaceRecentActivity />
                   </>
                 ) : (
-                  <Panel title="Workspace overview">
-                    <p className={styles.hint}>Usage and spend require a role with finance read access.</p>
-                    <div className={styles.toolbar}>
-                      <Link className="button button-outline" href={workspaceHref("Teams")}>View teams</Link>
-                      <Link className="button button-outline" href={workspaceHref("Settings")}>Preferences</Link>
-                    </div>
-                  </Panel>
+                  <>
+                    <WorkspacePageHeader title="My workspace" description="Usage and spend require a role with finance read access."
+                      action={<>
+                        <Link className="button button-outline" href={workspaceHref("Teams")}>View teams</Link>
+                        <Link className="button button-outline" href={workspaceHref("Settings")}>Preferences</Link>
+                      </>} />
+                    <WorkspaceUpdates overview={overview} />
+                  </>
                 )
               )}
               {selected === "Activity" && <Activity />}
@@ -532,6 +551,73 @@ export function Workspace({ tab = "Overview", billingStatus, usageFilters }: Wor
         </div>
       </Operations.Provider>
     </Timezone.Provider>
+  );
+}
+
+const overviewUpdates = { updates: { query: api.personal.overviewUpdates, args: {} } };
+
+function WorkspaceUpdates({ overview: { capabilities } }: { overview: Overview }) {
+  const { updates } = useQueries(overviewUpdates) as {
+    updates?: FunctionReturnType<typeof api.personal.overviewUpdates> | Error;
+  };
+  const dateTime = useDateTime();
+  const month = useUtcDay().slice(0, 7);
+  const { run, busy } = useContext(Operations);
+  const read = useMutation(api.personal.readNotification);
+  const finance = capabilities["finance:read"];
+  const inbox = "/workspace?tab=settings#settings-notifications";
+  if (updates instanceof Error) return <p className={styles.hint}>Workspace updates are unavailable. <Link className={styles.textButton} href={inbox}>Open notifications</Link></p>;
+  if (!updates) return <LoadingState label="Loading workspace updates…" />;
+  return (
+    <>
+      {(!finance || updates.notices.length > 0) && (
+        <Panel title="Latest unread notifications" action={<Link className={styles.textButton} href={inbox}>All notifications</Link>}>
+          {updates.notices.length ? <ul className={settings.inbox}>
+            {updates.notices.map(notice => (
+              <li className={settings.notification} key={notice.id}>
+                <div>
+                  <Link className={styles.textButton} href={notice.kind === "budget" ? workspaceHref("Budgets") : notice.kind === "coverage" ? "/account#account-devices" : inbox}>
+                    {notice.title}
+                  </Link>
+                  <time dateTime={new Date(notice.createdAt).toISOString()}>{dateTime(notice.createdAt)}</time>
+                </div>
+                <button type="button" disabled={busy} className={styles.textButton} aria-label={`Mark ${notice.title} as read`}
+                  onClick={() => void run(() => read({ id: notice.id }), "Marked as read.")}>Mark as read</button>
+              </li>
+            ))}
+          </ul> : <p className={styles.hint}>No unread notifications.</p>}
+        </Panel>
+      )}
+      {!finance && capabilities["collectors:self"] && (
+        <Panel title="My computers" action={<Link className={styles.textButton} href={connectComputerHref}>Link a computer</Link>}>
+          {updates.devices.length ? <>
+            <p className={styles.hint}>Up to five recently linked devices. <Link className={styles.textButton} href="/account#account-devices">Manage devices</Link></p>
+            <ul className={settings.inbox}>{updates.devices.map(device => (
+              <li key={device.id} className={settings.notification}>
+                <div><strong>{device.name}</strong><p>{device.syncedAt ? "Last successful sync · " + dateTime(device.syncedAt) : "Waiting for first sync"}</p></div>
+                {device.failed && <Link href="/account#account-devices" className={styles.textButton}>Review failed sync</Link>}
+              </li>
+            ))}</ul>
+          </> : <p className={styles.hint}>Link your computer to contribute usage to this workspace and see sync status here.</p>}
+        </Panel>
+      )}
+      {finance && updates.budgets.length > 0 && (
+        <Panel title="Monthly budgets" action={<Link className={styles.textButton} href={workspaceHref("Budgets")}>All budgets</Link>}>
+          <p className={styles.hint}>Newest active budgets for {month} UTC. Unpriced usage is excluded.</p>
+          <ul className={settings.inbox}>{updates.budgets.map(budget => {
+            const amount = budget.month === month ? budget.observedMicros : undefined;
+            const crossed = amount !== undefined && amount >= budget.limitMicros * budget.thresholdPercent / 100;
+            return (
+              <li key={budget.id} className={settings.notification}>
+                <div><strong>{budget.name}</strong><p>{budget.source} · {budget.thresholdPercent}% alert</p></div>
+                <span>{amount !== undefined ? `${financeMoney(amount, budget.currency)} of ` : "No current amount · Limit "}
+                  {financeMoney(budget.limitMicros, budget.currency)}{crossed && <strong> · Threshold reached</strong>}</span>
+              </li>
+            );
+          })}</ul>
+        </Panel>
+      )}
+    </>
   );
 }
 
@@ -605,18 +691,21 @@ function FinanceMetrics({ label, items }: {
 }
 
 function financeMoney(value: number | null | undefined, currency = "USD") {
-  if (value == null) return "Unavailable";
+  if (value == null || !Number.isSafeInteger(value)) return "Unavailable";
   return new Intl.NumberFormat("en", { style: "currency", currency, maximumFractionDigits: 6 }).format(value / 1e6);
 }
 
 function Billing({ overview, status }: { overview: Overview; status?: string }) {
   const canManage = overview.capabilities["billing:manage"];
-  const billing = overview.billing;
-  const team = overview.policy.tier === "team";
-  const checkoutPending = status === "success" && !team;
+  const { billing, policy, deletionPending } = overview;
+  const team = policy.tier === "team";
+  const active = billing?.status === "active" || billing?.status === "trialing";
+  const checkoutPending = status === "success" && !deletionPending && policy.tier === "free" && (!billing || billing.status === "inactive");
   const messages = new Map([
-    ["success", checkoutPending ? "Stripe returned you to UsageMax. Your plan will update after payment is confirmed." : "Your Team plan is active."],
+    ["success", checkoutPending ? "Stripe returned you to UsageMax. Your plan will update after payment is confirmed." : team && active ? "Your Team plan is active." : undefined],
     ["cancelled", "Checkout was closed. You can start it again from this page."],
+    ["account_deletion_pending", "A new subscription cannot start while account deletion is pending."],
+    ["billing_workspace_changed", "Your active workspace changed. Check the workspace name before managing billing."],
     ["billing_already_started", "A subscription already exists for this workspace. Use Manage billing to review it."],
     ["billing_access_required", "A workspace owner or billing administrator can manage this subscription."],
     ["billing_not_started", "There is no billing account for this workspace yet."],
@@ -626,10 +715,10 @@ function Billing({ overview, status }: { overview: Overview; status?: string }) 
     ["checkout_unavailable", "Stripe did not return a checkout link. Try again or contact billing support."],
     ["checkout_failed", "Checkout could not be started. Try again or contact billing support."],
   ]);
-  const notice = status ? messages.get(status) : undefined;
-  const canStart = !team && !checkoutPending && (!billing || billing.status === "inactive" || billing.status === "canceled");
+  const notice = status && !deletionPending ? messages.get(status) : undefined;
   const canOpenPortal = canManage && Boolean(billing?.stripeCustomerId);
-  const canStartCheckout = canManage && canStart && !overview.policy.enterprise;
+  const canStartCheckout = canManage && policy.tier === "free" && !policy.enterprise && !deletionPending && !checkoutPending &&
+    (!billing || billing.status === "inactive" || billing.status === "canceled");
   const period = billing?.currentPeriodEnd
     ? new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" }).format(billing.currentPeriodEnd)
     : "Unavailable";
@@ -637,40 +726,59 @@ function Billing({ overview, status }: { overview: Overview; status?: string }) 
     ? "Awaiting confirmation"
     : billing
       ? billing.status.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase())
-      : "Not started";
+      : policy.enterprise ? "Contract" : "Not started";
+  const issue = new Map([
+    ["past_due", "Payment failed."],
+    ["unpaid", "The subscription is unpaid."],
+    ["incomplete", "Checkout needs another payment step."],
+    ["paused", "The subscription is paused."],
+  ]).get(billing?.status ?? "");
   return (
     <>
       <WorkspacePageHeader title="Billing" description="Review your plan, renewal, and subscription status." action={canOpenPortal || canStartCheckout ? (
         <>
           {canOpenPortal && (
-            <form method="post" action="/api/billing/portal?flow=workspace">
+            <form method="post" action={`/api/billing/portal?flow=workspace&workspace=${overview.workspace.id}`}>
               <button className={`button ${canStartCheckout ? "button-outline" : "button-primary"}`} type="submit">Manage billing</button>
             </form>
           )}
           {canStartCheckout && (
-            <form method="post" action="/api/billing/checkout?plan=team&flow=workspace">
+            <form method="post" action={`/api/billing/checkout?plan=team&flow=workspace&workspace=${overview.workspace.id}`}>
               <button className="button button-primary" type="submit">Start Team plan</button>
             </form>
           )}
         </>
       ) : undefined} />
       {notice && <p className={financeStyles.status} data-tone={status === "success" ? "neutral" : "attention"} role="status">{notice}</p>}
-      {billing?.status === "past_due" && (
+      {deletionPending && (
         <p className={financeStyles.status} data-tone="attention" role="status">
-          {canOpenPortal ? "Payment failed. Use Manage billing to review or update your payment method." : "Payment failed. A workspace billing administrator can update the payment method."}
+          Account deletion is pending. New subscriptions are disabled. <Link href={billingAccountHref}>Review account deletion</Link>
+        </p>
+      )}
+      {issue && (
+        <p className={financeStyles.status} data-tone="attention" role="status">
+          {issue} {canOpenPortal ? "Use Manage billing to review or update your payment method." : "A workspace billing administrator can review the subscription."}
         </p>
       )}
       <FinanceMetrics label="Subscription details" items={[
-        { label: "Workspace plan", value: overview.policy.enterprise ? "Enterprise" : team ? "Team" : "Free" },
+        { label: "Workspace plan", value: policy.enterprise ? "Enterprise" : team ? "Team" : "Free" },
         { label: "Billing status", value: billingState },
-        { label: billing?.cancelAtPeriodEnd ? "Access ends" : "Renewal", value: period },
-        ...(billing?.seatQuantity == null ? [] : [{ label: "Billed seats", value: billing.seatQuantity }]),
+        ...(active ? [{ label: billing.cancelAtPeriodEnd ? "Access ends" : billing.status === "trialing" ? "Trial ends" : "Renewal", value: period }] : []),
+        { label: "Detailed retention", value: `${overview.workspace.retentionDays} days`, detail: overview.workspace.retentionDays > policy.maxRetentionDays ? "Existing period preserved" : `Up to ${policy.maxRetentionDays} days` },
+      ]} />
+      <FinanceMetrics label="Current plan limits" items={[
+        { label: "Member limit", value: policy.members.toLocaleString("en") },
+        { label: "Device limit", value: policy.devices.toLocaleString("en") },
+        { label: "Project limit", value: policy.projects.toLocaleString("en") },
+        { label: "Budget limit", value: policy.budgets.toLocaleString("en") },
       ]} />
       <Panel title="Billing resources">
+        {!policy.enterprise && <p className={styles.hint}>Team is a flat workspace subscription. Member counts and model cost estimates do not affect your UsageMax bill.</p>}
         <p className={styles.hint}>{canManage
           ? "Open the Stripe billing portal to view invoices or update your payment method when a billing account is available."
           : "A workspace owner or billing administrator can access invoices and payment settings."}</p>
         <div className={styles.toolbar}>
+          {overview.capabilities["workspace:manage"] && <Link className="button button-outline" href={`${workspaceHref("Settings")}#settings-workspace`}>Manage retention</Link>}
           <Link className="button button-outline" href="/enterprise">Enterprise controls</Link>
           <a className="button button-outline" href="mailto:hello@usagemax.com">Billing support</a>
         </div>
@@ -743,7 +851,10 @@ function ProviderUsage({ from, through, validRange, canExport }: { from: string;
   const exportSearch = new URLSearchParams({ dataset: "provider-usage", from, through });
   return (
     <Panel title="Provider usage" id="provider-usage"
-      action={canExport && validRange ? <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export provider usage</a> : undefined}>
+      action={canExport && validRange ? <div className={styles.toolbar}>
+        <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}&format=csv`}>Export CSV</a>
+        <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export provider usage</a>
+      </div> : undefined}>
       <p className={styles.hint}>Provider reports follow the dates in History. Devin Cloud charges cover on-demand sessions. <a href="#usage-history">History</a> shows local SWE model tokens and list-rate cost estimates. <a href={devinGuide}>Devin CLI and Local setup</a></p>
       {!validRange ? <Empty>Choose a valid date range in History above.</Empty>
         : rows.status === "LoadingFirstPage" ? <LoadingState label="Loading provider usage…" />
@@ -829,7 +940,7 @@ function UsageHistory({
     ...row,
     sourceLabel: historySource(row.source),
     tokensLabel: meterNumber.format(row.totalTokens),
-    costLabel: row.costMicros === 0 && (!row.costBasis || row.costBasis === "unknown") ? "—" : usageCharge(row.costMicros),
+    costLabel: trackedCost(row) === null ? "—" : usageCharge(row.costMicros),
     basisLabel: row.costBasis ? historyCostBasis[row.costBasis] : "Unspecified",
     requestsLabel: row.requests === 0 && row.totalTokens > 0 ? "—" : meterNumber.format(row.requests),
   }));
@@ -852,7 +963,10 @@ function UsageHistory({
         action={
           <div className={styles.toolbar}>
             {canExport && validRange && !updating && (
-              <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export filtered history</a>
+              <>
+                <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}&format=csv`}>Export CSV</a>
+                <a className={styles.usageAction} href={`/api/workspace/export?${exportSearch}`}>Export filtered history</a>
+              </>
             )}
           </div>
         }
@@ -1554,11 +1668,10 @@ function TeamMembers({
     { initialNumItems: 40 },
   );
   const team = overview.teams.find((item) => item._id === teamId);
+  const canManageRoster = overview.capabilities["teams:manage"] && team?.canManageRoster && !team.archivedAt;
   const candidates = usePaginatedQuery(
     api.workspaces.teamCandidates,
-    overview.capabilities["teams:manage"] && !team?.archivedAt
-      ? { teamId }
-      : "skip",
+    canManageRoster ? { teamId } : "skip",
     { initialNumItems: 40 },
   );
   const setMember = useMutation(api.workspaces.setTeamMember);
@@ -1570,6 +1683,9 @@ function TeamMembers({
       eyebrow="TEAM DETAILS"
     >
       {team?.description && <p className={styles.teamDetailDescription}>{team.description}</p>}
+      {!canManageRoster && !team?.archivedAt && (
+        <p className={styles.hint}>Only this team’s managers and workspace administrators can change its membership.</p>
+      )}
       {overview.capabilities["members:manage"] && team && (
         <details className={styles.teamSettings}>
           <summary>{team.archivedAt ? "Restore team" : "Edit team settings"}</summary>
@@ -1606,9 +1722,9 @@ function TeamMembers({
             <td>{row.manager ? "Manager" : "Member"}</td>
             <td>{dateTime(row.joinedAt)}</td>
             <td>
-              {overview.capabilities["teams:manage"] && (
+              {canManageRoster && (!row.manager || overview.capabilities["members:manage"]) && (
                 <button
-                  disabled={Boolean(team?.archivedAt)}
+                  aria-label={`Remove ${row.name} from ${team.name}`}
                   onClick={() =>
                     void run(() =>
                       setMember({
@@ -1631,7 +1747,7 @@ function TeamMembers({
         <Empty>This team has no active members yet.</Empty>
       )}
       <More status={rows.status} load={rows.loadMore} />
-      {overview.capabilities["teams:manage"] && !team?.archivedAt && (
+      {canManageRoster && (
         <Form
           submit={(data) =>
             setMember({
@@ -1677,7 +1793,7 @@ function TeamMembers({
           <Button disabled={!candidates.results.length}>Add to team</Button>
         </Form>
       )}
-      {overview.capabilities["teams:manage"] && (
+      {canManageRoster && (
         <More status={candidates.status} load={candidates.loadMore} />
       )}
     </Panel>
@@ -1685,6 +1801,28 @@ function TeamMembers({
 }
 
 type LedgerRow = FunctionReturnType<typeof api.finance.entries>["page"][number];
+
+function useFinanceEditor<T>(heading: string) {
+  const [item, setItem] = useState<T | null>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const { busy } = useContext(Operations);
+  useEffect(() => {
+    if (item) document.getElementById(heading)?.focus();
+  }, [item, heading]);
+  useEffect(() => {
+    if (!item && !busy && trigger.current) {
+      trigger.current.focus();
+      trigger.current = null;
+    }
+  }, [item, busy]);
+  return {
+    item, close: () => setItem(null),
+    open: (next: T, button: HTMLButtonElement) => {
+      trigger.current = button;
+      setItem(next);
+    },
+  };
+}
 
 function LedgerProjectPicker({ row, close }: { row: LedgerRow; close: () => void }) {
   const [keyPrefix, setKeyPrefix] = useState("");
@@ -1734,23 +1872,26 @@ function LedgerProjectPicker({ row, close }: { row: LedgerRow; close: () => void
 }
 
 export function Ledger({ overview }: { overview: Overview }) {
-  const [month, setMonth] = useState(() =>
-    new Date().toISOString().slice(0, 7),
-  );
+  const today = useUtcDay();
+  const [selectedMonth, setMonth] = useState<string>();
+  const month = selectedMonth ?? today.slice(0, 7);
   const summary = useQuery(api.finance.summary, { month });
-  const reconciliation = useQuery(api.finance.reconciliation, {
-    month,
-    currency: "USD",
-  });
+  const [selection, setCurrency] = useState("USD");
+  const currencies = [...new Set(summary?.totals.map(total => total.currency))];
+  const currency = currencies.includes(selection) ? selection : currencies[0] ?? "USD";
+  const reconciliation = useQuery(api.finance.reconciliation, summary ? { month, currency } : "skip");
   const rows = usePaginatedQuery(
     api.finance.entries,
     { startDay: `${month}-01`, endDay: `${month}-31` },
     { initialNumItems: 40 },
   );
   const record = useMutation(api.finance.record);
+  const correct = useMutation(api.finance.correct);
   const remove = useMutation(api.finance.remove);
+  const editor = useFinanceEditor<LedgerRow>("ledger-record-heading");
+  const charge = editor.item;
   const [editing, setEditing] = useState<Id<"financialEntries"> | null>(null);
-  const { run } = useContext(Operations);
+  const { run, busy } = useContext(Operations);
   const editable = overview.capabilities["finance:manage"];
   const exportable = overview.capabilities["data:export"];
   const reconciliationStatus = {
@@ -1762,8 +1903,11 @@ export function Ledger({ overview }: { overview: Overview }) {
     <>
       <WorkspacePageHeader title="Ledger" description="Review financial records by month, currency, and evidence basis." action={editable || exportable ? (
         <>
-          {exportable && <a className="button button-outline" href="/api/workspace/export?dataset=ledger">Export full ledger</a>}
-          {editable && <a className="button button-primary" href="#ledger-record">Record a charge</a>}
+          {exportable && <>
+            <a className="button button-outline" href="/api/workspace/export?dataset=ledger">Export full ledger</a>
+            <a className="button button-outline" href="/api/workspace/export?dataset=ledger&format=csv">Full ledger CSV</a>
+          </>}
+          {editable && !charge && <a className="button button-primary" href="#ledger-record">Record a charge</a>}
         </>
       ) : undefined} />
       <Panel title="Ledger entries" action={
@@ -1772,9 +1916,12 @@ export function Ledger({ overview }: { overview: Overview }) {
             <input
               type="month"
               required
+              min="2024-01"
+              max={today.slice(0, 7)}
+              disabled={busy || !!charge}
               value={month}
               onChange={(e) => {
-                if (e.target.value) {
+                if (/^\d{4}-(0[1-9]|1[0-2])$/.test(e.target.value) && e.target.validity.valid) {
                   setEditing(null);
                   setMonth(e.target.value);
                 }
@@ -1812,6 +1959,15 @@ export function Ledger({ overview }: { overview: Overview }) {
                 <small>
                   {row.account} {row.invoiceId && `· ${row.invoiceId}`}
                 </small>
+                  {(row.note || row.model || row.person || row.source === "manual") && (
+                    <details className={financeStyles.evidence}>
+                      <summary>Record details</summary>
+                      {row.source === "manual" && <p>Record ID · {row.externalKey.replace(/^manual:/, "")}</p>}
+                      {row.model && <p>Model · {row.model}</p>}
+                      {row.person && <p>Person · {row.person}</p>}
+                      {row.note && <p>{row.note}</p>}
+                    </details>
+                  )}
               </td>
               <td className={financeStyles.tableAmount}>{financeMoney(row.amountMicros, row.currency)}</td>
               <td>{row.basis}</td>
@@ -1824,6 +1980,7 @@ export function Ledger({ overview }: { overview: Overview }) {
                       type="button"
                       aria-label={`Change project for ${row.provider} on ${row.day}, ${row.projectName ?? (row.projectId ? "project unavailable" : "unallocated")}`}
                       aria-expanded={editing === row._id}
+                      disabled={busy || !!charge}
                       onClick={() => setEditing(editing === row._id ? null : row._id)}
                     >
                       {row.projectName ?? (row.projectId ? "Project unavailable" : "Unallocated")}
@@ -1836,7 +1993,17 @@ export function Ledger({ overview }: { overview: Overview }) {
               </td>
               {editable && <td>
                 {row.source === "manual" && (
+                  <>
                   <button
+                    type="button" disabled={busy || !!charge}
+                    aria-label={`Edit ${row.provider} record on ${row.day}`}
+                    onClick={event => {
+                      setEditing(null);
+                      editor.open(row, event.currentTarget);
+                    }}
+                  >Edit</button>
+                  <button
+                    type="button" disabled={busy || !!charge}
                     aria-label={`Remove ${row.provider} record on ${row.day}`}
                     onClick={() => {
                       if (confirm("Remove this manual financial record?"))
@@ -1845,6 +2012,7 @@ export function Ledger({ overview }: { overview: Overview }) {
                   >
                     Remove
                   </button>
+                  </>
                 )}
               </td>}
             </tr>
@@ -1859,66 +2027,78 @@ export function Ledger({ overview }: { overview: Overview }) {
         <More status={rows.status} load={rows.loadMore} />
       </Panel>
       <div className={styles.split}>
-        <Panel title="Reconciliation · USD">
+        <Panel title={`Reconciliation · ${currency}`} action={currencies.length > 1 && (
+          <div className={styles.form}>
+            <Field label="Compare currency">
+              <select value={currency} onChange={event => setCurrency(event.target.value)}>
+                {currencies.map(code => <option key={code}>{code}</option>)}
+              </select>
+            </Field>
+          </div>
+        )}>
           {reconciliation ? <div className={financeStyles.reconciliation}>
             <p className={financeStyles.status} data-tone={reconciliation.status === "needs_review" ? "attention" : "neutral"}>
               {reconciliationStatus[reconciliation.status]}
             </p>
             <dl>
-              <div><dt>Billed</dt><dd>{financeMoney(reconciliation.billedMicros)}</dd></div>
-              <div><dt>Reported</dt><dd>{financeMoney(reconciliation.reportedMicros)}</dd></div>
-              <div><dt>Difference</dt><dd>{financeMoney(reconciliation.differenceMicros)}</dd></div>
+              <div><dt>Billed</dt><dd>{financeMoney(reconciliation.billedMicros, currency)}</dd></div>
+              <div><dt>Reported</dt><dd>{financeMoney(reconciliation.reportedMicros, currency)}</dd></div>
+              <div><dt>Billed minus reported</dt><dd>{financeMoney(reconciliation.differenceMicros, currency)}</dd></div>
             </dl>
             <p className={styles.hint}>{reconciliation.note}</p>
           </div> : <LoadingState label="Loading reconciliation…" />}
         </Panel>
         {editable && (
-          <Panel title="Record a charge or invoice" id="ledger-record">
+          <Panel title={charge ? "Edit manual record" : "Record a charge or invoice"} id="ledger-record">
             <Form
-              submit={(data) =>
-                record({
-                  entries: [
-                    {
-                      externalKey: text(data, "key"),
-                      provider: text(data, "provider"),
-                      account: text(data, "account"),
-                      day: text(data, "day"),
-                      currency: text(data, "currency").toUpperCase(),
-                      amountMicros: micros(data.get("amount")),
-                      kind: text(data, "kind") as "usage",
-                      basis: text(data, "basis") as "billed",
-                      invoiceId: text(data, "invoice") || undefined,
-                      note: text(data, "note"),
-                    },
-                  ],
-                })
-              }
+              key={charge?._id ?? "new"}
+              submit={async data => {
+                const fields = {
+                  provider: text(data, "provider"),
+                  account: text(data, "account"),
+                  day: text(data, "day"),
+                  currency: text(data, "currency").toUpperCase(),
+                  amountMicros: micros(data.get("amount")),
+                  kind: text(data, "kind") as LedgerRow["kind"],
+                  basis: text(data, "basis") as LedgerRow["basis"],
+                  invoiceId: text(data, "invoice") || undefined,
+                  note: text(data, "note"),
+                };
+                if (charge) {
+                  await correct({ entryId: charge._id, expectedUpdatedAt: charge.updatedAt, fields });
+                  editor.close();
+                } else {
+                  await record({ entries: [{ ...fields, externalKey: text(data, "key") }], createOnly: true });
+                }
+                setMonth(fields.day.slice(0, 7));
+                setCurrency(fields.currency);
+              }}
             >
-              <Field label="Unique record ID (same ID corrects a record)">
-                <input name="key" required maxLength={180} />
+              <Field label={charge ? "Record ID" : "Unique record ID"}>
+                <input name="key" required maxLength={180} readOnly={!!charge} defaultValue={charge?.externalKey.replace(/^manual:/, "")} />
               </Field>
               <Field label="Provider">
-                <input name="provider" required maxLength={80} />
+                <input name="provider" required maxLength={80} defaultValue={charge?.provider} />
               </Field>
               <Field label="Account">
-                <input name="account" maxLength={100} />
+                <input name="account" maxLength={100} defaultValue={charge?.account} />
               </Field>
               <Field label="Date">
-                <input type="date" name="day" required />
+                <input type="date" name="day" required min={firstSupportedDay} max={today} defaultValue={charge?.day} />
               </Field>
               <Field label="Amount">
-                <input name="amount" inputMode="decimal" required />
+                <input name="amount" inputMode="decimal" required defaultValue={charge ? charge.amountMicros / 1e6 : undefined} />
               </Field>
               <Field label="Currency">
                 <input
                   name="currency"
-                  defaultValue="USD"
+                  defaultValue={charge?.currency ?? currency}
                   pattern="[A-Za-z]{3}"
                   required
                 />
               </Field>
               <Field label="Kind">
-                <select name="kind">
+                <select name="kind" defaultValue={charge?.kind}>
                   {["usage", "subscription", "credit", "adjustment"].map(
                     (k) => (
                       <option key={k}>{k}</option>
@@ -1927,19 +2107,20 @@ export function Ledger({ overview }: { overview: Overview }) {
                 </select>
               </Field>
               <Field label="Evidence basis">
-                <select name="basis" defaultValue="billed">
+                <select name="basis" defaultValue={charge?.basis ?? "billed"}>
                   {["billed", "reported", "estimated"].map((k) => (
                     <option key={k}>{k}</option>
                   ))}
                 </select>
               </Field>
               <Field label="Invoice reference">
-                <input name="invoice" maxLength={100} />
+                <input name="invoice" maxLength={100} defaultValue={charge?.invoiceId} />
               </Field>
               <Field label="Note">
-                <input name="note" maxLength={500} />
+                <input name="note" maxLength={500} defaultValue={charge?.note} />
               </Field>
-              <Button>Save record</Button>
+              <Button>{charge ? "Save correction" : "Save record"}</Button>
+              {charge && <button type="button" className="button button-outline" disabled={busy} onClick={editor.close}>Cancel</button>}
             </Form>
           </Panel>
         )}
@@ -1955,15 +2136,17 @@ export function Budgets({ editable }: { editable: boolean }) {
   const save = useMutation(api.budgets.save);
   const remove = useMutation(api.budgets.remove);
   const { run, busy } = useContext(Operations);
+  const editor = useFinanceEditor<Doc<"budgets">>("budget-create-heading");
+  const budget = editor.item;
   const enabled = rows?.filter((row) => row.enabled) ?? [];
-  const currentEvidence = (row: Doc<"budgets">) => row.lastEvaluatedMonth === month ? row.observedMicros : undefined;
+  const currentEvidence = (row: Doc<"budgets">) => row.enabled && row.lastEvaluatedMonth === month ? row.observedMicros : undefined;
   const trackedThresholds = enabled.flatMap((row) => {
     const observed = currentEvidence(row);
     return observed === undefined ? [] : [observed >= (row.limitMicros * row.thresholdPercent) / 100];
   });
   return (
     <>
-      <WorkspacePageHeader title="Budgets" description="Track monthly spending targets with in-app threshold alerts." action={editable ? (
+      <WorkspacePageHeader title="Budgets" description="Track monthly spending targets with in-app threshold alerts." action={editable && !budget ? (
         <a className="button button-primary" href="#budget-create">Create budget</a>
       ) : undefined} />
       {rows && rows.length > 0 && <FinanceMetrics label="Budget status" items={[
@@ -1976,11 +2159,13 @@ export function Budgets({ editable }: { editable: boolean }) {
         },
       ]} />}
       <Panel title="Monthly budgets">
-        <p className={styles.hint}>UsageMax checks thresholds every 30 minutes. Alerts are informational.</p>
+        <p className={styles.hint}>UsageMax checks every 30 minutes and sends at most one alert per budget each UTC month. Unpriced usage is excluded. Alerts do not stop spending.</p>
         {rows === undefined ? <LoadingState label="Loading budgets…" /> : rows.length > 0 ? (
           <ul className={financeStyles.budgetList}>
             {rows.map((row) => {
               const observed = currentEvidence(row);
+              const remaining = observed === undefined ? null : row.limitMicros - observed;
+              const crossed = observed !== undefined && observed >= row.limitMicros * row.thresholdPercent / 100;
               return (
                   <li className={financeStyles.budgetRow} key={row._id} data-enabled={row.enabled}>
                     <div className={financeStyles.budgetHeader}>
@@ -1997,18 +2182,28 @@ export function Budgets({ editable }: { editable: boolean }) {
                     />}
                     <div className={financeStyles.budgetMeta}>
                       <span>{row.source === "tracked" ? "Tracked usage" : `${row.basis[0].toUpperCase()}${row.basis.slice(1)} ledger`}</span>
-                      <span>Alert at {row.thresholdPercent}%</span>
+                      {remaining !== null && (
+                        <strong data-attention={crossed}>
+                          {financeMoney(Math.abs(remaining), row.currency)} {remaining < 0 ? "over limit" : "remaining"}
+                        </strong>
+                      )}
+                      <span>{crossed ? "Threshold reached" : "Alert at"} {row.thresholdPercent}%</span>
                       <span>{row.enabled ? "Enabled" : "Paused"}</span>
-                      {row.evaluatedAt ? <time dateTime={new Date(row.evaluatedAt).toISOString()}>Last updated {dateTime(row.evaluatedAt)}</time> : null}
+                      {row.enabled && row.evaluatedAt ? <time dateTime={new Date(row.evaluatedAt).toISOString()}>Last updated {dateTime(row.evaluatedAt)}</time> : null}
                     </div>
-                    {observed === undefined && <p className={financeStyles.budgetMeta}>Spending evidence for this month is unavailable.</p>}
+                    {row.enabled && observed === undefined && <p className={financeStyles.budgetMeta}>Spending evidence for this month is unavailable.</p>}
                     {editable && (
                       <div className={financeStyles.budgetActions}>
+                        <button type="button" className={styles.textButton}
+                          aria-label={`Edit ${row.name}`} disabled={busy || !!budget}
+                          onClick={event => editor.open(row, event.currentTarget)}>
+                          Edit
+                        </button>
                         <button
                           type="button"
                           className={styles.textButton}
                           aria-label={`${row.enabled ? "Pause" : "Resume"} ${row.name}`}
-                          disabled={busy}
+                          disabled={busy || !!budget}
                           onClick={() =>
                             void run(() =>
                               save({
@@ -2030,8 +2225,11 @@ export function Budgets({ editable }: { editable: boolean }) {
                           type="button"
                           className={styles.textButton}
                           aria-label={`Delete ${row.name}`}
-                          disabled={busy}
-                          onClick={() => void run(() => remove({ id: row._id }))}
+                          disabled={busy || !!budget}
+                          onClick={() => {
+                            if (confirm(`Delete “${row.name}” and stop its alerts?`))
+                              void run(() => remove({ id: row._id }));
+                          }}
                         >
                           Delete
                         </button>
@@ -2044,59 +2242,59 @@ export function Budgets({ editable }: { editable: boolean }) {
         ) : <Empty>{editable ? "Create a budget to track a monthly target and set an alert threshold." : "No monthly budgets have been set for this workspace."}</Empty>}
       </Panel>
       {editable && (
-        <Panel title="Create a budget" id="budget-create">
-          <Form
-            submit={(data) => {
-              const source = text(data, "source");
-              return save({
-                name: text(data, "name"),
-                limitMicros: micros(data.get("amount")),
-                currency: text(data, "currency"),
-                source: source === "tracked" ? "tracked" : "ledger",
-                basis:
-                  source === "tracked" ? "estimated" : (source as "reported"),
-                thresholdPercent: Number(data.get("threshold")),
-                enabled: true,
-              });
-            }}
-          >
-            <Field label="Budget name">
-              <input name="name" required maxLength={80} />
-            </Field>
-            <Field label="Monthly amount">
-              <input name="amount" required inputMode="decimal" />
-            </Field>
-            <Field label="Currency">
-              <input
-                name="currency"
-                defaultValue="USD"
-                required
-                pattern="[A-Z]{3}"
-              />
-            </Field>
-            <Field label="Cost source">
-              <select className={financeStyles.budgetSource} name="source">
-                <option value="tracked">Tracked usage (USD)</option>
-                <option value="reported">Provider-reported ledger</option>
-                <option value="billed">Billed ledger</option>
-                <option value="estimated">Estimated ledger</option>
-              </select>
-            </Field>
-            <Field label="Alert at (%)">
-              <input
-                name="threshold"
-                type="number"
-                min={1}
-                max={100}
-                defaultValue={80}
-                required
-              />
-            </Field>
-            <Button>Create budget</Button>
-          </Form>
+        <Panel title={budget ? "Edit budget" : "Create a budget"} id="budget-create">
+          <BudgetForm key={budget?._id ?? "new"} budget={budget} close={editor.close} />
         </Panel>
       )}
     </>
+  );
+}
+
+function BudgetForm({ budget, close }: { budget: Doc<"budgets"> | null; close: () => void }) {
+  const save = useMutation(api.budgets.save);
+  const { busy } = useContext(Operations);
+  const initial = budget?.source === "ledger" ? budget.basis : "tracked";
+  const [source, setSource] = useState<string>(initial);
+  return (
+    <Form submit={async data => {
+      await save({
+        id: budget?._id,
+        name: text(data, "name"),
+        limitMicros: micros(data.get("amount")),
+        currency: source === "tracked" ? "USD" : text(data, "currency").toUpperCase(),
+        source: source === "tracked" ? "tracked" : "ledger",
+        basis: source === "tracked" ? "estimated" : source as Doc<"budgets">["basis"],
+        thresholdPercent: Number(data.get("threshold")),
+        enabled: budget?.enabled ?? true,
+      });
+      setSource("tracked");
+      close();
+    }}>
+      <Field label="Budget name">
+        <input name="name" required maxLength={80} defaultValue={budget?.name} />
+      </Field>
+      <Field label="Monthly amount">
+        <input name="amount" required inputMode="decimal" defaultValue={budget ? budget.limitMicros / 1e6 : undefined} />
+      </Field>
+      <Field label="Cost source">
+        <select className={financeStyles.budgetSource} name="source" value={source} onChange={event => setSource(event.target.value)}>
+          <option value="tracked">Tracked usage (USD)</option>
+          <option value="reported">Provider-reported ledger</option>
+          <option value="billed">Billed ledger</option>
+          <option value="estimated">Estimated ledger</option>
+        </select>
+      </Field>
+      <Field label="Currency">
+        {source === "tracked" ? <input key="tracked" name="currency" value="USD" readOnly /> : (
+          <input key="ledger" name="currency" defaultValue={budget?.currency ?? "USD"} required pattern="[A-Za-z]{3}" maxLength={3} />
+        )}
+      </Field>
+      <Field label="Alert at (%)">
+        <input name="threshold" type="number" min={1} max={100} defaultValue={budget?.thresholdPercent ?? 80} required />
+      </Field>
+      <Button>{budget ? "Save changes" : "Create budget"}</Button>
+      {budget && <button type="button" className="button button-outline" disabled={busy} onClick={close}>Cancel</button>}
+    </Form>
   );
 }
 
@@ -2104,17 +2302,25 @@ function Savings({ editable }: { editable: boolean }) {
   const rows = usePaginatedQuery(api.savings.list, {}, { initialNumItems: 30 });
   const save = useMutation(api.savings.save);
   const { busy } = useContext(Operations);
-  const [editing, setEditing] = useState<Doc<"savingsActions"> | null>(null);
-  const editTrigger = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (editing) document.getElementById("savings-editor-heading")?.focus();
-  }, [editing]);
-  useEffect(() => {
-    if (!editing && !busy && editTrigger.current) {
-      editTrigger.current.focus();
-      editTrigger.current = null;
-    }
-  }, [busy, editing]);
+  const editor = useFinanceEditor<Doc<"savingsActions">>("savings-editor-heading");
+  const editing = editor.item;
+  type SavingsState = Doc<"savingsActions">["state"];
+  const [state, setState] = useState<SavingsState>("proposed");
+  const canVerify = editing?.state === "measuring" || editing?.state === "verified";
+  const close = () => {
+    setState("proposed");
+    editor.close();
+  };
+  const totals = new Map<string, { open: number; verified?: number }>();
+  for (const row of rows.results) {
+    if (row.state === "dismissed") continue;
+    const total = totals.get(row.currency) ?? { open: 0 };
+    if (row.state === "verified") {
+      if (row.observedMicros !== undefined)
+        total.verified = (total.verified ?? 0) + row.observedMicros;
+    } else total.open += row.potentialMicros;
+    totals.set(row.currency, total);
+  }
   const stateLabel = {
     proposed: "Proposed",
     approved: "Approved",
@@ -2133,25 +2339,46 @@ function Savings({ editable }: { editable: boolean }) {
         { label: "Verified", value: rows.results.filter((row) => row.state === "verified").length },
       ]} />}
       <Panel title="Savings register">
+        {totals.size > 0 && <>
+          <Table label="Savings by currency" headings={["Currency", "Open potential", "Verified savings"]}>
+            {[...totals].map(([currency, total]) => (
+              <tr key={currency}>
+                <td>{currency}</td>
+                <td className={financeStyles.tableAmount}>{financeMoney(total.open, currency)}</td>
+                <td className={financeStyles.tableAmount}>{financeMoney(total.verified, currency)}</td>
+              </tr>
+            ))}
+          </Table>
+          <p className={styles.hint}>
+            {rows.status !== "Exhausted" && "Totals cover loaded actions only. "}
+            Open potential excludes dismissed and verified actions. Verified savings use observed amounts.
+          </p>
+        </>}
         {rows.status === "LoadingFirstPage" ? <LoadingState label="Loading savings actions…" /> : rows.results.length ? (
           <Table label="Savings actions" headings={["Action", "State", "Potential", "Observed", ...(editable ? ["Actions"] : [])]}>
             {rows.results.map((row) => (
               <tr key={row._id}>
                 <td>
                   {row.title}
-                  <small>{row.evidence}</small>
+                  <details className={financeStyles.evidence}>
+                    <summary>Evidence</summary>
+                    {row.description && <p>{row.description}</p>}
+                    <p>Source · {row.evidence}</p>
+                    {row.baseline && <p>Baseline · {row.baseline}</p>}
+                    {row.resultEvidence && <p>Result · {row.resultEvidence}</p>}
+                  </details>
                 </td>
                 <td>{stateLabel[row.state]}</td>
                 <td>{financeMoney(row.potentialMicros, row.currency)}</td>
                 <td>
                   {row.state === "verified"
                     ? financeMoney(row.observedMicros, row.currency)
-                    : "Awaiting verification"}
+                    : row.state === "dismissed" ? "Dismissed" : "Awaiting verification"}
                 </td>
                 {editable && <td>
-                  <button type="button" disabled={busy} aria-label={`Update ${row.title}`} onClick={(event) => {
-                    editTrigger.current = event.currentTarget;
-                    setEditing(row);
+                  <button type="button" disabled={busy || !!editing} aria-label={`Update ${row.title}`} onClick={(event) => {
+                    setState(row.state);
+                    editor.open(row, event.currentTarget);
                   }}>Update</button>
                 </td>}
               </tr>
@@ -2162,6 +2389,11 @@ function Savings({ editable }: { editable: boolean }) {
       </Panel>
       {editable && (
         <Panel title={editing ? "Update measurement" : "Propose an improvement"} id="savings-editor">
+          {editing && <p className={styles.hint}>
+            {canVerify
+              ? "Verification requires a baseline, an observed amount and evidence of the result."
+              : "Save this action as Measuring before you can verify savings."}
+          </p>}
           <Form
             key={editing?._id ?? "new"}
             submit={async (data) => {
@@ -2177,9 +2409,9 @@ function Savings({ editable }: { editable: boolean }) {
                   : undefined,
                 baseline: text(data, "baseline") || undefined,
                 resultEvidence: text(data, "result") || undefined,
-                state: text(data, "state") as "proposed",
+                state,
               });
-              setEditing(null);
+              close();
             }}
           >
             <Field label="Action">
@@ -2207,19 +2439,10 @@ function Savings({ editable }: { editable: boolean }) {
               />
             </Field>
             <Field label="State">
-              <select name="state" defaultValue={editing?.state ?? "proposed"}>
-                {(editing
-                  ? [
-                      "proposed",
-                      "approved",
-                      "measuring",
-                      "verified",
-                      "dismissed",
-                    ]
-                  : ["proposed"]
-                ).map((s) => (
-                  <option key={s}>{s}</option>
-                ))}
+              <select name="state" value={state} onChange={event => setState(event.target.value as SavingsState)}>
+                {Object.entries(stateLabel)
+                  .filter(([key]) => editing ? key !== "verified" || canVerify : key === "proposed")
+                  .map(([key, label]) => <option key={key} value={key}>{label}</option>)}
               </select>
             </Field>
             <Field label="Description" wide>
@@ -2242,6 +2465,7 @@ function Savings({ editable }: { editable: boolean }) {
                 <Field label="Baseline">
                   <input
                     name="baseline"
+                    required={state === "verified"}
                     maxLength={1000}
                     defaultValue={editing.baseline}
                   />
@@ -2249,6 +2473,7 @@ function Savings({ editable }: { editable: boolean }) {
                 <Field label="Observed amount">
                   <input
                     name="observed"
+                    required={state === "verified"}
                     inputMode="decimal"
                     defaultValue={
                       editing.observedMicros === undefined
@@ -2260,6 +2485,7 @@ function Savings({ editable }: { editable: boolean }) {
                 <Field label="Result evidence">
                   <input
                     name="result"
+                    required={state === "verified"}
                     maxLength={1000}
                     defaultValue={editing.resultEvidence}
                   />
@@ -2272,7 +2498,7 @@ function Savings({ editable }: { editable: boolean }) {
                 type="button"
                 className="button button-outline"
                 disabled={busy}
-                onClick={() => setEditing(null)}
+                onClick={close}
               >
                 Cancel
               </button>
@@ -2483,9 +2709,20 @@ function Settings({ overview }: { overview: Overview }) {
                   <input name="name" defaultValue={workspace.name} maxLength={80} required />
                 </Field>
                 <Field label="Detailed telemetry retention (days)">
-                  <input name="days" type="number" min={1} max={policy.enterprise ? 365 : 30} defaultValue={workspace.retentionDays} required />
+                  {workspace.retentionDays > policy.maxRetentionDays ? (
+                    <select name="days" defaultValue={workspace.retentionDays} aria-describedby="retention-help">
+                      <option value={workspace.retentionDays}>Keep {workspace.retentionDays} days</option>
+                      {Array.from({ length: policy.maxRetentionDays }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
+                    </select>
+                  ) : (
+                    <input name="days" type="number" min={1} max={policy.maxRetentionDays} defaultValue={workspace.retentionDays} aria-describedby="retention-help" required />
+                  )}
                 </Field>
-                <p className={settings.formHelp}>Historical daily totals are kept separately from detailed telemetry.</p>
+                <p className={settings.formHelp} id="retention-help">
+                  {workspace.retentionDays > policy.maxRetentionDays
+                    ? `Keep the existing period or choose 1–${policy.maxRetentionDays} days. Your current plan cannot restore a longer period.`
+                    : `Choose 1–${policy.maxRetentionDays} days.`} Shortening retention can permanently remove older detail. Historical daily totals are kept separately from detailed telemetry.
+                </p>
                 <Button>Save settings</Button>
               </Form>
               {policy.enterprise && (
@@ -2518,14 +2755,14 @@ function Settings({ overview }: { overview: Overview }) {
           <Panel title="Data exports" id="settings-exports">
             {exports.length ? (
               <>
-                <p className={settings.description}>Downloads contain live data in NDJSON format. The final record marks the export complete.</p>
+                <p className={settings.description}>Choose CSV for spreadsheets or NDJSON for a download with a completion record. Exports use live data.</p>
                 <ul className={settings.exportList}>
                   {exports.map(({ key, title, detail }) => (
                     <li key={key}>
-                      <a href={`/api/workspace/export?dataset=${key}`} aria-label={`Download ${title}`}>
-                        <span><strong>{title}</strong><small>{detail}</small></span>
-                        <span className={settings.exportAction}>Download</span>
-                      </a>
+                      <span><strong>{title}</strong><small>{detail}</small></span>
+                      {["daily", "provider-usage", "models", "ledger"].includes(key) &&
+                        <a href={`/api/workspace/export?dataset=${key}&format=csv`} aria-label={`Download ${title} as CSV`}>CSV</a>}
+                      <a href={`/api/workspace/export?dataset=${key}`} aria-label={`Download ${title} as NDJSON`}>NDJSON</a>
                     </li>
                   ))}
                 </ul>
@@ -2561,7 +2798,7 @@ function Settings({ overview }: { overview: Overview }) {
                   </li>
                 ))}
               </ul>
-            ) : <Empty>You’re all caught up.</Empty>}
+            ) : <Empty>{notices.status === "Exhausted" ? "You’re all caught up." : "Load more to check earlier notifications."}</Empty>}
             <More status={notices.status} load={notices.loadMore} />
           </Panel>
         </div>
