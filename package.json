@@ -13,6 +13,7 @@
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "test": "vitest run && bun run --cwd packages/cli test",
+    "cli:verify": "node scripts/verify-cli-install.mjs",
     "cli:pack": "bun run --cwd packages/cli pack:check",
     "coverage:models": "bun scripts/check-model-coverage.ts",
     "docs:dev": "bun run --cwd apps/docs dev",

@@ -25,6 +25,28 @@ jobs:
       - name: Gate synthetic gateway evaluations
         run: bun scripts/gateway-eval.ts fixture
 
+  npm-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node: [20, 22, 24, 26]
+        include:
+          - { os: windows-latest, node: 24 }
+          - { os: macos-latest, node: 24 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Install and exercise the collector outside the monorepo
+        run: node scripts/verify-cli-install.mjs
+
   python-package:
     runs-on: ubuntu-latest
     timeout-minutes: 8
