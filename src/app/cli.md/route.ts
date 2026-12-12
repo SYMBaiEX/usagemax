@@ -2,7 +2,7 @@ const markdown = `---
 title: UsageMax CLI
 description: Install, link, sync, and schedule the lightweight UsageMax collector.
 canonical: https://usagemax.com/cli.md
-last-updated: 2026-11-27
+last-updated: 2026-12-12
 ---
 
 # UsageMax CLI
@@ -26,6 +26,18 @@ current release without typing <code>@latest</code>, or set
 offline environments. Interactive
 terminals show a small stderr progress line; JSON, quiet, CI, and scheduled runs
 remain machine-readable and quiet.
+
+## Preview before linking
+
+With CLI 0.3.16 or later, use <code>usagemax summary --days 30 --json</code>
+for a local breakdown of tokens, cache usage, Devin request counts and
+estimated spend by source and model. The range includes today in UTC.
+A null estimate means the price is unknown. Inspect the upload plan with
+<code>usagemax sync --dry-run --offline-pricing --explain</code>. Both commands
+work offline once installed. The dashboard can apply newer rate cards.
+
+The same release returns one object from <code>link --json</code>. If linking
+succeeds but the upload fails, run <code>usagemax sync</code> to resume.
 
 For automation, add <code>--json</code> to <code>status</code>, <code>link</code>,
 <code>unlink</code>, <code>update</code>, or <code>--version</code>. JSON sync

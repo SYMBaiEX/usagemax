@@ -1,8 +1,7 @@
 # UsageMax CLI
 
 Connect the AI usage history on a computer to one private UsageMax workspace.
-The CLI is deliberately short-lived: it scans locally, uploads bounded
-aggregates, and exits.
+The CLI scans locally, uploads bounded aggregates, and exits.
 
 [UsageMax](https://usagemax.com) · [Account](https://usagemax.com/account) ·
 [CLI documentation](https://usagemax.com/cli.md) ·
@@ -16,7 +15,7 @@ integrations, use the documented [OpenAPI contract](https://usagemax.com/openapi
 or the public [agent surfaces](https://usagemax.com/?mode=agent); the package
 itself is intended to be invoked as a short-lived local process.
 
-See the repository's [SDK and integration surface](../../docs/sdk-ecosystem.md)
+See the repository's [SDK and integration surface](https://github.com/SYMBaiEX/usagemax/blob/main/docs/sdk-ecosystem.md)
 for the supported client matrix. UsageMax does not advertise Python or Go
 packages until they are separately reviewed and published.
 
@@ -24,29 +23,33 @@ packages until they are separately reviewed and published.
 
 - Node.js 20 or newer
 - Bun or npm
-- A UsageMax account and one link code per computer or WSL distribution
+- For uploads, a UsageMax account and one link code per computer or WSL distribution
+- For Devin history, Node.js 22.13+, Bun or the `sqlite3` command
 
 ## Quick start
 
 ```bash
-# Create a one-use code at https://usagemax.com/account.
+# Preview local usage before linking. After installation both commands work offline.
+npx --yes usagemax summary --days 30
+npx --yes usagemax sync --dry-run --offline-pricing --explain
+
+# Create a one-use code at https://usagemax.com/account. Pick one runner.
 bunx usagemax link UMX-XXXX-XXXX-XXXX-XXXX
 
 # npm users can run the same one-shot command with npx.
 npx --yes usagemax link UMX-XXXX-XXXX-XXXX-XXXX
 
-# Preview, then upload changed local usage.
-bunx usagemax sync --dry-run --explain
-bunx usagemax sync
+# Linking includes a first sync. For subsequent uploads run
+npx --yes usagemax sync
 ```
 
 The CLI checks npm's `latest` dist-tag at most twice per day. Run
 `usagemax update` to update a global installation through the package manager
 that launched it (Bun or npm). Add `--check` for a read-only check, or
 `--json` for automation. A command suffix such as `usagemax update sync` hands
-that command to the newest release without typing `@latest`. When `--check` or
-`--no-install` is present, the suffix is reported in JSON and never handed off;
-in a terminal, install the update and then run the printed command. Set
+that command to the newest release. If the installed CLI is current or ahead,
+it runs locally. `--check` and `--no-install` only report the command name and
+omit all arguments, including one-use codes. Set
 `USAGEMAX_AUTO_UPDATE=1` for an explicit automatic handoff. Use `--no-update-check` or set
 `USAGEMAX_DISABLE_UPDATE_CHECK=1` in offline environments. Interactive
 terminals show a small stderr progress line; JSON,
@@ -72,12 +75,32 @@ Relinking or renaming that installation rotates the key without creating a
 second device. Do not link two installations to the same copied or
 network-mounted log tree; cross-installation duplicate history is ambiguous.
 
+## Offline usage and spend
+
+`usagemax summary --days 7 --json` reads the last seven UTC days including today.
+Choose 1–365 days or omit the flag for 30 days. It includes Devin requests and
+all supported ccusage sources. No account or collector key is needed. Keep the
+output private if it contains custom model names. `estimatedCostMicros` is the
+known subtotal in millionths of a US dollar. A null estimate means pricing
+is unavailable. Check `unpricedTokens` for gaps. The dashboard can differ as
+the server applies refreshed rate cards and checks tier evidence.
+
+`sync --dry-run --offline-pricing` previews the upload plan before linking.
+With a saved checkpoint it previews the next sync. A saved upload takes
+precedence over a new scan. A preview never sends aggregates or creates a
+device identity.
+
+In 0.3.16, `link --json` returns a single object with `linked`, `sync`
+(`complete`, `skipped` or `failed`) and a nested `result` on successful upload.
+After an initial upload failure the link is retained. Run `usagemax sync` to resume.
+
 ## Commands
 
 ```text
 usagemax                         Sync changed local usage
 usagemax link <code> [options]   Link and sync a computer
 usagemax sync [options]          Reconcile local usage once
+usagemax summary [--days 30]     Inspect local tokens and estimates by model
 usagemax status                  Show local link state
 usagemax doctor                  Check discovered sources
 usagemax report [ccusage args]   Run a local ccusage report
@@ -185,7 +208,8 @@ set to keep the same path on scheduled syncs. In WSL, the collector can use the
 selected Windows user's database when there is no local Devin database.
 Node 22.13+, Bun, and systems with the `sqlite3`
 command can read it. Run `usagemax sync --full` to import retained history.
-Model names and token counts appear in workspace History. UsageMax estimates
+Incremental scans include the preceding UTC day to catch late writes. Duplicate
+copies of a request count once. Model names and token counts appear in workspace History. UsageMax estimates
 supported models at [Devin's published list rates](https://docs.devin.ai/desktop/models),
 including usage covered by a subscription or promotion.
 
@@ -337,7 +361,7 @@ confidence UI does not label inventory success as parser-certified history.
 Optional scheduling invokes the same process at low priority:
 
 ```bash
-bun install -g usagemax
+npm install --global usagemax            # or bun install -g usagemax
 usagemax service install                 # approximately every 15 minutes
 usagemax service install --every 30      # 5–1440 minutes
 usagemax service status
@@ -350,11 +374,17 @@ watcher, wake a sleeping computer, download packages per run, or replay missed
 intervals. Failures back off for up to six hours and the collector lock prevents
 overlapping syncs.
 
+`service status` and `doctor` report whether the job is pending, stale, in backoff,
+partially successful or healthy. A successful unchanged scan can have zero
+acknowledged operations. Reinstall the service after changing the runtime or
+source paths. Reinstalling resets the retry delay and preserves usage.
+
 ## Recovery and checkpoints
 
 Uploads are idempotent and resumable. Before network I/O, the CLI saves a
-bounded journal containing the current run, ordered operations, and next
-checkpoint in the user-only config directory. If a process or network request
+journal containing the current run, ordered operations, and next checkpoint
+in the user-only config directory. Each acknowledgment advances a small,
+checksummed cursor. A lost cursor safely replays saved operations. If a process or network request
 fails, rerun:
 
 ```bash

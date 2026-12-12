@@ -7,6 +7,7 @@ Running `usagemax` with no command is equivalent to `usagemax sync`. The collect
 
 | Command | Use it to |
 | --- | --- |
+| `usagemax summary --days 30` | Inspect local tokens and estimated spend by source and model, including Devin. |
 | `usagemax sync` | Reconcile recent changes and resume an interrupted upload. |
 | `usagemax sync --dry-run --explain` | See the scan plan and coverage status without uploading usage. |
 | `usagemax sync --full` | Rescan retained history, including newly discovered sources. |
@@ -19,6 +20,14 @@ Running `usagemax` with no command is equivalent to `usagemax sync`. The collect
 
 Commands that support `--json` keep result data on stdout. Use `--quiet` or `--no-progress` to suppress progress output. For exact flags, use `usagemax <command> --help`.
 
+## Preview usage before pairing
+
+CLI 0.3.16 adds `usagemax summary --days 7 --json` and supports `usagemax sync --dry-run --offline-pricing --explain` before linking. Check `usagemax --version` for availability. Both commands work offline after installation.
+
+Choose 1–365 UTC days including today. The summary uses bundled rates and shows how many tokens lack a local estimate. A null `estimatedCostMicros` means the price is unknown. Positive values are estimates in millionths of a US dollar. A synced dashboard can apply newer catalog prices.
+
+Starting with 0.3.16, `link --json` returns one result including the initial sync outcome. If the upload failed after linking, retry with `usagemax sync`. No new link code is needed.
+
 ## Use bundled pricing
 
 The CLI refreshes public model rates when a sync parses history. Use `usagemax sync --offline-pricing` to use the rates bundled with the CLI, or set `USAGEMAX_OFFLINE_PRICING=1` for scheduled runs. Sync still needs access to UsageMax to upload results.
@@ -26,11 +35,14 @@ The CLI refreshes public model rates when a sync parses history. Use `usagemax s
 ## Schedule sync
 
 ```bash
+npm install --global usagemax
 usagemax service install --every 15
 usagemax service status
 ```
 
 UsageMax uses LaunchAgents on macOS, systemd user timers on Linux or WSL, and Task Scheduler on Windows. Each scheduled run uses the current OS user's history. Run `usagemax service run` to exercise the installed sync locally. Use `usagemax service uninstall` to remove the schedule and retain local checkpoints.
+
+Run `usagemax doctor` to check scheduler health. A stale job can mean the computer was asleep. If it stays stale while the machine is awake, reinstall the service to refresh its runtime and paths. A partial scan means a source had read errors or warnings. Inspect it with `usagemax doctor --deep`.
 
 ## Update the CLI
 

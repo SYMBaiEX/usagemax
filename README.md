@@ -89,6 +89,10 @@ bunx usagemax sync --full               # reconcile all retained history
 bunx usagemax status --remote            # check the saved credential safely
 ```
 
+### Preview before linking
+
+With CLI 0.3.16 or later, run `usagemax summary --days 30` for a local breakdown of tokens, cache reads, estimated spend and pricing gaps. Run `usagemax sync --dry-run --offline-pricing --explain` to inspect the upload plan without an account. Both commands work offline after installation.
+
 ### CLI updates and progress
 
 The CLI checks npm's `latest` dist-tag at most twice per day. Run
@@ -107,7 +111,7 @@ UsageMax pins its [ccusage](https://github.com/ccusage/ccusage) dependency and
 uses the following adapters: Amp, Antigravity, Claude Code, Cline, Codebuff, Codex,
 DeepSeek Harness, GitHub Copilot CLI, Factory Droid, Gemini CLI, Goose, Grok Build, Hermes, Kilo
 Code, Kimi CLI, OpenClaw, OpenCode, Pi, Qwen Code, and ZCode. Named Pi-format
-stores are discovered as well.
+stores are discovered as well. A separate local SQLite reader counts Devin model requests, including SWE-2.0 and SWE-2.1.
 
 The collector recognizes supported provider overrides, bounded home locations,
 Claude Desktop sessions, `.cc-mirror`, renamed Claude/Codex backup folders, and
@@ -120,7 +124,7 @@ bunx usagemax doctor --deep --json   # retained-history audit
 bunx usagemax sync --archives        # one-time compressed-history recovery
 bunx usagemax report                 # local ccusage report
 bunx usagemax status --json          # version, coverage, checkpoints, and link state
-bunx usagemax update --json          # machine-readable npm release check
+bunx usagemax update --check --json  # machine-readable npm release check
 ```
 
 Full scans can catalog retained history from 2024 onward. A readable file
@@ -284,7 +288,8 @@ also needs a configured Convex development deployment.
 ```bash
 bun install
 bun run check       # lint, typecheck, tests, and production build
-bun run cli:pack    # verify the publishable CLI archive
+bun run cli:pack    # inspect the CLI archive
+bun run cli:verify  # install the tarball and exercise a synthetic sync
 ```
 
 For local web development, configure an ignored `.env.local`, then run

@@ -22,6 +22,7 @@ bun run lint
 bun run typecheck
 bun run test
 bun run cli:pack
+bun run cli:verify
 bun run build
 bun run docs:build
 git diff --check
@@ -46,6 +47,14 @@ git diff --check
       `/openapi.json`, health endpoint, CLI install, and one safe read-only
       user-facing path.
 - [ ] Report publication, deployment, and live verification separately.
+
+## npm collector
+
+- Set `SUPPORTED_CLI_VERSION` in `convex/lib.ts` to the version in `packages/cli/package.json` and `PRIOR_CLI_VERSION` to the current published fallback.
+- `bun run cli:verify` installs the tarball in a temporary project with lifecycle scripts disabled. It runs the actual parser against synthetic logs and a loopback server, interrupts a batch, resumes and checks an idle job. On Node 22.13+ it exercises Devin SQLite too.
+- After deploying Convex and the web app, run `node scripts/verify-cli-backend.mjs`. Health must advertise the candidate under `supportedCliVersion` and match the protocol and batch limits.
+- After explicit publication approval, run **Publish CLI** from main with the exact package version or publish the matching stable `vX.Y.Z` release. The workflow uses npm trusted publishing with provenance, publishes the tested tarball and compares registry hashes and the default tag.
+- Convex checks npm hourly. It only promotes the prepared release or the previous release. Registry failures retain the last known recommendation. Verify `recommendedCliVersion` in `/api/health` after the check.
 
 ## Rollback
 
