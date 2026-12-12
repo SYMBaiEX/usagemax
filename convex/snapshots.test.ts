@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import rateLimiterTest from "@convex-dev/rate-limiter/test";
 import { convexTest, type TestConvex } from "convex-test";
@@ -7,6 +10,9 @@ import schema from "./schema";
 import { collectorWriter } from "./collectorAccess";
 import { api, internal } from "./_generated/api";
 import { buildSnapshotPlan } from "../packages/cli/src/core.js";
+import { buildSnapshotUploadRequests } from "../packages/cli/src/upload.js";
+import { resumeUpload } from "../packages/cli/src/resume.js";
+import { requestSnapshot } from "../packages/cli/src/transport.js";
 
 const modules = import.meta.glob("./**/*.ts");
 const token = `umx_${"a".repeat(64)}`;
@@ -346,6 +352,61 @@ describe("authoritative collector snapshots", () => {
       expect((await post({ operation: "complete", runId: "wire" })).status).toBe(200);
       expect((await t.query(api.public.profile, { handle: "snapshot" }))?.stats?.totalTokens).toBe(101);
     } finally { vi.useRealTimers(); }
+  });
+
+  test("an interrupted CLI sync resumes through Convex HTTP with both Devin models priced exactly once", async () => {
+    const checkpointDirectory = await mkdtemp(join(tmpdir(), "umx-http-sync-"));
+    try {
+      const now = Date.now();
+      await seed(t, now);
+      const runId = "devin-resume";
+      const daily = [{ agent: "devin", period: "2026-11-28", modelBreakdowns: ["swe-2.0", "swe-2.1"].map(modelName =>
+        ({ modelName, inputTokens: 100, outputTokens: 20, cost: 0 })) }];
+      const plan = buildSnapshotPlan({ daily }, {}, {
+        runId, complete: false, pricingVersion: "ccusage@20.1.2:live-with-bundled-fallback:direct-v1", revision: now,
+      });
+      const { requests } = buildSnapshotUploadRequests({
+        runId, begin: { runId, mode: "incremental", partitionCount: plan.partitions.length, sourceCount: 1,
+          inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false },
+        partitions: plan.partitions,
+        sessions: [{ source: "devin", sessionKey: "a".repeat(64) }],
+      });
+      let disk = JSON.stringify({ token, deviceId: "01234567-89ab-4cde-8fab-0123456789ab", snapshots: {},
+        pendingSync: { version: 1, runId, cursor: 0, requests, checkpoint: { snapshots: plan.nextSnapshots } } });
+      const sent: string[] = [];
+      const path = "/v2/usage/snapshots";
+      const upload = () => resumeUpload(JSON.parse(disk), {
+        checkpointDirectory,
+        save: async (config: unknown) => { disk = JSON.stringify(config); },
+        request: (config: unknown, operation: string, payload: unknown) => requestSnapshot(path, config, operation, payload, {
+          attempts: 1,
+          fetchImpl: async (endpoint, init) => {
+            sent.push(String(init?.body));
+            const response = await t.fetch(String(endpoint), init);
+            if (sent.length === 3 && response.ok) throw new Error("connection lost after commit");
+            return response;
+          },
+        }),
+      });
+      await expect(upload()).rejects.toThrow("resume saved run devin-resume");
+      expect(JSON.parse(disk).snapshots).toEqual({});
+      await expect(upload()).resolves.toMatchObject({ uploadMetrics: { operationsAcknowledged: 2 } });
+      expect(sent.map(body => JSON.parse(body).operation)).toEqual(["begin", "sessions", "partitions", "partitions", "complete"]);
+      expect(sent[2]).toEqual(sent[3]);
+      expect(JSON.parse(disk)).not.toHaveProperty("pendingSync");
+      const stats = await t.run(ctx => ctx.db.query("profileStats").unique());
+      expect(stats).toMatchObject({ totalTokens: 240, sessions: 1 });
+      const rows = await t.run(ctx => ctx.db.query("dailyUsage").take(3));
+      expect(rows.map(row => row.model).sort()).toEqual(["swe-2.0", "swe-2.1"]);
+      for (const row of rows) {
+        expect(row).toMatchObject({ totalTokens: 120, costBasis: "estimated" });
+        expect(row.costMicros).toBeGreaterThan(0);
+      }
+      expect(stats?.totalCostMicros).toBe(rows.reduce((sum, row) => sum + row.costMicros, 0));
+      expect(buildSnapshotPlan({ daily }, JSON.parse(disk).snapshots, { complete: false }).partitions).toHaveLength(0);
+    } finally {
+      await rm(checkpointDirectory, { recursive: true, force: true });
+    }
   });
 
   test("HTTP snapshot endpoint accepts bounded session and partition batches", async () => {

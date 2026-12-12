@@ -4,7 +4,10 @@ export const PARTITION_BATCH_SIZE = 20;
 // protocol fields added by older/newer clients.
 export const MAX_PARTITION_REQUEST_BYTES = 1_500_000;
 
-/** Build a stable, replayable upload journal without reordering partition chunks. */
+/**
+ * Build a stable, replayable upload journal without reordering partition chunks.
+ * @param {{runId: string, begin: object, sessions?: object[], partitions?: object[]}} options
+ */
 export function buildSnapshotUploadRequests({ runId, begin, sessions = [], partitions = [] }) {
   if (partitions.length > 100_000) throw new Error("This sync exceeds the server limit of 100,000 usage partitions. No data was uploaded.");
   const requests = [{ operation: "begin", payload: begin }];
