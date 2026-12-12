@@ -14,6 +14,13 @@ export default defineSchema({
   ...productTables,
   ...officialPricingTables,
 
+  cliReleases: defineTable({
+    channel: v.literal("latest"),
+    version: v.string(),
+    integrity: v.string(),
+    observedAt: v.number(),
+  }).index("by_channel", ["channel"]),
+
   providerMeterFeeds: defineTable({
     workspaceId: v.id("workspaces"),
     ownerUserId: v.id("users"),
@@ -125,6 +132,7 @@ export default defineSchema({
     workosOrganizationId: v.optional(v.string()),
     workosUpdatedAt: v.optional(v.number()),
     accessDisabledAt: v.optional(v.number()),
+    collectorLinksRevokedAt: v.optional(v.number()),
     contractReference: v.optional(v.string()),
     enterpriseActivatedAt: v.optional(v.number()),
     companyDataPrivate: v.optional(v.boolean()),
@@ -660,6 +668,7 @@ export default defineSchema({
     runId: v.string(),
     mode: v.union(v.literal("incremental"), v.literal("full"), v.literal("archives")),
     baselineMode: v.optional(v.union(v.literal("apply"), v.literal("adopt-current"))),
+    requestedBaselineMode: v.optional(v.union(v.literal("apply"), v.literal("adopt-current"))),
     status: v.union(v.literal("scanning"), v.literal("uploading"), v.literal("complete"), v.literal("failed")),
     sourceCount: v.number(),
     partitionCount: v.number(),
@@ -703,6 +712,7 @@ export default defineSchema({
 
   snapshotReceipts: defineTable({
     collectorId: v.id("collectors"),
+    runId: v.optional(v.string()),
     partitionId: v.string(),
     payloadHash: v.string(),
     revision: v.number(),

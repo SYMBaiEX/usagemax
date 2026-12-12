@@ -127,6 +127,7 @@ test("uses Windows package-manager entrypoints without a shell", async () => {
     latest: "0.3.9",
     manager: "npm",
     platform: "win32",
+    env: { npm_execpath: "C:/Program Files/nodejs/node_modules/npm/bin/npm-cli.js" },
     spawnImpl: (command, args) => {
       calls.push({ command, args });
       queueMicrotask(() => child.emit("exit", 0));
@@ -134,7 +135,7 @@ test("uses Windows package-manager entrypoints without a shell", async () => {
     },
   });
   await result;
-  assert.deepEqual(calls[0], { command: "npm.cmd", args: ["install", "--global", "--prefer-online", "usagemax@0.3.9"] });
+  assert.deepEqual(calls[0], { command: process.execPath, args: ["C:/Program Files/nodejs/node_modules/npm/bin/npm-cli.js", "install", "--global", "--prefer-online", "usagemax@0.3.9"] });
 });
 
 test("quiet JSON updates discard child output instead of leaving pipes undrained", async () => {

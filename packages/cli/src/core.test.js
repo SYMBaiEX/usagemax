@@ -26,6 +26,10 @@ test("validates one-use link code and secure endpoints", () => {
   assert.ok(validHttpsUrl("https://example.com/v1/link"));
   assert.equal(validHttpsUrl("http://example.com/v1/link"), null);
   assert.ok(validHttpsUrl("http://localhost:3210/v1/link", { allowLocalhost: true }));
+  assert.ok(validHttpsUrl("http://[::1]:3210/v1/link", { allowLocalhost: true }));
+  assert.equal(validHttpsUrl("http://[::1]:3210/v1/link"), null);
+  assert.equal(validHttpsUrl("https://name:pass@example.com/v1/link"), null);
+  assert.equal(validHttpsUrl("http://name@localhost:3210/v1/link", { allowLocalhost: true }), null);
 });
 
 test("creates additive, idempotent usage deltas without content fields", () => {
@@ -399,6 +403,19 @@ test("daily snapshot timestamps never land later in the current UTC day", () => 
   }
 });
 
+test("combines split session bounds once without leaking identity or depending on report order", () => {
+  const part = metadata => ({ agent: "codex", period: "sensitive-path", metadata });
+  const first = "2026-09-14T11:00:00.000Z";
+  const last = "2026-09-15T02:00:00.000Z";
+  const session = [part({ firstActivity: first }), part({ lastActivity: last }), part({ firstActivity: last, lastActivity: first }), part({})];
+  const merged = buildSessionPlan({ session }, "device-1");
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].firstActivityAt, Date.parse(first));
+  assert.equal(merged[0].lastActivityAt, Date.parse(last));
+  assert.deepEqual(buildSessionPlan({ session: session.reverse() }, "device-1"), merged);
+  assert.doesNotMatch(JSON.stringify(merged), /sensitive-path/);
+});
+
 test("uploads only opaque session identities", () => {
   const sessions = buildSessionPlan({ session: [{ agent: "codex", period: "/private/project/session.jsonl", metadata: { lastActivity: "2026-09-14T12:00:00.000Z" } }] }, "device-1");
   assert.equal(sessions.length, 1);
@@ -458,6 +475,24 @@ test("incremental scan preserves old checkpoints for subsequent authoritative de
   const later = buildSnapshotPlan(today, incremental.nextSnapshots, { full: true });
   assert.equal(later.partitions.find((p) => p.day === "2026-09-14").rows[0].current.totalTokens, 0);
   assert.equal(Object.keys(later.nextSnapshots).length, 1);
+});
+
+test("fewer verified Devin request IDs preserve the prior count without hiding new tokens", () => {
+  const report = (inputTokens, requests) => ({ daily: [{
+    agent: "devin", period: "2026-11-29", modelBreakdowns: [{ modelName: "swe-2.1", inputTokens, requests }],
+  }] });
+  const { nextSnapshots } = buildSnapshotPlan(report(50, 2), {}, { complete: false });
+  const key = Object.keys(nextSnapshots)[0];
+  for (const requests of [undefined, 0, 1]) {
+    const updated = buildSnapshotPlan(report(110, requests), nextSnapshots, { complete: false });
+    assert.equal(updated.nextSnapshots[key].requests, 2);
+    assert.equal(updated.nextSnapshots[key].totalTokens, 110);
+    assert.deepEqual(updated.partitions[0].rows[0].current, updated.nextSnapshots[key]);
+    assert.deepEqual(updated.regressions, [key]);
+    assert.equal(buildSnapshotPlan(report(110, requests), updated.nextSnapshots, { complete: false }).partitions.length, 0);
+  }
+  assert.deepEqual(buildSnapshotPlan(report(10, 1), nextSnapshots, { complete: false }).nextSnapshots, nextSnapshots);
+  assert.equal(buildSnapshotPlan(report(110, 1), nextSnapshots, { complete: true }).nextSnapshots[key].requests, 1);
 });
 
 test("every independent counter regression protects its checkpoint vector", () => {

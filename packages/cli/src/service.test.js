@@ -224,3 +224,28 @@ test("native macOS scheduler starts and exits an isolated disabled collector", {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("scheduled health separates an idle machine, a partial scan, a repaired installation and a stalled job", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "usagemax-health-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const runtime = { ...options, directory, home: directory, platform: "linux", executeCommand: async () => {} };
+  const health = async () => (await manageService("status", runtime)).health;
+  const settings = join(directory, "service.json");
+  const old = Date.now() - 86400000;
+  await writeFile(settings, JSON.stringify({ installedAt: new Date(old).toISOString(), minutes: 5 }));
+  assert.equal(await health(), "stale");
+  const run = async () => ({ scanned: true, devinReadFailed: true, changedRows: 5, sources: ["private-source"], token: "sensitive", cliVersion: "0.3.16", uploadMetrics: { operationsAcknowledged: 4 } });
+  const result = await runScheduledSync(directory, run);
+  assert.equal(result.acknowledged, 4);
+  assert.equal(result.lastSuccessAt, null);
+  assert.equal(await health(), "partial");
+  assert.doesNotMatch(await readFile(join(directory, "service-state.json"), "utf8"), /sensitive|private-source/);
+  await runScheduledSync(directory, async () => { throw new Error("private-value"); }, { now: () => Date.now() - 1000 });
+  assert.equal(await health(), "backoff");
+  await writeFile(settings, JSON.stringify({ installedAt: new Date().toISOString(), minutes: 5 }));
+  assert.equal(await health(), "pending");
+  const idle = await runScheduledSync(directory, async () => ({ scanned: false, inventoryComplete: true, coverageStatus: "partial" }));
+  assert.equal(idle.scanned, false);
+  assert.equal(await health(), "ok");
+  assert.equal((await manageService("status", { ...runtime, executeCommand: async () => { throw new Error("missing"); } })).health, "unreachable");
+});

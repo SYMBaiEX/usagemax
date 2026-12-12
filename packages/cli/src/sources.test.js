@@ -6,6 +6,44 @@ import test from "node:test";
 
 import { ccusageEnvironment, ccusageHome, devinDatabases, discoverProviderArchives, discoverWslWindowsHomeStatus, LARGE_JSONL_WARNING_BYTES, sourceDefinitions, sourceInventory, SUPPORTED_SOURCES } from "./sources.js";
 
+test("large inventories are deterministic across batches, boundaries and late file changes", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "usagemax-inventory-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessions = path.join(home, ".codex", "sessions");
+  await mkdir(sessions, { recursive: true });
+  const file = index => path.join(sessions, String(index).padStart(3, "0") + ".jsonl");
+  await Promise.all(Array.from({ length: 67 }, (_, i) => writeFile(file(i), "{}\n")));
+  await writeFile(path.join(sessions, "ignored.txt"), "ignored");
+  const scan = maxFiles => sourceInventory({ home, cwd: home, env: { HOME: home }, maxFiles });
+  const baseline = await scan(67);
+  assert.equal(baseline.files, 67);
+  assert.equal(baseline.complete, true);
+  assert.deepEqual(await scan(), baseline);
+  const limited = await scan(33);
+  assert.equal(limited.files, 33);
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.complete, false);
+  await writeFile(file(0), "{}\n{}\n");
+  assert.notEqual((await scan()).fingerprint, baseline.fingerprint);
+  assert.deepEqual(await scan(33), limited);
+});
+
+test("additional Kilo databases retain configured roots without requiring absent defaults", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "usagemax-kilo-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const other = path.join(home, "another-home");
+  const env = { HOME: home, USAGEMAX_ADDITIONAL_HOME: other };
+  assert.equal((await ccusageEnvironment({ env })).KILO_DATA_DIR, undefined);
+  const root = path.join(other, ".local", "share", "kilo");
+  await mkdir(root, { recursive: true });
+  await writeFile(path.join(root, "kilo.db"), "fixture");
+  const merged = await ccusageEnvironment({ env });
+  assert.equal(merged.KILO_DATA_DIR, root);
+  assert.deepEqual((await sourceInventory({ env: merged, cwd: home })).sources, ["kilo"]);
+  const custom = path.join(home, "custom");
+  assert.equal((await ccusageEnvironment({ env: { ...env, KILO_DATA_DIR: custom } })).KILO_DATA_DIR, [custom, root].join(","));
+});
+
 test("matches ccusage home precedence on Windows and POSIX", () => {
   assert.equal(ccusageHome({ HOME: "/linux", USERPROFILE: "C:\\Users\\me" }), "/linux");
   assert.equal(ccusageHome({ USERPROFILE: "C:\\Users\\me" }), "C:\\Users\\me");

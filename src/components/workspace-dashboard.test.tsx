@@ -33,7 +33,7 @@ test.each(["loading", "error"] as const)("renders the dashboard when the Convex 
   }));
   const html = renderToStaticMarkup(
     <ConvexProvider client={client}>
-      <WorkspaceDashboard retentionDays={30} personal canExport />
+      <WorkspaceDashboard retentionDays={30} personal canExport canLink />
     </ConvexProvider>,
   );
   expect(html).toContain(state === "loading" ? "Loading usage overview" : "Period analytics are unavailable");

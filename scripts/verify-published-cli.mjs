@@ -33,6 +33,12 @@ async function verifyRegistryTarball(local) {
     const metadata = await registryResponse(`/${pkg.name}/${pkg.version}`);
     let status = metadata.status;
     if (metadata.ok) {
+      const latest = await registryResponse(`/${pkg.name}/latest`);
+      if (latest.ok && (await latest.json()).version !== pkg.version) {
+        if (index === delays.length - 1) throw new Error("Published version did not become npm latest.");
+        continue;
+      }
+      assert.ok(latest.ok, "Could not verify npm latest");
       const release = await metadata.json();
       assert.equal(release.version, pkg.version);
       assert.equal(release.dist?.tarball, `https://registry.npmjs.org${tarballPath}`);

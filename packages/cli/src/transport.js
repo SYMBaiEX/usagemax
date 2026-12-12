@@ -51,7 +51,7 @@ export function collectorStatusView(httpStatus, value, secret) {
   if (body.writeOnly === true) view.writeOnly = true;
   if (body.activation === "not_required") view.activation = body.activation;
   if (body.expiresAt === null) view.expiresAt = null;
-  if (Array.isArray(body.scopes)) view.scopes = body.scopes.filter((scope) => typeof scope === "string").slice(0, 16);
+  if (Array.isArray(body.scopes)) view.scopes = body.scopes.filter((scope) => typeof scope === "string").slice(0, 16).map((scope) => safeText(scope, secret));
   if (body.scopeStatus === "valid" || body.scopeStatus === "missing_telemetry_write") view.scopeStatus = body.scopeStatus;
   if (typeof body.ingestAuthorized === "boolean") view.ingestAuthorized = body.ingestAuthorized;
   if (typeof body.deviceBinding === "string" && deviceBindings.has(body.deviceBinding)) view.deviceBinding = body.deviceBinding;
@@ -79,6 +79,7 @@ export async function requestCollectorStatus(endpoint, config, {
   try {
     response = await fetchImpl(endpoint, {
       method: "GET",
+      redirect: "error",
       headers: {
         authorization: `Bearer ${config.token}`,
         ...(config.deviceId ? { "x-usagemax-device-id": config.deviceId } : {}),
@@ -128,6 +129,7 @@ export async function requestTelemetrySmokeTest(endpoint, config, {
   try {
     response = await fetchImpl(endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         authorization: `Bearer ${config.token}`,
         "content-type": "application/json",
@@ -184,11 +186,12 @@ export async function requestSnapshot(endpoint, config, operation, payload, {
     try {
       response = await postCollectorJson(endpoint, config, body, { timeout, fetchImpl });
       result = await response.json().catch(() => null);
-      if (response.ok && result?.ok === true) return result;
-      retryable = response.ok || response.status === 429 || response.status >= 500
+      if (response.ok && result?.ok === true && (result.runId === undefined || result.runId === payload.runId)) return result;
+      retryable = response.ok || response.status === 408 || response.status === 429 || response.status >= 500
         || (operation === "complete" && response.status === 409
           && String(result?.error).toLowerCase() === "snapshot_run_incomplete");
-      const code = typeof result?.error === "string" ? result.error.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80) : "invalid_response";
+      const code = typeof result?.error === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(result.error)
+        ? safeText(result.error, config.token) : "invalid_response";
       const advice = response.status === 401 ? " Link this computer again."
         : response.status === 403 ? " Check workspace membership and collector permissions."
         : response.status === 409 ? " The saved run needs reconciliation; do not delete its checkpoint or repeatedly start new runs."

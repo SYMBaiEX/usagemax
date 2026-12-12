@@ -298,32 +298,43 @@ export const beginRun = internalMutation({
       .withIndex("by_collectorId_and_runId", (q) => q.eq("collectorId", collector._id).eq("runId", args.runId))
       .unique();
     if (prior?.status === "failed") throw new ConvexError("SNAPSHOT_RUN_EXPIRED");
-    if (prior) return { replay: true, status: prior.status, acceptedPartitions: prior.acceptedPartitions };
+    const manifest = {
+      mode: args.mode,
+      sourceCount: Math.max(0, Math.round(args.sourceCount)),
+      partitionCount: Math.max(0, Math.round(args.partitionCount)),
+      inventoryComplete: args.inventoryComplete,
+      inventoryErrors: Math.max(0, Math.round(args.inventoryErrors)),
+      inventoryTruncated: args.inventoryTruncated,
+      coverageStartDay: args.coverageStartDay,
+      coverageEndDay: args.coverageEndDay,
+    };
+    const requestedBaselineMode = args.requestedBaselineMode ?? "apply";
+    const parserCoverageCertified = args.parserCoverageCertified ?? false;
+    if (prior) {
+      // Older runs recorded only the effective baseline, which can differ
+      // from the request after the collector's first successful import.
+      if (Object.entries(manifest).some(([key, value]) => prior[key as keyof typeof manifest] !== value)
+          || (prior.parserCoverageCertified ?? false) !== parserCoverageCertified
+          || (prior.requestedBaselineMode !== undefined && prior.requestedBaselineMode !== requestedBaselineMode)) {
+        throw new ConvexError("SNAPSHOT_MANIFEST_CONFLICT");
+      }
+      return { replay: true, status: prior.status, acceptedPartitions: prior.acceptedPartitions };
+    }
     await enforceCollectorRateLimit(ctx, String(collector._id));
-    const baselineMode = collector.snapshotBaselineMode !== undefined
-        ? "apply" as const
-        : args.requestedBaselineMode === "adopt-current"
-          ? "adopt-current" as const
-          : "apply" as const;
+    const baselineMode = collector.snapshotBaselineMode !== undefined ? "apply" : requestedBaselineMode;
     await ctx.db.insert("snapshotRuns", {
       workspaceId: collector.workspaceId,
       profileId: collector.profileId,
       collectorId: collector._id,
       runId: args.runId,
-      mode: args.mode,
+      ...manifest,
+      parserCoverageCertified,
+      requestedBaselineMode,
       baselineMode,
       status: "uploading",
-      sourceCount: Math.max(0, Math.round(args.sourceCount)),
-      partitionCount: Math.max(0, Math.round(args.partitionCount)),
       acceptedPartitions: 0,
       changedRows: 0,
       correctionRows: 0,
-      inventoryComplete: args.inventoryComplete,
-      inventoryErrors: Math.max(0, Math.round(args.inventoryErrors)),
-      inventoryTruncated: args.inventoryTruncated,
-      parserCoverageCertified: args.parserCoverageCertified ?? false,
-      coverageStartDay: args.coverageStartDay,
-      coverageEndDay: args.coverageEndDay,
       startedAt: args.now,
       updatedAt: args.now,
     });
@@ -346,16 +357,33 @@ export const commitSessions = internalMutation({
   },
   handler: async (ctx, args) => {
     const collector = await collectorForKey(ctx, args.keyHash, args.installationIdHash);
+    if (args.sessions.length > 250) throw new ConvexError("INVALID_SESSION_BATCH");
     await enforceCollectorRateLimit(ctx, String(collector._id), args.sessions.length);
     const run = await ctx.db.query("snapshotRuns").withIndex("by_collectorId_and_runId", (q) =>
       q.eq("collectorId", collector._id).eq("runId", args.runId),
     ).unique();
     if (!run || run.status === "failed") throw new ConvexError("SNAPSHOT_RUN_EXPIRED");
-    let inserted = 0;
+    // Coalesce before issuing concurrent reads. Two occurrences of a new
+    // session must contribute just one insert and retain both time bounds.
+    const unique = new Map<string, typeof sessionValidator.type>();
     for (const session of args.sessions) {
-      const prior = await ctx.db.query("collectorSessions").withIndex("by_collectorId_and_source_and_sessionKey", (q) =>
+      const key = JSON.stringify([session.source, session.sessionKey]);
+      const previous = unique.get(key);
+      unique.set(key, previous ? {
+        ...session,
+        firstActivityAt: minOptional(previous.firstActivityAt, session.firstActivityAt),
+        lastActivityAt: maxOptional(previous.lastActivityAt, session.lastActivityAt),
+      } : session);
+    }
+    const sessions = [...unique.values()];
+    const existing = await Promise.all(sessions.map(session =>
+      ctx.db.query("collectorSessions").withIndex("by_collectorId_and_source_and_sessionKey", (q) =>
         q.eq("collectorId", collector._id).eq("source", session.source).eq("sessionKey", session.sessionKey),
-      ).unique();
+      ).unique(),
+    ));
+    let inserted = 0;
+    for (const [index, session] of sessions.entries()) {
+      const prior = existing[index];
       if (prior) {
         const firstActivityAt = minOptional(prior.firstActivityAt, session.firstActivityAt);
         const lastActivityAt = maxOptional(prior.lastActivityAt, session.lastActivityAt);
@@ -466,9 +494,10 @@ async function commitBatch(ctx: MutationCtx, batch: Batch, partitions: Partition
     const receipt = receipts[index];
     const pending = fresh.get(partition.partitionId);
     if (receipt || pending) {
-      // The wire hash covers content, but the revision is carried separately.
+      // The wire hash covers content, but neither revision nor run identity.
       const prior = receipt ?? pending!.partition;
-      if (prior.payloadHash !== partition.payloadHash || prior.revision !== partition.revision) {
+      if (prior.payloadHash !== partition.payloadHash || prior.revision !== partition.revision
+          || (receipt?.runId !== undefined && receipt.runId !== batch.runId)) {
         throw new ConvexError("IDEMPOTENCY_CONFLICT");
       }
       result.replays++;
@@ -531,12 +560,13 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
     }
     // A completed singleton needs no extra manifest. Its head still prevents a
     // second initial chunk with a different id bypassing the original receipt.
-    if (head?.runId === args.runId && !cleaning && args.chunkIndex === 0) {
+    if (head?.runId === args.runId && !cleaning && (args.chunkIndex ?? 0) === 0) {
       throw new ConvexError("SNAPSHOT_CHUNK_OUT_OF_ORDER");
     }
     // Each fresh chunk consumes one declared slot. A bad final partition
     // rolls back the transaction, including earlier chunks in this batch.
-    if (!cleaning && run.acceptedPartitions >= run.partitionCount) throw new ConvexError("SNAPSHOT_MANIFEST_CONFLICT");
+    const chunksRemaining = (args.chunkCount ?? 1) - (args.chunkIndex ?? 0);
+    if (!cleaning && run.acceptedPartitions + chunksRemaining > run.partitionCount) throw new ConvexError("SNAPSHOT_MANIFEST_CONFLICT");
     if (!head) await ctx.db.insert("snapshotPartitionHeads", { collectorId: collector._id, source: args.source, day: args.day, runId: args.runId, revision: args.revision });
     else if (head.runId !== args.runId) await ctx.db.patch(head._id, { runId: args.runId, revision: args.revision });
     if (!/^\d{4}-\d{2}-\d{2}$/.test(args.day) || args.rows.length > 100) throw new ConvexError("INVALID_SNAPSHOT_PARTITION");
@@ -580,13 +610,19 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
     }> = [];
     for (const row of uniqueRows.values()) {
       const prior = priorSnapshots.find((candidate) => candidate.provider === row.provider && candidate.model === row.model);
+      if (prior?.seenRunId === args.runId) throw new ConvexError("DUPLICATE_SNAPSHOT_ROW");
       if (prior?.costBasis === "reported" && row.costBasis !== "reported") continue;
+      // A collector predating Devin request IDs sends zero even on a day
+      // with new tokens. Preserve the verified count before pricing or
+      // comparing usage. Only a certified reconciliation can lower it.
+      const knownRequests = prior?.requests ?? row.previous.requests;
+      let current = !certified && args.source === "devin" && row.current.requests < knownRequests
+        ? { ...row.current, requests: knownRequests } : row.current;
       const base = run.baselineMode === "adopt-current"
-        ? row.current
+        ? current
         : prior
           ? Object.fromEntries(counterFields.map((field) => [field, prior[field]])) as Counters
           : row.previous;
-      let current = row.current;
       let basis = row.costBasis;
       let priceCorrection: Doc<"collectorUsageSnapshots">["priceCorrection"];
       let unavailable = false;
@@ -864,6 +900,7 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
 
     await ctx.db.insert("snapshotReceipts", {
       collectorId: collector._id,
+      runId: args.runId,
       partitionId: args.partitionId,
       payloadHash: args.payloadHash,
       revision: args.revision,
@@ -1048,9 +1085,13 @@ export const completeRun = internalMutation({
     const coverageStatus = run.mode !== "full" || !run.inventoryComplete || run.inventoryTruncated || run.inventoryErrors > 0
       ? "partial" as const
       : run.parserCoverageCertified ? "complete" as const : "unverified" as const;
+    // Cleanup can complete after a newer scan has already begun. Keep the
+    // earlier run's totals, without assigning its coverage to the newer run.
+    const isLatest = !collector.lastSyncRunId || collector.lastSyncRunId === args.runId;
     const completion = {
       lastSyncAt: Math.max(stats.lastSyncAt ?? 0, args.now),
-      sessionCoverage: coverageStatus === "complete" ? "complete" as const : "partial" as const,
+      sessionCoverage: !isLatest ? stats.sessionCoverage
+        : coverageStatus === "complete" ? "complete" as const : "partial" as const,
     };
     if (workspace?.workosOrganizationId || stats.deviceCount > 1) {
       // Every collector keeps its exact completion time. Concurrent devices
@@ -1069,19 +1110,21 @@ export const completeRun = internalMutation({
     await ctx.db.patch(collector._id, {
       lastSeenAt: Math.max(collector.lastSeenAt ?? 0, args.now),
       lastSuccessAt: Math.max(collector.lastSuccessAt ?? 0, args.now),
-      lastSyncRunId: args.runId,
-      lastSyncPhase: "complete",
       lastFullSyncAt: run.mode === "full" || run.mode === "archives"
         ? Math.max(collector.lastFullSyncAt ?? 0, args.now) : collector.lastFullSyncAt,
-      coverageStatus,
-      parserCoverageCertified: run.parserCoverageCertified ?? false,
-      coverageStartDay: run.coverageStartDay,
-      coverageEndDay: run.coverageEndDay,
-      inventoryComplete: run.inventoryComplete,
-      inventoryErrors: run.inventoryErrors,
-      inventoryTruncated: run.inventoryTruncated,
-      sourceCount: run.sourceCount,
-      unresolvedCorrections: 0,
+      ...(isLatest ? {
+        lastSyncRunId: args.runId,
+        lastSyncPhase: "complete" as const,
+        coverageStatus,
+        parserCoverageCertified: run.parserCoverageCertified ?? false,
+        coverageStartDay: run.coverageStartDay,
+        coverageEndDay: run.coverageEndDay,
+        inventoryComplete: run.inventoryComplete,
+        inventoryErrors: run.inventoryErrors,
+        inventoryTruncated: run.inventoryTruncated,
+        sourceCount: run.sourceCount,
+        unresolvedCorrections: 0,
+      } : {}),
       snapshotBaselineEstablishedAt: collector.snapshotBaselineEstablishedAt ?? args.now,
       snapshotBaselineMode: collector.snapshotBaselineMode ?? (run.baselineMode === "adopt-current" ? "legacy_adopted" : "native"),
     });
@@ -1097,13 +1140,15 @@ export const failRun = internalMutation({
     const run = await ctx.db.query("snapshotRuns").withIndex("by_collectorId_and_runId", (q) =>
       q.eq("collectorId", collector._id).eq("runId", args.runId),
     ).unique();
-    if (!run || run.status === "complete") return { recorded: false };
+    if (!run || run.status === "complete" || run.status === "failed") return { recorded: false };
     await ctx.db.patch(run._id, { status: "failed", failureCode: args.failureCode.slice(0, 80), updatedAt: args.now });
-    await ctx.db.patch(collector._id, {
-      lastFailureAt: args.now,
-      lastFailureCode: args.failureCode.slice(0, 80),
-      lastSyncPhase: "failed",
-    });
+    if (!collector.lastSyncRunId || collector.lastSyncRunId === args.runId) {
+      await ctx.db.patch(collector._id, {
+        lastFailureAt: args.now,
+        lastFailureCode: args.failureCode.slice(0, 80),
+        lastSyncPhase: "failed",
+      });
+    }
     return { recorded: true };
   },
 });

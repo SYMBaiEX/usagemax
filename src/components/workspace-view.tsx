@@ -396,6 +396,7 @@ export function Workspace({ tab = "Overview", billingStatus, usageFilters }: Wor
       </div>
     );
   const cap = overview.capabilities;
+  const canLink = !overview.deletionPending && Boolean(cap["collectors:self"] || cap["collectors:manage"]);
   const tierLabel = overview.policy.enterprise
     ? "Enterprise"
     : overview.policy.tier === "team" ? "Team operations" : "Free workspace";
@@ -510,11 +511,12 @@ export function Workspace({ tab = "Overview", billingStatus, usageFilters }: Wor
               className={styles.body}
               key={`${overview.workspace.id}:${selected}:${usageFilters ? workspaceUsageHref(usageFilters) : ""}`}
             >
-              {selected === "Usage" && <Usage canExport={cap["data:export"]} initialFilters={usageFilters} />}
+              {selected === "Usage" && <Usage canLink={canLink} canExport={cap["data:export"]} initialFilters={usageFilters} />}
               {selected === "Overview" && (
                 cap["finance:read"] ? (
                   <>
                     <WorkspaceDashboard
+                      canLink={canLink}
                       defaultRange={preferences?.defaultRange}
                       retentionDays={overview.workspace.retentionDays}
                       personal={!overview.workspace.organizationId}
@@ -556,7 +558,7 @@ export function Workspace({ tab = "Overview", billingStatus, usageFilters }: Wor
 
 const overviewUpdates = { updates: { query: api.personal.overviewUpdates, args: {} } };
 
-function WorkspaceUpdates({ overview: { capabilities } }: { overview: Overview }) {
+function WorkspaceUpdates({ overview: { capabilities, deletionPending } }: { overview: Overview }) {
   const { updates } = useQueries(overviewUpdates) as {
     updates?: FunctionReturnType<typeof api.personal.overviewUpdates> | Error;
   };
@@ -588,7 +590,7 @@ function WorkspaceUpdates({ overview: { capabilities } }: { overview: Overview }
           </ul> : <p className={styles.hint}>No unread notifications.</p>}
         </Panel>
       )}
-      {!finance && capabilities["collectors:self"] && (
+      {!finance && !deletionPending && (capabilities["collectors:self"] || capabilities["collectors:manage"]) && (
         <Panel title="My computers" action={<Link className={styles.textButton} href={connectComputerHref}>Link a computer</Link>}>
           {updates.devices.length ? <>
             <p className={styles.hint}>Up to five recently linked devices. <Link className={styles.textButton} href="/account#account-devices">Manage devices</Link></p>
@@ -787,7 +789,7 @@ function Billing({ overview, status }: { overview: Overview; status?: string }) 
   );
 }
 
-function Usage({ canExport, initialFilters }: { canExport: boolean; initialFilters?: WorkspaceUsageFilters }) {
+function Usage({ canLink, canExport, initialFilters }: { canLink: boolean; canExport: boolean; initialFilters?: WorkspaceUsageFilters }) {
   const preferences = useQuery(api.personal.preferences, {});
   return (
     <>
@@ -798,7 +800,7 @@ function Usage({ canExport, initialFilters }: { canExport: boolean; initialFilte
           <a className={styles.usageAction} href="#saved-usage-views">Saved views</a>
         </>
       } />
-      {preferences ? <UsageHistory defaultRange={preferences.defaultRange} canExport={canExport} initialFilters={initialFilters} />
+      {preferences ? <UsageHistory canLink={canLink} defaultRange={preferences.defaultRange} canExport={canExport} initialFilters={initialFilters} />
         : <LoadingState label="Loading preferences…" />}
     </>
   );
@@ -899,10 +901,12 @@ function ProviderUsage({ from, through, validRange, canExport }: { from: string;
 }
 
 function UsageHistory({
+  canLink,
   defaultRange,
   canExport,
   initialFilters,
 }: {
+  canLink: boolean;
   canExport: boolean;
   defaultRange: "7d" | "30d" | "90d" | "all";
   initialFilters?: WorkspaceUsageFilters;
@@ -1073,7 +1077,7 @@ function UsageHistory({
           </>
         ) : (
           <Empty>
-            {stats?.firstDay ? "No model usage matches these filters. Try a wider date range or reset the filters." : <>No model usage has arrived yet. <Link href={connectComputerHref}>Link a computer</Link> or <Link href={connectTelemetryHref}>connect a telemetry source</Link>.</>}
+            {stats?.firstDay ? "No model usage matches these filters. Try a wider date range or reset the filters." : !canLink ? "No model usage has arrived yet. Ask a workspace administrator to check connected sources." : <>No model usage has arrived yet. <Link href={connectComputerHref}>Link a computer</Link> or <Link href={connectTelemetryHref}>connect a telemetry source</Link>.</>}
           </Empty>
         )}
         {validRange && !updating && <More status={rows.status} load={rows.loadMore} />}

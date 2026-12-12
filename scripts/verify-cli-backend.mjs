@@ -4,7 +4,10 @@ const pkg = JSON.parse(await readFile(new URL("../packages/cli/package.json", im
 const response = await fetch("https://usagemax.com/api/health", { signal: AbortSignal.timeout(15_000), redirect: "error", cache: "no-store" });
 if (!response.ok) throw new Error("Production health check failed; do not publish CLI.");
 const health = await response.json();
-if (!health.ok || health.collector?.snapshotChunks !== true || health.collector?.maxChunkRows !== 100 || health.collector?.recommendedCliVersion !== pkg.version) {
+const { collector } = health;
+if (!health.ok || collector?.snapshotProtocol !== 2 || collector.snapshotChunks !== true
+    || collector.maxChunkRows !== 100 || collector.maxPartitionsPerRequest !== 20
+    || collector.maxSessionsPerRequest !== 250 || collector.supportedCliVersion !== pkg.version) {
   throw new Error("Deploy and verify the matching backend before publishing this CLI version.");
 }
 console.log(`Production backend supports UsageMax ${pkg.version}.`);

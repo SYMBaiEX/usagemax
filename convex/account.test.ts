@@ -203,6 +203,54 @@ describe("WorkOS-backed accounts", () => {
     await expect(member.action(api.account.createDeviceLink, { name: "Allowed" })).resolves.toHaveProperty("code");
   });
 
+  test("members can review and cancel only their own unused links, without returning a code", async () => {
+    const admin = t.withIdentity({ subject: "link-admin", issuer: "test", org_id: "org_links", role: "admin" });
+    await admin.mutation(api.account.ensureProfile, { handle: "pairing-guard" });
+    const member = t.withIdentity({ subject: "link-member", issuer: "test", org_id: "org_links", role: "member" });
+    await member.mutation(api.account.ensureProfile, { handle: "ignored" });
+    const link = await member.action(api.account.createDeviceLink, { name: "Notebook" });
+    const args = { linkId: link.linkId };
+    expect((await admin.query(api.account.current, {}))?.pendingLinks).toEqual([]);
+    expect((await member.query(api.account.current, {}))?.pendingLinks).toEqual([
+      { id: link.linkId, deviceName: "Notebook", expiresAt: link.expiresAt },
+    ]);
+    await expect(admin.mutation(api.account.cancelDeviceLink, args)).rejects.toThrow("LINK_UNAVAILABLE");
+    await member.mutation(api.account.cancelDeviceLink, args);
+    expect(await member.query(api.account.deviceLinkStatus, args)).toBeNull();
+    await expect(t.mutation(internal.account.redeemDeviceLink, {
+      codeHash: await sha256(link.code), keyHash: "ignored", keyPrefix: "umx", now: Date.now(),
+    })).rejects.toThrow("INVALID_LINK_CODE");
+  });
+
+  test("an emergency cutoff invalidates all members' links even before the first upload and immediately frees slots", async () => {
+    const admin = t.withIdentity({ subject: "admin", issuer: "test", org_id: "org_cutoff", role: "admin" });
+    await admin.mutation(api.account.ensureProfile, { handle: "cutoff" });
+    const member = t.withIdentity({ subject: "member", issuer: "test", org_id: "org_cutoff", role: "member" });
+    await member.mutation(api.account.ensureProfile, { handle: "ignored" });
+    const issue = () => member.action(api.account.createDeviceLink, { name: "Notebook" });
+    const redeem = async (code: string) => t.mutation(internal.account.redeemDeviceLink, {
+      codeHash: await sha256(code), keyHash: "key", keyPrefix: "umx", now: Date.now(),
+    });
+    const first = await issue();
+    await issue();
+    await issue();
+    await expect(admin.mutation(api.account.revokeAllCollectors, {})).resolves.toEqual({ revoked: 0 });
+    expect(await member.query(api.account.deviceLinkStatus, { linkId: first.linkId })).toBeNull();
+    expect((await member.query(api.account.current, {}))?.pendingLinks).toEqual([]);
+    await expect(redeem(first.code)).rejects.toThrow("INVALID_LINK_CODE");
+    const fresh = await issue();
+    await expect(redeem(fresh.code)).resolves.toHaveProperty("collectorId");
+    await expect(member.mutation(api.account.cancelDeviceLink, { linkId: fresh.linkId })).rejects.toThrow("LINK_UNAVAILABLE");
+    const stale = await issue();
+    await t.run(async ctx => {
+      const link = await ctx.db.get(stale.linkId);
+      const membership = (await ctx.db.query("workspaceMemberships").take(2))
+        .find(row => row.userId === link!.userId && row.workspaceId === link!.workspaceId);
+      await ctx.db.patch(membership!._id, { role: "viewer", authorizationChangedAt: Date.now() + 1000 });
+    });
+    await expect(redeem(stale.code)).rejects.toThrow("INVALID_LINK_CODE");
+  });
+
   test("counts all active installations after revocations, including relinks at capacity", async () => {
     const session = t.withIdentity({ subject: "device-limit", issuer: "test" });
     await session.mutation(api.account.ensureProfile, { handle: "device-limit" });
@@ -373,6 +421,23 @@ describe("WorkOS-backed accounts", () => {
       installationIdHash,
       now: Date.now(),
     });
+    await t.run(async ctx => {
+      const collector = (await ctx.db.get(first.collectorId))!;
+      await ctx.db.patch(first.collectorId, {
+        lastSyncRunId: "failed", lastSyncPhase: "failed", coverageStatus: "complete",
+        lastFullSyncAt: Date.now(), sourceCount: 2, snapshotBaselineMode: "native",
+      });
+      await ctx.db.insert("snapshotRuns", {
+        workspaceId: collector.workspaceId, profileId: collector.profileId, collectorId: first.collectorId,
+        runId: "failed", mode: "full", status: "failed", sourceCount: 2, partitionCount: 2,
+        acceptedPartitions: 1, changedRows: 0, correctionRows: 0, inventoryComplete: true,
+        inventoryErrors: 0, inventoryTruncated: false, parserCoverageCertified: true,
+        startedAt: Date.now(), updatedAt: Date.now(),
+      });
+    });
+    expect((await session.query(api.account.current, {}))?.coverage).toMatchObject({
+      deviceName: "Original name", phase: "failed", status: "partial",
+    });
     const secondLink = await session.action(api.account.createDeviceLink, { name: "Renamed in UI" });
     const second = await t.mutation(internal.account.redeemDeviceLink, {
       codeHash: await sha256(secondLink.code),
@@ -385,7 +450,11 @@ describe("WorkOS-backed accounts", () => {
     expect(second.collectorId).toBe(first.collectorId);
     const account = await session.query(api.account.current, {});
     expect(account?.collectors).toHaveLength(1);
-    expect(account?.collectors[0]).toMatchObject({ name: "Renamed in UI", keyPrefix: "umx_second" });
+    expect(account?.collectors[0]).toMatchObject({ name: "Renamed in UI", keyPrefix: "umx_second", coverageStatus: "not_assessed" });
+    expect(account?.collectors[0]?.lastSyncPhase).toBeUndefined();
+    expect(account?.coverage).toBeNull();
+    expect(await session.query(api.account.deviceLinkStatus, { linkId: firstLink.linkId })).toBeNull();
+    expect(await t.run(async ctx => (await ctx.db.get(first.collectorId))?.snapshotBaselineMode)).toBe("native");
   });
 
   test("restores only request-revoked collectors when deletion is cancelled", async () => {
@@ -415,6 +484,7 @@ describe("WorkOS-backed accounts", () => {
       now: Date.now(),
     })).rejects.toThrow("INVALID_LINK_CODE");
     await expect(session.mutation(api.account.cancelAccountDeletion, {})).resolves.toEqual({ cancelled: true });
+    expect(await session.query(api.account.deviceLinkStatus, { linkId: pending.linkId })).toBeNull();
     const restored = (await session.query(api.account.current, {}))?.collectors[0];
     expect(restored).toMatchObject({ id: collector.collectorId });
     expect(restored).not.toHaveProperty("revokedAt");

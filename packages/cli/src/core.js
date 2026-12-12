@@ -119,7 +119,7 @@ function readSnapshotKey(key) {
   return null;
 }
 
-function normalizedSnapshotRows(report, priorRows) {
+export function normalizedSnapshotRows(report, priorRows) {
   const rows = new Map();
   for (const row of currentRows(report)) {
     let provider = providerFor(row.model, row.source);
@@ -134,7 +134,7 @@ function normalizedSnapshotRows(report, priorRows) {
         key = oldKey;
       }
     }
-    const current = snapshotCounters(row.current);
+    const current = snapshotCounters({ ...row.current, requests: row.requests });
     const existing = rows.get(key);
     if (existing) {
       for (const field of snapshotCounterFields) existing.current[field] += current[field];
@@ -204,8 +204,9 @@ export function normalizeLinkCode(value) {
 export function validHttpsUrl(value, { allowLocalhost = false } = {}) {
   try {
     const url = new URL(value);
+    if (url.username || url.password) return null;
     if (url.protocol === "https:") return url.toString();
-    if (allowLocalhost && url.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
+    if (allowLocalhost && url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
       return url.toString();
     }
   } catch {}
@@ -270,6 +271,9 @@ function currentRows(report) {
           source,
           period,
           model,
+          // Only the native Devin reader can identify distinct requests. Keep
+          // the additional evidence out of the legacy delta event identity.
+          requests: source === "devin" ? rawBreakdown.requests : undefined,
           tierEvidence: source === "codex" ? codexTierEvidence(rawBreakdown) : undefined,
           missingPricingTokens: rawBreakdown.missingPricing === true ? totalTokens : 0,
           current: {
@@ -406,9 +410,13 @@ export function buildSnapshotPlan(report, priorSnapshots, {
     if (!identity) continue;
     const previous = priorRow?.current ?? snapshotCounters();
     let current = currentRow?.current ?? snapshotCounters();
+    // Devin request counts depend on optional IDs. Losing IDs in a later
+    // scan is not evidence that the independently metered tokens disappeared.
+    const fewerRequestIds = identity.source === "devin" && current.requests < previous.requests;
+    if (!complete && fewerRequestIds) current = { ...current, requests: previous.requests };
     const usageRegressed = snapshotCounterFields.some((field) => field !== "costMicros" && current[field] < previous[field]);
     const costRegressed = current.costMicros < previous.costMicros;
-    const regressed = usageRegressed || costRegressed;
+    const regressed = usageRegressed || costRegressed || fewerRequestIds;
     if (regressed) {
       regressions.push(key);
       regressionDetails.push({
@@ -525,12 +533,11 @@ export function buildSessionPlan(report, deviceId) {
     const firstActivityAt = Date.parse(metadata.firstActivity ?? metadata.createdAt ?? "");
     const lastActivityAt = Date.parse(metadata.lastActivity ?? row.lastActivity ?? "");
     const sessionKey = sha256(`${deviceId}\u001f${source}\u001f${stableIdentity}`);
-    sessions.set(`${source}\u001f${sessionKey}`, {
-      source,
-      sessionKey,
-      ...(Number.isFinite(firstActivityAt) ? { firstActivityAt } : {}),
-      ...(Number.isFinite(lastActivityAt) ? { lastActivityAt } : {}),
-    });
+    const key = `${source}\u001f${sessionKey}`;
+    const session = sessions.get(key) ?? { source, sessionKey };
+    if (Number.isFinite(firstActivityAt)) session.firstActivityAt = Math.min(session.firstActivityAt ?? firstActivityAt, firstActivityAt);
+    if (Number.isFinite(lastActivityAt)) session.lastActivityAt = Math.max(session.lastActivityAt ?? lastActivityAt, lastActivityAt);
+    sessions.set(key, session);
   }
   return [...sessions.values()].sort((left, right) => `${left.source}/${left.sessionKey}`.localeCompare(`${right.source}/${right.sessionKey}`));
 }

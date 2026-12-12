@@ -1,9 +1,9 @@
 import { boundedBody } from "../src/lib/bounded-body";
 import { httpRouter } from "convex/server";
 import { WorkOS } from "@workos-inc/node";
-import { httpAction } from "./_generated/server";
-import { internal } from "./_generated/api";
-import { MIN_EVENT_TIME, RECOMMENDED_CLI_VERSION, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
+import { httpAction, type ActionCtx } from "./_generated/server";
+import { api, internal } from "./_generated/api";
+import { MIN_EVENT_TIME, PRIOR_CLI_VERSION, clampNonNegative, cleanText, jsonResponse, sha256 } from "./lib";
 import { isAutomaticDeviceName } from "./device_name";
 import type { telemetryEventValidator } from "./telemetry";
 import type { SnapshotPartition } from "./snapshots";
@@ -16,6 +16,25 @@ import { isProviderUsageUpload, MAX_PROVIDER_UPLOAD_BYTES } from "./providerUsag
 type NormalizedEvent = typeof telemetryEventValidator.type;
 type JsonObject = Record<string, unknown>;
 const PUBLIC_SNAPSHOT_STATUS_ORIGIN = "https://usagemax.com";
+const SNAPSHOT_RUN_ID = /^[A-Za-z0-9._:-]{1,80}$/;
+
+// Send one recommendation per upload, avoiding extra queries and repeated
+// warnings for each batch. A release lookup must never strand a redeemed code.
+async function recommendedVersion(ctx: ActionCtx): Promise<string> {
+  try {
+    return (await ctx.runQuery(api.public.collectorCapabilities, {})).recommendedCliVersion;
+  } catch {
+    return PRIOR_CLI_VERSION;
+  }
+}
+
+function snapshotDay(value: unknown) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)
+    || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value) {
+    throw new Error("INVALID_SNAPSHOT_DAY");
+  }
+  return value;
+}
 
 function snapshotStatusUrl(runId: string) {
   return `${PUBLIC_SNAPSHOT_STATUS_ORIGIN}/api/v2/usage/snapshots/${encodeURIComponent(runId)}`;
@@ -480,7 +499,7 @@ const linkDevice = httpAction(async (ctx, request) => {
       snapshotUrl: new URL("/v2/usage/snapshots", request.url).toString(),
       statusUrl: new URL("/v1/devices/status", request.url).toString(),
       revokeUrl: new URL("/v1/devices/revoke", request.url).toString(),
-      recommendedCliVersion: RECOMMENDED_CLI_VERSION,
+      recommendedCliVersion: await recommendedVersion(ctx),
       profileHandle: result.handle,
       deviceName: result.deviceName,
       profileUrl: `https://usagemax.com/${encodeURIComponent(result.handle)}`,
@@ -517,11 +536,15 @@ const snapshots = httpAction(async (ctx, request) => {
   }
   const write = collectorWriter();
   const operation = body.operation;
-  const runId = cleanText(body.runId, "", 80);
+  const runId = body.runId;
   const now = Date.now();
   if (!runId) return jsonResponse({ error: "run_id_required" }, 400);
+  if (typeof runId !== "string" || !SNAPSHOT_RUN_ID.test(runId)) return jsonResponse({ error: "invalid_snapshot_run_id" }, 400);
   try {
     if (operation === "begin") {
+      const coverageStartDay = body.coverageStartDay == null ? undefined : snapshotDay(body.coverageStartDay);
+      const coverageEndDay = body.coverageEndDay == null ? undefined : snapshotDay(body.coverageEndDay);
+      if (coverageStartDay && coverageEndDay && coverageStartDay > coverageEndDay) throw new Error("INVALID_SNAPSHOT_RANGE");
       const result = await write(() => ctx.runMutation(internal.snapshots.beginRun, {
         ...auth,
         runId,
@@ -533,20 +556,20 @@ const snapshots = httpAction(async (ctx, request) => {
         inventoryErrors: safeCounter(body.inventoryErrors, 100_000),
         inventoryTruncated: body.inventoryTruncated === true,
         parserCoverageCertified: body.parserCoverageCertified === true,
-        coverageStartDay: optionalText(body.coverageStartDay, 10),
-        coverageEndDay: optionalText(body.coverageEndDay, 10),
+        coverageStartDay,
+        coverageEndDay,
         now,
       }));
-      return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, result.replay ? 200 : 202);
+      return snapshotResponse(runId, { ok: true, recommendedCliVersion: await recommendedVersion(ctx), ...result }, result.replay ? 200 : 202);
     }
     if (operation === "sessions") {
-      const rawSessions = array(body.sessions);
-      if (rawSessions.length > 250) return jsonResponse({ error: "sessions_must_contain_0_to_250_items" }, 400);
+      const rawSessions = body.sessions;
+      if (!Array.isArray(rawSessions) || rawSessions.length > 250) return jsonResponse({ error: "sessions_must_contain_0_to_250_items" }, 400);
       const sessions = rawSessions.map((value) => {
         const session = object(value);
         const source = cleanText(session?.source, "", 60);
-        const sessionKey = cleanText(session?.sessionKey, "", 64);
-        if (!source || !/^[a-f0-9]{64}$/.test(sessionKey)) throw new Error("INVALID_SESSION");
+        const sessionKey = session?.sessionKey;
+        if (!source || typeof sessionKey !== "string" || !/^[a-f0-9]{64}$/.test(sessionKey)) throw new Error("INVALID_SESSION");
         return {
           source,
           sessionKey,
@@ -555,7 +578,7 @@ const snapshots = httpAction(async (ctx, request) => {
         };
       });
       const result = await write(() => ctx.runMutation(internal.snapshots.commitSessions, { ...auth, runId, sessions, now }));
-      return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 202);
+      return snapshotResponse(runId, { ok: true, ...result }, 202);
     }
     if (operation === "partitions") {
       const rawPartitions = array(body.partitions);
@@ -565,12 +588,14 @@ const snapshots = httpAction(async (ctx, request) => {
         const partition = object(value);
         if (!partition) throw new Error("INVALID_PARTITION");
         const source = cleanText(partition.source, "", 60);
-        const day = cleanText(partition.day, "", 10);
+        const day = snapshotDay(partition.day);
         const partitionId = cleanText(partition.partitionId, "", 180);
         const pricingVersion = optionalText(partition.pricingVersion, 120);
         const revision = safeCounter(partition.revision, Number.MAX_SAFE_INTEGER);
-        const rawRows = array(partition.rows);
-        if (!source || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !partitionId || rawRows.length > 100) throw new Error("INVALID_PARTITION");
+        const rawRows = partition.rows;
+        if (!source || !partitionId || partitionId !== partition.partitionId || !Array.isArray(rawRows) || rawRows.length > 100) {
+          throw new Error("INVALID_PARTITION");
+        }
         const rows = rawRows.map((rowValue) => {
           const row = object(rowValue);
           const provider = cleanText(row?.provider, "", 60);
@@ -634,11 +659,11 @@ const snapshots = httpAction(async (ctx, request) => {
         replays += "replays" in result ? result.replays : Number(result.replay);
         start = end;
       }
-      return snapshotResponse(runId, { ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, changedRows, correctionRows, replays }, 202);
+      return snapshotResponse(runId, { ok: true, changedRows, correctionRows, replays }, 202);
     }
     if (operation === "complete") {
       const result = await write(() => ctx.runMutation(internal.snapshots.completeRun, { ...auth, runId, now }));
-      return jsonResponse({ ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 200);
+      return jsonResponse({ ok: true, ...result }, 200);
     }
     if (operation === "fail") {
       const result = await write(() => ctx.runMutation(internal.snapshots.failRun, {
@@ -648,13 +673,14 @@ const snapshots = httpAction(async (ctx, request) => {
         failureCode: cleanText(body.failureCode, "sync_failed", 80),
         now,
       }));
-      return jsonResponse({ ok: true, recommendedCliVersion: RECOMMENDED_CLI_VERSION, ...result }, 200);
+      return jsonResponse({ ok: true, ...result }, 200);
     }
     return jsonResponse({ error: "unknown_operation" }, 400);
   } catch (error) {
     const message = String(error);
     if (isWriteConflict(error)) return jsonResponse({ error: "snapshot_busy" }, 503, { "retry-after": "1" });
     if (message.includes("RATE_LIMITED")) return jsonResponse({ error: "rate_limited" }, 429, { "retry-after": "60" });
+    if (message.includes("INVALID_COLLECTOR_SCOPE")) return jsonResponse({ error: "forbidden" }, 403);
     if (message.includes("INVALID_COLLECTOR")) return jsonResponse({ error: "unauthorized" }, 401);
     if (message.includes("DEVICE_ID_MISMATCH")) return jsonResponse({ error: "device_identity_mismatch" }, 409);
     if (message.includes("IDEMPOTENCY_CONFLICT") || message.includes("STALE_SNAPSHOT_REVISION")
@@ -663,7 +689,10 @@ const snapshots = httpAction(async (ctx, request) => {
     if (message.includes("SNAPSHOT_RUN_INCOMPLETE")) return jsonResponse({ error: "snapshot_run_incomplete" }, 409);
     if (message.includes("SNAPSHOT_RUN_EXPIRED")) return jsonResponse({ error: "snapshot_run_expired" }, 410);
     if (message.includes("PROJECTION_UNDERFLOW")) return jsonResponse({ error: "reconciliation_required" }, 409);
-    if (message.includes("INVALID_") || message.includes("PAYLOAD_") || message.includes("DUPLICATE_")) return jsonResponse({ error: "invalid_snapshot" }, 400);
+    if (message.includes("INVALID_") || message.includes("PAYLOAD_") || message.includes("DUPLICATE_")
+      || message.includes("PARSER_CERTIFIED_PARTITION_INCOMPLETE") || message.includes("SNAPSHOT_CHUNKING_REQUIRED")) {
+      return jsonResponse({ error: "invalid_snapshot" }, 400);
+    }
     return jsonResponse({ error: "snapshot_failed" }, 500);
   }
 });
@@ -678,7 +707,7 @@ const snapshotStatus = httpAction(async (ctx, request) => {
   } catch {
     return jsonResponse({ error: "invalid_snapshot_run_id" }, 400);
   }
-  if (!/^[A-Za-z0-9._:-]{1,80}$/.test(runId)) return jsonResponse({ error: "invalid_snapshot_run_id" }, 400);
+  if (!SNAPSHOT_RUN_ID.test(runId)) return jsonResponse({ error: "invalid_snapshot_run_id" }, 400);
 
   let auth: Awaited<ReturnType<typeof authorizationContext>>;
   try {
@@ -977,7 +1006,7 @@ const cors = httpAction(async (_ctx, request) => {
   });
 });
 
-http.route({ path: "/health", method: "GET", handler: httpAction(async () => jsonResponse({ ok: true, service: "usagemax-ingest", storage: "convex", protocol: 2, recommendedCliVersion: RECOMMENDED_CLI_VERSION })) });
+http.route({ path: "/health", method: "GET", handler: httpAction(async (ctx) => jsonResponse({ ok: true, service: "usagemax-ingest", storage: "convex", protocol: 2, recommendedCliVersion: await recommendedVersion(ctx) })) });
 http.route({ path: "/v1/devices/link", method: "POST", handler: linkDevice });
 http.route({ path: "/v1/devices/status", method: "GET", handler: collectorStatus });
 http.route({ path: "/v1/devices/revoke", method: "POST", handler: revokeDevice });

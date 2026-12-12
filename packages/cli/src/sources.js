@@ -36,6 +36,7 @@ export const SUPPORTED_SOURCES = [
 ];
 
 const MAX_FINGERPRINT_FILES = 50_000;
+const INVENTORY_STAT_BATCH = 16;
 const WINDOWS_SYSTEM_PROFILES = /^(?:all users|default(?: user)?|defaultuser0|public|temp(?:\.|$)|umfd-)/i;
 const BACKUP_DIRECTORY = /(?:claude|codex).*(?:backup|archive|old|copy|mirror)|(?:backup|archive|old|copy|mirror).*(?:claude|codex)|superclaude/i;
 const ARCHIVE_EXTENSION = /(?:\.tar(?:\.gz)?|\.tgz|\.zip|\.7z)$/i;
@@ -447,7 +448,16 @@ export async function ccusageEnvironment({ env = process.env, platform = process
   setDiscoveredList(effective, "HERMES_HOME", [pathApi.join(home, ".hermes")], additions([".hermes"]), pathApi);
   setDiscoveredList(effective, "PI_AGENT_DIR", [pathApi.join(home, ".pi", "agent", "sessions")], additions([".pi", "agent", "sessions"]), pathApi);
   setDiscoveredList(effective, "OPENCLAW_DIR", [".openclaw", ".clawdbot", ".moltbot", ".moldbot"].map((name) => pathApi.join(home, name)), additionalHomes.flatMap((candidate) => [".openclaw", ".clawdbot", ".moltbot", ".moldbot"].map((name) => pathApi.join(candidate, name))), pathApi);
-  setDiscoveredList(effective, "KILO_DATA_DIR", [pathApi.join(home, ".local", "share", "kilo")], additions([".local", "share", "kilo"]), pathApi);
+  // ccusage treats each explicit Kilo root as a required database. Let its
+  // native discovery handle a single home, and omit absent optional roots
+  // when merging homes. Preserve configured roots and real access errors.
+  if (additionalHomes.length) {
+    const kiloRoots = homes.map(candidate => pathApi.join(candidate, ".local", "share", "kilo"));
+    const present = await Promise.all(kiloRoots.map(root => stat(pathApi.join(root, "kilo.db"))
+      .then(() => true, error => !["ENOENT", "ENOTDIR"].includes(error?.code))));
+    const additional = kiloRoots.filter((_, index) => index > 0 && present[index]);
+    if (additional.length) setDiscoveredList(effective, "KILO_DATA_DIR", present[0] ? [kiloRoots[0]] : [], additional, pathApi);
+  }
   setDiscoveredList(effective, "KIMI_DATA_DIR", [pathApi.join(home, ".kimi"), pathApi.join(home, ".kimi-code")], additionalHomes.flatMap((candidate) => [pathApi.join(candidate, ".kimi"), pathApi.join(candidate, ".kimi-code")]), pathApi);
   setDiscoveredList(effective, "QWEN_DATA_DIR", [pathApi.join(home, ".qwen")], additions([".qwen"]), pathApi);
   setDiscoveredList(effective, "GEMINI_DATA_DIR", [pathApi.join(home, ".gemini", "tmp")], additions([".gemini", "tmp"]), pathApi);
@@ -565,17 +575,18 @@ export async function sourceInventory({ env = process.env, cwd = process.cwd(), 
   async function addFile(definition, filePath, fileMetadata) {
     const identity = `${definition.source}\u0000${filePath}`;
     if (seenFiles.has(identity)) return;
-    if (files >= maxFiles) {
-      truncated = true;
-      complete = false;
-      return;
-    }
     try {
       const isConfig = definition.source === "ccusage-config";
       const config = isConfig ? await readCcusageConfig(filePath) : null;
       if (isConfig && !config) return;
       const metadata = config?.metadata ?? fileMetadata ?? await stat(filePath);
       if (!metadata.isFile()) return;
+      // Missing optional databases are not evidence of extra files.
+      if (files >= maxFiles) {
+        truncated = true;
+        complete = false;
+        return;
+      }
       seenFiles.add(identity);
       hash.update(fileIdentity(definition.source, filePath, metadata));
       if (filePath.toLowerCase().endsWith(".jsonl") && metadata.size >= LARGE_JSONL_WARNING_BYTES) {
@@ -596,6 +607,7 @@ export async function sourceInventory({ env = process.env, cwd = process.cwd(), 
   }
 
   for (const definition of definitions) {
+    if (truncated) break;
     const rootIdentity = `${definition.source}\u0000${definition.kind}\u0000${definition.path}`;
     if (seenRoots.has(rootIdentity)) continue;
     seenRoots.add(rootIdentity);
@@ -636,11 +648,26 @@ export async function sourceInventory({ env = process.env, cwd = process.cwd(), 
       }
       entries.sort((left, right) => left.name.localeCompare(right.name));
       const ancestors = [...current.ancestors, current.target];
+      // Read a bounded batch of file metadata in parallel. Feed the hash in
+      // traversal order, including links, regardless of I/O completion order.
+      const pending = [];
+      async function flushFiles() {
+        const stats = await Promise.allSettled(pending.map(file => stat(file)));
+        for (const [index, result] of stats.entries()) {
+          if (result.status === "fulfilled") await addFile(definition, pending[index], result.value);
+          else if (result.reason?.code !== "ENOENT") {
+            complete = false;
+            errors += 1;
+          }
+        }
+        pending.length = 0;
+      }
       for (let index = entries.length - 1; index >= 0; index -= 1) {
         const entry = entries[index];
         const filePath = pathApi.join(current.path, entry.name);
         if (entry.isDirectory()) stack.push({ path: filePath, target: pathApi.join(current.target, entry.name), ancestors });
         else if (entry.isSymbolicLink()) {
+          if (pending.length) await flushFiles();
           // ccusage follows links. A changed target must invalidate the skip fingerprint.
           try {
             const [target, metadata] = await Promise.all([realpath(filePath), stat(filePath)]);
@@ -653,9 +680,19 @@ export async function sourceInventory({ env = process.env, cwd = process.cwd(), 
               errors += 1;
             }
           }
-        } else if (entry.isFile() && accepts(definition.matcher, filePath, pathApi)) await addFile(definition, filePath);
+        } else if (entry.isFile() && accepts(definition.matcher, filePath, pathApi)) {
+          if (seenFiles.has(`${definition.source}\u0000${filePath}`)) continue;
+          if (files >= maxFiles) {
+            truncated = true;
+            complete = false;
+            break;
+          }
+          pending.push(filePath);
+          if (pending.length >= INVENTORY_STAT_BATCH || files + pending.length >= maxFiles) await flushFiles();
+        }
         if (truncated) break;
       }
+      if (pending.length) await flushFiles();
     }
   }
 
