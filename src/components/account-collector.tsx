@@ -65,7 +65,7 @@ const coverageLabels = {
   partial: "Partial source inventory",
 };
 
-export function CollectorHealth({ collector, runner }: { collector: Collector; runner: Launcher }) {
+export function CollectorHealth({ collector, runner }: { collector: Collector; runner?: Launcher }) {
   if (collector.revokedAt || !collector.platform) return null;
   const failed = collector.lastSyncPhase === "failed" || (collector.lastFailureAt ?? 0) > (collector.lastSuccessAt ?? 0);
   return (
@@ -80,12 +80,12 @@ export function CollectorHealth({ collector, runner }: { collector: Collector; r
         {collector.unresolvedCorrections !== undefined && <div><dt>Pending corrections</dt><dd>{collector.unresolvedCorrections}</dd></div>}
       </dl>
       {collector.inventoryTruncated && <p>The inventory was truncated. Some sources may be missing.</p>}
-      {failed && <p>Run <code>{launchers[runner]} doctor --deep</code> on this computer. Retry with <code>{launchers[runner]} sync --full --explain</code>.</p>}
+      {failed && runner && <p>Run <code>{launchers[runner]} doctor --deep</code> on this computer. Retry with <code>{launchers[runner]} sync --full --explain</code>.</p>}
     </details>
   );
 }
 
-export function Coverage({ coverage, runner }: { coverage: Account["coverage"]; runner: Launcher }) {
+export function Coverage({ coverage, runner }: { coverage: Account["coverage"]; runner?: Launcher }) {
   const failed = coverage?.phase === "failed";
   const complete = coverage?.phase === "complete";
   const status = !coverage ? "Coverage not assessed" : failed ? "Sync interrupted"
@@ -104,8 +104,8 @@ export function Coverage({ coverage, runner }: { coverage: Account["coverage"]; 
           <div><dt>Sources</dt><dd>{coverage.sourceCount}</dd></div>
           <div><dt>Partitions</dt><dd>{coverage.acceptedPartitions} / {coverage.partitionCount}</dd></div>
           <div><dt>Corrections</dt><dd>{coverage.correctionRows} authoritative revision{coverage.correctionRows === 1 ? "" : "s"}</dd></div>
-        </dl> : <p>Run a full sync to check which retained usage is represented.</p>}
-        <p>Check retained history with <code>{launchers[runner]} doctor --deep</code>.<br />Reconcile usage with <code>{launchers[runner]} sync --full --explain</code>.</p>
+        </dl> : <p>Coverage appears after a computer completes its first sync.</p>}
+        {runner && <p>Check retained history with <code>{launchers[runner]} doctor --deep</code>.<br />Reconcile usage with <code>{launchers[runner]} sync --full --explain</code>.</p>}
       </div>
     </details>
   );

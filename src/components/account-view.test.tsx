@@ -174,6 +174,9 @@ describe("computer pairing and sync diagnostics", () => {
     const html = renderToStaticMarkup(<AccountView />);
     expect(html).toContain("Edit profile");
     expect(html).toContain("Ask a workspace administrator");
+    expect(html).toContain("Read-only access to collectors");
+    expect(html).not.toContain("sync --full");
+    expect(html).not.toContain("doctor --deep");
     expect(html).not.toContain("Make public");
     expect(html).not.toContain("Generate link command");
     expect(html).not.toContain("First sync confirmed");
