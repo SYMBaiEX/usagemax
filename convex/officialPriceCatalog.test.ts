@@ -49,6 +49,37 @@ const anthropicDocument = [
 ].join("\n");
 
 describe("official OpenAI pricing", () => {
+  test("stops at the next pricing tab even when Fast and Ultrafast precede Batch", () => {
+    const speed = [
+      "### Fast pricing data",
+      "| Model | Input | Output | Cached input |", "| --- | --- | --- | --- |",
+      "| gpt-5.4-mini | $1.50 | $9.00 | $0.15 |",
+      "### Ultrafast pricing data",
+      "| Model | Input | Output | Cached input |", "| --- | --- | --- | --- |",
+      "| gpt-5.4-mini | $3.00 | $18.00 | $0.30 |",
+      "### Batch pricing data",
+    ].join("\n");
+    const updated = openAiDocument.replace("### Batch pricing data", speed);
+    expect(parseOfficialRateCatalog("openai", updated)).toEqual(parseOfficialRateCatalog("openai", openAiDocument));
+    const incomplete = updated.slice(0, updated.indexOf("| Model | Input |")) + updated.slice(updated.indexOf("### Fast pricing data"));
+    expect(() => parseOfficialRateCatalog("openai", incomplete)).toThrow("INVALID_OFFICIAL_PRICE_CATALOG");
+  });
+
+  test("caps all listed promotional categories including newly discovered model IDs", () => {
+    const document = [
+      openAiDocument, "Specialized models", "Standard",
+      "| Category | Model | Input | Output | Cached input | 30m write | 12h write |",
+      "| --- | --- | --- | --- | --- | --- | --- |",
+      '| <a id="health"></a>Healthcare model configurations | gpt-8-astra-healthcare (short context) | $7 | $33 | $0.3 | - | - |',
+      "| Healthcare model configurations | gpt-8-astra-healthcare (long context) | $14 | $66 | $0.6 | - | - |",
+      "| Legal model configurations | gpt-8-astra-law | $7 | $33 | $0.3 | - | - |",
+      "For GPT-8 Astra for Law, and the Healthcare model configurations listed here, promotional pricing is available at least through February 20, 2027.",
+      "Fast",
+    ].join("\n");
+    const models = parseOfficialRateCatalog("openai", document).filter(m => m.model.startsWith("gpt-8"));
+    expect(models.map(m => m.through)).toEqual(["2027-02-19", "2027-02-19"]);
+  });
+
   test("uses both Standard tables without importing a cheaper service tier", () => {
     const rows = parseOfficialRateCatalog("openai", openAiDocument);
     expect(rows.map(({ model }) => model)).toEqual(["gpt-5.2-pro", "gpt-5.4-mini", "gpt-5.5", "gpt-5.6-sol"]);
@@ -121,6 +152,115 @@ describe("official OpenAI pricing", () => {
     openAiDocument.replace("November 30, 2026", "November 31, 2026"),
   ])("rejects incomplete, duplicate or invalid source %#", (document) => {
     expect(() => parseOfficialRateCatalog("openai", document)).toThrow("INVALID_OFFICIAL_PRICE_CATALOG");
+  });
+});
+
+describe("official Grok pricing", () => {
+  const document = [
+    "All prices are in USD.", "### Text API Pricing",
+    "| Model | Context | Input / 1M tokens | Cached input / 1M tokens | Output / 1M tokens |",
+    "| --- | --- | --- | --- | --- |",
+    "| grok-4.7 (< 200k prompt tokens) | 500k | $2 | $0.50 | $6 |",
+    "| grok-4.7 (≥ 200k prompt tokens) | 500k | $4 | $1 | $12 |",
+    "| grok-5 | 500k | $1 | $0.50 | $4 |",
+    "### Image & Video Pricing", "| grok-imagine-image | $0.02 / image |",
+  ].join("\n");
+  test("charges the higher tier starting with the threshold itself", () => {
+    expect(parseOfficialRateCatalog("xai", document)).toEqual([
+      {
+        model: "grok-4.7", standard: { input: 2, output: 6, cacheRead: 0.5 },
+        context: { shortMax: 199999, long: { input: 4, output: 12, cacheRead: 1 } },
+      },
+      { model: "grok-5", standard: { input: 1, output: 4, cacheRead: 0.5 } },
+    ]);
+  });
+  test.each([
+    document.replace("≥ 200k", "≥ 300k"),
+    document.replace("≥ 200k", "> 200k"),
+    document.replace(/\| grok-4.7 \(≥[^\n]*\n/, ""),
+    document.replace("Cached input / 1M", "Input / 1M"),
+  ])("rejects conflicting or incomplete Grok pricing %#", value => {
+    expect(() => parseOfficialRateCatalog("xai", value)).toThrow("INVALID_OFFICIAL_PRICE_CATALOG");
+  });
+});
+
+describe("official Devin pricing", () => {
+  const flash = "SWE-2 Flash is free on some plans. On Free (Medium only) and trial plans, it costs $0.10 per million input tokens, $0.01 per million cache reads, $0.125 per million cache writes, and $0.50 per million output tokens.";
+  const list = "SWE-2 is free on some plans. After the $0.50/1M input trial, list pricing ($3/1M input, $15/1M output, $0.30/1M cache reads) applies.";
+  const document = [
+    "[tab] Self-serve", "[!NOTE] " + flash, "> " + list,
+    "> SWE-2.1 is free during trial and then uses list pricing ($2/1M input, $10/1M output, $0.2/1M cache reads).",
+    "[tab] Enterprise (ACUs)", list.replace("$3/1M", "$9/1M"),
+    "SWE-2.1 Ultrafast runs the same model at higher speed and costs $5 per million input tokens, $25 per million output tokens, and $0.50 per million cache reads.",
+  ].map(line => "\\> " + line.replaceAll("[", "\\[").replaceAll("$", "\\$")).join("\r\n");
+  test("extracts regular amounts from escaped notes while keeping speed variants separate", () => {
+    expect(parseOfficialRateCatalog("cognition", document)).toEqual([
+      { model: "swe-2.0", standard: { input: 3, output: 15, cacheRead: 0.3, flatCacheWrite: 0 } },
+      { model: "swe-2.0-flash", standard: { input: 0.1, output: 0.5, cacheRead: 0.01, flatCacheWrite: 0.125 } },
+      { model: "swe-2.1", standard: { input: 2, output: 10, cacheRead: 0.2, flatCacheWrite: 0 } },
+      { model: "swe-2.1-ultrafast", standard: { input: 5, output: 25, cacheRead: 0.5 } },
+    ]);
+  });
+  test.each([
+    document.replace("list pricing", "trial pricing"),
+    document.replace("per million cache writes", "per thousand cache writes"),
+    document.replace("Self-serve", "Legacy"),
+    document.replace("SWE-2.1 is", "SWE-2 is"),
+    document.replace("cache reads)", "cache hits)"),
+  ])("never falls back to a trial or enterprise amount %#", value => {
+    expect(() => parseOfficialRateCatalog("cognition", value)).toThrow("INVALID_OFFICIAL_PRICE_CATALOG");
+  });
+});
+
+describe("official Google Gemini pricing", () => {
+  function document(input: string, output: string, cache: string) {
+    const model = "gemini-5-argon";
+    return [
+      "# Gemini Developer API pricing", '## Gemini 5 Argon  {% id="' + model + '" %}',
+      "[`" + model + "`](/docs/models/" + model + ")",
+      '{% tab title="Standard" %}', "{% table %}",
+      "* Feature", "* Free Tier", "* Paid Tier, per 1M tokens in USD",
+      "---", "* Input price", "* Free of charge", "* " + input,
+      "---", "* Output price (including thinking tokens)", "* Free of charge", "* " + output,
+      "---", "* Context caching price", "* Not available", "* " + cache,
+      "{% /table %}", "{% /tab %}",
+      '{% tab title="Batch" %}', "{% table %}", "* $0.01", "{% /table %}", "{% /tab %}",
+      '## Gemini 5 Flash Image {% id="gemini-5-flash-image" %}',
+    ].join("\n");
+  }
+  test("extracts text rates without charging for audio, cache storage or the Batch tier", () => {
+    const markdown = document("$0.50 (text / image / video)\n$1 (audio)", "$3", "$0.05\n$1 / 1,000,000 tokens per hour (storage price)");
+    expect(parseOfficialRateCatalog("google", markdown)).toEqual([
+      { model: "gemini-5-argon", standard: { input: 0.5, output: 3, cacheRead: 0.05 } },
+    ]);
+  });
+  test("validates consistent short and long prompt prices", () => {
+    const price = (short: string, long: string) => short + ", prompts <= 200k tokens\n" + long + ", prompts > 200k tokens";
+    const markdown = document(price("$2", "$4"), price("$12", "$18"), price("$0.20", "$0.40"));
+    expect(parseOfficialRateCatalog("google", markdown)[0].context)
+      .toEqual({ shortMax: 200000, long: { input: 4, output: 18, cacheRead: 0.4 } });
+    expect(() => parseOfficialRateCatalog("google", markdown.replace("200k", "100k"))).toThrow("INVALID_OFFICIAL_PRICE_CATALOG");
+  });
+  test("switches complete scheduled prices by effective day", () => {
+    const price = (early: string, late: string) => early + " through December 31, 2026.\n" + late + " starting January 1, 2027.";
+    const markdown = document(price("$0.75", "$1.50"), price("$3.75", "$7.50"), price("$0.075", "$0.15"));
+    expect(parseOfficialRateCatalog("google", markdown, "2026-12-13")[0]).toMatchObject({
+      standard: { input: 0.75, output: 3.75, cacheRead: 0.075 }, through: "2026-12-30",
+    });
+    expect(parseOfficialRateCatalog("google", markdown, "2027-01-01")[0]).toEqual({
+      model: "gemini-5-argon", standard: { input: 1.5, output: 7.5, cacheRead: 0.15 },
+    });
+    expect(() => parseOfficialRateCatalog("google", markdown.replace("January 1", "January 2"))).toThrow("INVALID_OFFICIAL_PRICE_CATALOG");
+    expect(() => parseOfficialRateCatalog("google", markdown, "2027-02-30")).toThrow("INVALID_OFFICIAL_PRICE_CATALOG");
+  });
+  test.each([
+    document("$1", "$2", "$3").replace("1M tokens", "1K tokens"),
+    document("$1", "$2", "$3").replace("Standard", "Priority"),
+    document("$1", "$2", "$3").replace("/docs/models/gemini-5-argon", "/docs/models/gemini-5-other"),
+    document("$1 (audio)", "$2", "$3"),
+    document("$1", "$2", "$3 through a promotional window"),
+  ])("rejects unverified Gemini pricing %#", value => {
+    expect(() => parseOfficialRateCatalog("google", value)).toThrow("INVALID_OFFICIAL_PRICE_CATALOG");
   });
 });
 

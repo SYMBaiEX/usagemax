@@ -3,6 +3,7 @@
 export const DASHBOARD_DETAIL_LIMIT = 3_000;
 export const DASHBOARD_RANK_LIMIT = 8;
 export const DAY_MS = 86_400_000;
+export const PRICING_MAX_AGE_MS = 3 * DAY_MS;
 export const MIN_EVENT_TIME = Date.UTC(2024, 0, 1);
 export const RECOMMENDED_CLI_VERSION = "0.3.16";
 
