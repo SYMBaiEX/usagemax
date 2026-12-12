@@ -230,9 +230,8 @@ async function localUsageReport(config, { full = false, offlinePricing = false, 
   const args = [ccusageCliPath(), ...ccusageDailyArgs(config, { full, offlinePricing, now })];
   const sourceEnv = env || await ccusageEnvironment();
   const pricing = providerPricingRoutes(sourceEnv);
-  // Reconcile yesterday once after the UTC date changes. All other incremental
-  // scans parse only today; a metadata fingerprint avoids invoking ccusage when
-  // no supported local source changed at all.
+  // Both readers use the same UTC range from the last checkpoint through today.
+  // The metadata fingerprint skips parsing entirely on unchanged same-day runs.
   let stdout;
   let stderr;
   try {

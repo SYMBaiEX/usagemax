@@ -17,6 +17,18 @@ test("incremental date bounds reconcile UTC rollover without incompatible --last
   assert.equal(reportDateArgs({}, { now, full: true })[1], "2024-01-01");
 });
 
+test("incremental scans include the last partial day and all missed UTC days", () => {
+  const now = Date.parse("2026-01-03T11:00:00Z");
+  const config = { lastSyncAt: "2025-12-31T00:00:05Z", lastReconciledDay: "2025-12-30" };
+  assert.deepEqual(reportDateArgs(config, { now }), ["--since", "2025-12-30", "--until", "2026-01-03"]);
+  assert.deepEqual(ccusageDailyArgs(config, { now }).slice(-4), reportDateArgs(config, { now }));
+  for (const lastReconciledDay of [undefined, "2025-02-30", "2026-01-04", "invalid"]) {
+    assert.equal(reportDateArgs({ ...config, lastReconciledDay }, { now })[1], "2025-12-31");
+  }
+  assert.equal(reportDateArgs({ lastSyncAt: "invalid" }, { now })[1], "2024-01-01");
+  assert.equal(reportDateArgs(config, { full: true, now })[1], "2024-01-01");
+});
+
 test("the parser loads Codex history on a computer without Claude Code", async () => {
   const entry = join(dirname(require.resolve("ccusage/package.json")), "src/cli.js");
   const home = await mkdtemp(join(tmpdir(), "usagemax-codex-only-"));
@@ -34,13 +46,18 @@ test("the parser loads Codex history on a computer without Claude Code", async (
     await writeFile(join(sessions, "rollout-test.jsonl"), records.map((row) => JSON.stringify(row)).join("\n"));
     const env = await ccusageEnvironment({ env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, "config"), CODEX_HOME: codexHome } });
     assert.equal(env.CLAUDE_CONFIG_DIR, undefined);
-    const { stdout } = await promisify(execFile)(process.execPath, [entry, ...ccusageDailyArgs({}, { full: true, offlinePricing: true })], {
-      env: { ...process.env, ...env, CLAUDE_CONFIG_DIR: undefined },
-      cwd: home,
-      timeout: 30_000,
-    });
-    const rows = JSON.parse(stdout).daily.flatMap((day) => day.agents).flatMap((agent) => agent.modelBreakdowns);
-    assert.ok(rows.some((row) => row.modelName === model && row.inputTokens > 0));
+    const checkpoint = { lastSyncAt: "2026-11-20T21:00:00Z", lastReconciledDay: "2026-11-20" };
+    // A scan on the 24th must find usage on the 21st without waiting for the weekly full scan.
+    for (const full of [true, false]) {
+      const args = ccusageDailyArgs(checkpoint, { full, now: Date.parse("2026-11-24T12:00:00Z"), offlinePricing: true });
+      const { stdout } = await promisify(execFile)(process.execPath, [entry, ...args], {
+        env: { ...process.env, ...env, CLAUDE_CONFIG_DIR: undefined },
+        cwd: home,
+        timeout: 30_000,
+      });
+      const rows = JSON.parse(stdout).daily.flatMap((day) => day.agents).flatMap((agent) => agent.modelBreakdowns);
+      assert.ok(rows.some((row) => row.modelName === model && row.inputTokens > 0));
+    }
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -51,7 +68,7 @@ test("installed ccusage accepts production combined-section incremental argument
   // Use an empty home so this contract test does not scan the developer's local
   // provider histories (which can make a parser-only check take minutes).
   const home = await mkdtemp(join(tmpdir(), "usagemax-ccusage-contract-"));
-  const args = ccusageDailyArgs({ lastSyncAt: 1 }, { now: Date.parse("2099-01-02T00:00:00Z"), offlinePricing: true });
+  const args = ccusageDailyArgs({ lastSyncAt: "2099-01-01T12:00:00Z" }, { now: Date.parse("2099-01-02T00:00:00Z"), offlinePricing: true });
   assert.ok(ccusageDailyArgs({}).includes("--no-offline"));
   assert.ok(args.includes("--offline"));
   assert.ok(args.includes("--breakdown"), "model-level detail must be explicitly requested from ccusage");

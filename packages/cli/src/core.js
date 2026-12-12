@@ -460,8 +460,22 @@ export function sourceSummary(report) {
 // Explicit UTC dates work with ccusage's combined daily/session sections.
 export function reportDateArgs(config, { full = false, now = Date.now() } = {}) {
   const today = new Date(now).toISOString().slice(0, 10);
-  const since = full || !config?.lastSyncAt ? "2024-01-01"
-    : config.lastReconciledDay === today ? today
-      : new Date(Date.parse(today + "T00:00:00Z") - 86_400_000).toISOString().slice(0, 10);
+  // Include the checkpoint day: usage may have continued after that day's scan.
+  // A resumed upload can finish several days after its original report was read.
+  let since = "2024-01-01";
+  if (!full && config?.lastSyncAt) {
+    const day = config.lastReconciledDay;
+    const checkpoint = typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day)
+      ? Date.parse(day + "T00:00:00Z") : NaN;
+    if (Number.isFinite(checkpoint) && new Date(checkpoint).toISOString().slice(0, 10) === day && day >= since && day <= today) {
+      since = day;
+    } else {
+      // Older checkpoints only recorded the sync timestamp.
+      const synced = new Date(config.lastSyncAt);
+      if (Number.isFinite(synced.getTime()) && synced.getTime() <= now && synced.getUTCFullYear() >= 2024) {
+        since = synced.toISOString().slice(0, 10);
+      }
+    }
+  }
   return ["--since", since, "--until", today];
 }

@@ -287,8 +287,10 @@ It never uploads prompts, completions, source code, file contents, project
 paths, tool payloads, or provider credentials.
 
 Every sync is one-shot. A complete unchanged inventory can skip parsing and
-uploading; date rollover, new sources, a weekly reconciliation, `--full`, or
-`--archives` triggers the appropriate bounded scan. Historical uploads use
+uploading on the same UTC day. After time offline, the next incremental scan
+covers the last reconciled UTC day through today, including activity after
+the previous sync. New sources, weekly reconciliation, `--full` and
+`--archives` trigger a full scan. Historical uploads use
 250 opaque sessions per request and partition batches capped at 20 items and
 1.5 MB. Partition order is preserved and each acknowledged batch is checkpointed
 so a retry can safely resume.
