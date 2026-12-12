@@ -31,21 +31,28 @@ function usePublicRead<T>(path: string) {
     async function refresh() {
       window.clearTimeout(timer);
       active?.abort();
-      if (document.hidden) return;
+      active = undefined;
+      if (document.hidden) {
+        // A profile may opt out while the page is backgrounded.
+        setResult(undefined);
+        return;
+      }
       const controller = new AbortController();
       active = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 15_000);
       try {
         const response = await fetch(path, {
           credentials: "omit",
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+          signal: controller.signal,
         });
         if (!response.ok) throw new Error("Public data unavailable");
         const data = await response.json() as T;
         if (!controller.signal.aborted) setResult({ path, data });
       } catch {
-        if (!controller.signal.aborted) setResult({ path, data: null });
+        if (active === controller) setResult({ path, data: null });
       } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(refresh, 60_000);
+        window.clearTimeout(timeout);
+        if (active === controller) timer = window.setTimeout(refresh, 60_000);
       }
     }
     void refresh();
@@ -54,6 +61,7 @@ function usePublicRead<T>(path: string) {
       document.removeEventListener("visibilitychange", refresh);
       window.clearTimeout(timer);
       active?.abort();
+      active = undefined;
     };
   }, [path]);
   return result?.path === path ? result.data : undefined;

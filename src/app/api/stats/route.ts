@@ -6,5 +6,7 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   const stats = await fetchQuery(api.public.network, {});
-  return apiResponse({ stats });
+  const response = apiResponse({ stats });
+  response.headers.set("cache-control", "public, s-maxage=5, stale-while-revalidate=30");
+  return response;
 }

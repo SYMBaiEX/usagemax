@@ -13,7 +13,7 @@ test("ranking previews are CDN-cacheable with only the public display fields", a
   }]);
   const response = await GET(new Request("https://example.org/api/leaderboard?window=7d&limit=5"));
   expect(fetchQuery).toHaveBeenCalledWith(expect.anything(), { period: "7d", metric: "tokens", limit: 5 });
-  expect(response.headers.get("cache-control")).toContain("s-maxage=");
+  expect(response.headers.get("cache-control")).toBe("public, max-age=0, s-maxage=5, must-revalidate");
   expect(await response.json()).toMatchObject({
     leaderboard: [{ sessions: 1, activeDays: 1, totalCostMicros: 150, user: { login: "public" } }],
   });

@@ -36,7 +36,9 @@ export function applyRateLimitHeaders(headers: Headers, policy: ApiRateLimitPoli
 export function apiResponse(body: unknown, init?: ResponseInit) {
   const response = NextResponse.json(body, init);
   response.headers.set("access-control-allow-origin", "*");
-  response.headers.set("cache-control", "public, s-maxage=5, stale-while-revalidate=30");
+  // Public profiles may opt out at any time. Only anonymous aggregate
+  // endpoints can opt in to serving stale data across revalidation.
+  response.headers.set("cache-control", "public, max-age=0, s-maxage=5, must-revalidate");
   response.headers.set("x-request-id", crypto.randomUUID());
   response.headers.set("x-api-version", API_VERSION);
   applyRateLimitHeaders(response.headers);
