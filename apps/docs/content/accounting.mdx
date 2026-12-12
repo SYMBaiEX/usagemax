@@ -38,3 +38,24 @@ For Devin CLI and Local, eligible SWE usage uses [Cognition's regular list rates
 A tracked estimate can differ from your invoice because contracts, cached input, service tiers, and subscriptions change what you pay. Keep any invoice reconciliation tied to a provider export and its billing period.
 
 A subscription to UsageMax covers workspace features and capacity. See [UsageMax plans](https://usagemax.com/pricing) for plan details or explore the [interactive accounting examples](https://usagemax.com/methodology).
+
+## Exporting a report
+
+Open [Usage history](https://usagemax.com/workspace?tab=usage#usage-history), select a date range and optionally filter by model and source. The export includes every matching page, even when the browser displays only the first few rows. You need finance read and data export access for these reports.
+
+For a spreadsheet, choose **CSV**. For an integration that checks completion or needs original text and internal IDs, choose **NDJSON**. The last line of a completed NDJSON download contains `"_export":"complete"`. Both formats stream live data. Changes made during a download can affect later pages. If your workspace changes or the connection drops, restart the download.
+
+Signed-in download links use `/api/workspace/export` with a `dataset` and an optional `format=csv` or `format=ndjson`. NDJSON is the default. The following datasets support both formats.
+
+| Dataset | Available filters |
+| --- | --- |
+| `daily` | Use `from` and `through` together. With dates, add an exact `model`, `source`, or both. |
+| `provider-usage` | Use `from` and `through` together. Each meter has its own CSV column. |
+| `models` | All model totals. |
+| `ledger` | All financial entries. |
+
+Dates are inclusive UTC days in `YYYY-MM-DD` format. For the four datasets above, omit all filters to export the full dataset. The service rejects duplicate or unsupported filters.
+
+The `agents`, `outcomes`, `telemetry` and `audit` datasets support NDJSON only and take no filters. Audit reports require audit read and data export access. The `gateway-receipts` dataset also uses NDJSON only. It requires a `projectId` and both dates, covering up to 31 days.
+
+In CSV files, `costUsd` is blank for unpriced usage. A reported zero appears as `0.000000`. Columns ending in `Micros` preserve raw amounts in millionths of a currency unit. Ledger amounts use the row's currency. Timestamps are Unix milliseconds. Spreadsheet text that could be interpreted as a formula starts with a protective apostrophe.

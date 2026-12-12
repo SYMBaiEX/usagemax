@@ -11,7 +11,8 @@ export async function GET(request: Request) {
   if (metric !== "tokens" && metric !== "spend") return apiError("invalid_metric", 400);
   if (period !== "7d" && period !== "30d" && period !== "all") return apiError("invalid_window", 400);
   const limit = params.get("limit") === "5" ? 5 : 100;
-  const rows = await fetchQuery(api.public.leaderboard, { metric, period, limit });
+  const rows = await fetchQuery(api.public.leaderboard, { metric, period, limit }).catch(() => undefined);
+  if (rows === undefined) return apiError("service_unavailable", 503);
   return apiResponse({
     metric,
     window: period,

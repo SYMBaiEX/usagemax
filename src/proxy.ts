@@ -127,45 +127,23 @@ export default async function proxy(request: NextRequest) {
     return response;
   }
 
-  // The public profile route is a one-segment dynamic route, so Next.js would
-  // otherwise render the HTML app-level not-found boundary before a fallback
-  // rewrite can provide the markdown representation. Probe only a potential
-  // profile handle for markdown/agent requests; a 404 is safe to rewrite,
-  // while any backend failure leaves the normal route/error behavior intact.
-  const profileMarkdownMatch = isFlight || request.nextUrl.pathname === "/profile.md"
-    ? null
-    : request.nextUrl.pathname.match(/^\/@?([A-Za-z0-9_-]{1,80})\.md$/);
+  // Let the markdown handler resolve publication status and return its own
+  // 404. A separate JSON probe would fetch the same totals and models twice.
+  const profileMarkdownMatch = request.nextUrl.pathname.match(/^\/@?([A-Za-z0-9_-]{1,80})\.md$/);
   const rawProfileHandle = profileMarkdownMatch?.[1] ?? request.nextUrl.pathname.slice(1);
   const profileHandle = rawProfileHandle.replace(/^@/, "");
-  let knownProfileRoute = false;
   if (
-    (wantsMarkdown || Boolean(profileMarkdownMatch))
-    && profileHandle
-    && !profileHandle.includes("/")
+    !isFlight && (request.method === "GET" || request.method === "HEAD")
+    && (requestsMachineReadable(request) || Boolean(profileMarkdownMatch))
     && /^[A-Za-z0-9_-]{1,80}$/.test(profileHandle)
+    && !knownExactPaths.has(request.nextUrl.pathname)
     && !nonProfileRootPaths.has(profileHandle)
   ) {
-    try {
-      const profileResponse = await fetch(new URL(`/api/profiles/${encodeURIComponent(profileHandle)}`, request.url), {
-        headers: { accept: "application/json" },
-        cache: "no-store",
-      });
-      if (profileResponse.status === 404) {
-        return rewriteNotFound(request, headers);
-      }
-      if (profileResponse.status !== 404) knownProfileRoute = true;
-    } catch {
-      // Preserve normal routing if the profile probe is unavailable.
-    }
-  }
-
-  if ((wantsMarkdown || Boolean(profileMarkdownMatch)) && knownProfileRoute) {
     const { requestHeaders, responseHeaders } = partitionAuthkitHeaders(request, headers);
-    const profileMarkdownPath = "/profile.md";
-    const profileMarkdownUrl = new URL(profileMarkdownPath, request.url);
+    const profileMarkdownUrl = new URL("/profile.md", request.url);
     profileMarkdownUrl.searchParams.set("handle", profileHandle);
     const response = applyResponseHeaders(NextResponse.rewrite(profileMarkdownUrl, { request: { headers: requestHeaders } }), responseHeaders);
-    publicHeaders(response.headers, "public, max-age=60, stale-while-revalidate=300", `/${encodeURIComponent(profileHandle)}.md`, `/${encodeURIComponent(profileHandle)}`);
+    publicHeaders(response.headers, "public, max-age=0, s-maxage=5, must-revalidate", `/${encodeURIComponent(profileHandle)}.md`, `/${encodeURIComponent(profileHandle)}`);
     return response;
   }
 
@@ -177,7 +155,7 @@ export default async function proxy(request: NextRequest) {
   // markdown preference. Treat that unambiguous generic request as an
   // agent-readable recovery request, while keeping browser navigations that
   // advertise text/html on the normal styled 404 page.
-  if (!isFlight && requestsMachineReadable(request) && !isKnownRoute(request.nextUrl.pathname) && !knownProfileRoute && !assetExtension.test(request.nextUrl.pathname)) {
+  if (!isFlight && requestsMachineReadable(request) && !isKnownRoute(request.nextUrl.pathname) && !assetExtension.test(request.nextUrl.pathname)) {
     return rewriteNotFound(request, headers);
   }
 
