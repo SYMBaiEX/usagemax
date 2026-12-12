@@ -13,6 +13,7 @@ import { useEffect, useMemo, useState } from "react";
 import { CodeField } from "./code-field";
 import { ProfileAvatar } from "./profile-avatar";
 import { useQuery } from "convex/react";
+import { useProfileHistory, usePublicRankings } from "./use-public-data";
 
 import { api } from "../../convex/_generated/api";
 import { compactNumber, currencyFromMicros, relativeTime, shortDate } from "@/lib/format";
@@ -24,17 +25,12 @@ type CostBasis = "reported" | "estimated" | "api-equivalent" | "mixed" | "unknow
 
 type LeaderboardRowData = { handle: string; displayName: string; avatarUrl?: string; verification: string; period: Period; metric: Metric; score: number; totalTokens: number; totalCostMicros: number; sessions: number; activeDays: number; lastEventAt: number; updatedAt: number };
 type RankedProfile = { row: LeaderboardRowData; rank: number };
-type DailyRow = { date: string; totalTokens: number; outputTokens: number; unclassifiedTokens?: number; costMicros: number; costBasis?: CostBasis; sessions: number; requests: number; errors: number };
-type DailyModelRow = { date: string; model: string; provider: string; totalTokens: number; costMicros: number; costBasis?: CostBasis };
 type ModelRow = { provider: string; model: string; totalTokens: number; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; reasoningTokens?: number; unclassifiedTokens?: number; costMicros: number; costBasis?: CostBasis; requests: number; errors: number; lastUsedAt: number };
 type ProfileStats = { totalTokens: number; totalCostMicros: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens?: number; reasoningTokens: number; unclassifiedTokens?: number; costBasis?: CostBasis; costSource?: string; sources?: string[]; sessions: number; activeDays: number; currentStreakDays: number; longestStreakDays: number; deviceCount: number; topModel: string; topModelProvider?: string; topModelMetric?: "tokens" | "spend"; sessionCoverage?: "unknown" | "partial" | "complete"; firstDay?: string; lastDay?: string; lastEventAt?: number; leaderboardRank?: number; peakDay?: string; peakDayCostMicros?: number; avgCostPerActiveDayMicros?: number; lastSyncAt?: number; syncStatus?: "healthy" | "degraded" | "stale"; syncErrorCode?: string; pricingVersion?: string; updatedAt: number };
-type ProfileData = { profile: { handle: string; displayName: string; bio: string; avatarUrl?: string; isPublic: boolean; isVerified: boolean; verification: string; createdAt: number }; stats: ProfileStats | null; models: ModelRow[] };
 type BreakdownRow = { key: string; totalTokens: number; costMicros: number };
-type BreakdownData = { sources: BreakdownRow[]; devices: BreakdownRow[] };
 type AgentRow = { externalId: string; parentExternalId?: string; name: string; model: string; state: string; task?: string; tokensPerSecond: number; totalTokens: number; toolCalls: number; errorCount: number; sessionStartedAt: number; updatedAt: number; expiresAt: number };
 type EventRow = { _id?: string; eventKey: string; agentName?: string; eventType: "model_request" | "tool_call" | "agent_state" | "outcome"; source: string; model: string; totalTokens: number; costMicros: number; latencyMs?: number; status: "ok" | "error" | "cancelled"; task?: string; occurredAt: number };
 type LiveData = { agents: AgentRow[]; events: EventRow[] };
-type ProfileSnapshotData = ProfileData & { moreModels: boolean; daily: DailyRow[]; dailyModels: DailyModelRow[]; breakdowns: BreakdownData; coverage: Record<"daily" | "dailyModels" | "sources" | "devices", "complete" | "truncated">; live: LiveData };
 
 const convexConfigured = Boolean(process.env.NEXT_PUBLIC_CONVEX_URL);
 
@@ -71,7 +67,7 @@ function LeaderboardTable({ rows, loading, period, metric, emptyLabel }: { rows?
               return <tr key={`${row.handle}-${row.period}-${row.metric}`}>
                 <td><span className={`table-rank ${rank <= 3 ? "is-top" : ""}`}>{rank}</span></td>
                 <td>
-                  <Link className="table-person" href={`/${row.handle}`}>
+                  <Link className="table-person" prefetch={false} href={`/${row.handle}`}>
                     <ProfileAvatar handle={row.handle} />
                     <span className="table-person-label">
                       <strong><span>{row.displayName || row.handle}</span>{row.verification === "verified" ? <VerifyBadge /> : null}</strong>
@@ -102,10 +98,10 @@ function LeaderboardData() {
   const [period, setPeriod] = useState<Period>("7d");
   const [metric, setMetric] = useState<Metric>("tokens");
   const [query, setQuery] = useState("");
-  const rows = useQuery(api.public.leaderboard, { period, metric, limit: 100 }) as LeaderboardRowData[] | undefined;
-  const visibleRows = rows && leaderboardMatches(rows, query);
+  const rows = usePublicRankings(period, metric, 100);
+  const visibleRows = rows ? leaderboardMatches(rows, query) : undefined;
   const visibleCount = visibleRows?.length ?? 0;
-  const emptyLabel = query.trim()
+  const emptyLabel = rows === null ? "Rankings are temporarily unavailable. Retrying shortly." : query.trim()
     ? `No matches in the top 100 profiles for “${query.trim()}”.`
     : "No public profiles in this window yet.";
   return <div className="page-surface leaderboard-page">
@@ -118,7 +114,7 @@ function LeaderboardData() {
       </div>
       <div className="ranking-shell leaderboard-ranking">
         <div className="ranking-shell-top">
-          <span role="status"><LivePill>{rows ? `${visibleCount} ${visibleCount === 1 ? "profile" : "profiles"}` : "Loading profiles"}</LivePill></span>
+          <span role="status"><LivePill>{rows === null ? "Unavailable" : rows ? `${visibleCount} ${visibleCount === 1 ? "profile" : "profiles"}` : "Loading profiles"}</LivePill></span>
           <span>{metric === "tokens" ? "Token volume" : "API-equivalent spend"} / {period === "all" ? "all time" : period}</span>
         </div>
         <LeaderboardTable loading={rows === undefined} rows={visibleRows} period={period} metric={metric} emptyLabel={emptyLabel} />
@@ -207,10 +203,11 @@ function ProfileNotFound({ handle }: { handle: string }) {
 
 function ProfileDataView({ handle }: { handle: string }) {
   const normalizedHandle = handle.replace(/^@/, "").toLowerCase();
-  const snapshot = useQuery(api.public.profileSnapshot, { handle: normalizedHandle, days: 365, includeLive: false }) as ProfileSnapshotData | null | undefined;
+  const snapshot = useProfileHistory(normalizedHandle);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
 
+  if (snapshot instanceof Error) return <div role="status" className="page-surface empty-page">Profile history is temporarily unavailable. Retrying shortly.</div>;
   if (snapshot === undefined) return <div aria-busy="true" className="page-surface profile-loading"><span className="sr-only" role="status">Loading public profile</span><Skeleton className="skeleton-profile" /><Skeleton className="skeleton-profile-body" /></div>;
   if (snapshot === null) return <ProfileNotFound handle={normalizedHandle} />;
 

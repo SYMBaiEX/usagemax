@@ -32,6 +32,29 @@ async function profileByHandle(ctx: QueryCtx, handle: string) {
   return profile?.verification === "imported" ? null : profile;
 }
 
+export const profileVisible = query({
+  args: { handle: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, { handle }) => (await profileByHandle(ctx, handle))?.isPublic === true,
+});
+
+// No history or events here. The profile page only fetches the large snapshot
+// on first display or a change to data or publication status.
+export const profileSignal = query({
+  args: { handle: v.string() },
+  returns: v.union(v.null(), v.object({ created: v.number(), published: v.number(), revision: v.string() })),
+  handler: async (ctx, { handle }) => {
+    const profile = await profileByHandle(ctx, handle);
+    if (!profile?.isPublic) return null;
+    const stats = await ctx.db.query("profileStats")
+      .withIndex("by_profileId", q => q.eq("profileId", profile._id)).unique();
+    return {
+      created: profile._creationTime, published: profile.updatedAt ?? profile.createdAt,
+      revision: JSON.stringify([stats?.updatedAt, stats?.lastSyncAt, stats?.totalTokens, stats?.totalCostMicros, stats?.sessions]),
+    };
+  },
+});
+
 export const profile = query({
   args: { handle: v.string() },
   handler: async (ctx, args) => {
@@ -528,14 +551,21 @@ async function publicRanking(ctx: QueryCtx, period: "7d" | "30d" | "all", metric
         .withIndex("by_period_and_metric_and_isPublic_and_verification_and_score", q =>
           q.eq("period", period).eq("metric", metric).eq("isPublic", isPublic).eq("verification", verification))
         .order("desc").take(limit))));
-  // Hydrate bounded candidates; never refill a branch after rejecting stale privacy.
-  const checked = await Promise.all(branches.flat().map(async row => {
-    const profile = await ctx.db.get(row.profileId);
-    return profile?.isPublic && profile.verification !== "imported" ? row : null;
-  }));
-  return checked.filter(row => row !== null)
-    .sort((a, b) => b.score - a.score || b._creationTime - a._creationTime || b._id.localeCompare(a._id))
-    .slice(0, limit);
+  // Merge the six bounded index branches first. Only fetch enough profile
+  // documents to fill the page, replacing candidates rejected by live privacy.
+  const candidates = branches.flat()
+    .sort((a, b) => b.score - a.score || b._creationTime - a._creationTime || b._id.localeCompare(a._id));
+  const rows: typeof candidates = [];
+  for (let i = 0; i < candidates.length && rows.length < limit;) {
+    const batch = candidates.slice(i, i + Math.max(8, limit - rows.length));
+    const checked = await Promise.all(batch.map(async row => {
+      const profile = await ctx.db.get(row.profileId);
+      return profile?.isPublic && profile.verification !== "imported" ? row : null;
+    }));
+    for (const row of checked) if (row && rows.length < limit) rows.push(row);
+    i += batch.length;
+  }
+  return rows;
 }
 
 /** Raw additive detail rows: sum across every page before claiming range totals. */

@@ -10,7 +10,8 @@ export async function GET(request: Request) {
   const period = params.get("window") ?? params.get("period") ?? "all";
   if (metric !== "tokens" && metric !== "spend") return apiError("invalid_metric", 400);
   if (period !== "7d" && period !== "30d" && period !== "all") return apiError("invalid_window", 400);
-  const rows = await fetchQuery(api.public.leaderboard, { metric, period, limit: 100 });
+  const limit = params.get("limit") === "5" ? 5 : 100;
+  const rows = await fetchQuery(api.public.leaderboard, { metric, period, limit });
   return apiResponse({
     metric,
     window: period,
@@ -25,6 +26,10 @@ export async function GET(request: Request) {
       score: row.score,
       totalTokens: row.totalTokens,
       totalSpendUsd: row.totalCostMicros / 1_000_000,
+      totalCostMicros: row.totalCostMicros,
+      sessions: row.sessions,
+      activeDays: row.activeDays,
+      lastEventAt: row.lastEventAt,
       costBasis: row.costBasis ?? "unknown",
       verification: row.verification,
       updatedAt: row.updatedAt,
