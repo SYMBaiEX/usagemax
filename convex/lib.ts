@@ -2,6 +2,28 @@
 // bounds, including the first row where a ranking becomes partial.
 export const DASHBOARD_DETAIL_LIMIT = 3_000;
 export const DASHBOARD_RANK_LIMIT = 8;
+export const DASHBOARD_GROUP_LIMIT = 128;
+export const DASHBOARD_GAP_LIMIT = 4;
+export const DASHBOARD_MAX_DAYS = 90;
+
+export function unidentifiedModel(model: string) {
+  return ["unknown", "mixed", "unattributed"].includes(model.toLowerCase());
+}
+
+// Older collectors marked unallocated remainders as estimated zeros.
+// Preserve explicit free usage and zeros reported by the provider.
+export function trackedCost(row: { costMicros: number; costBasis?: string; model?: string }) {
+  if (row.costMicros > 0 || row.costBasis === "reported") return row.costMicros;
+  if (!row.costBasis || row.costBasis === "unknown" || (row.model && unidentifiedModel(row.model))) return null;
+  return row.costMicros;
+}
+
+type Gap = { day: string; totalTokens: number; source: string; model: string; provider: string };
+export function largestGaps<T extends Gap>(rows: T[]) {
+  return rows.sort((a, b) => b.totalTokens - a.totalTokens || b.day.localeCompare(a.day)
+    || a.model.localeCompare(b.model) || a.source.localeCompare(b.source) || a.provider.localeCompare(b.provider))
+    .slice(0, DASHBOARD_GAP_LIMIT);
+}
 export const DAY_MS = 86_400_000;
 export const PRICING_MAX_AGE_MS = 3 * DAY_MS;
 export const MIN_EVENT_TIME = Date.UTC(2024, 0, 1);
