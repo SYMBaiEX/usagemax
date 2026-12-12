@@ -1,8 +1,8 @@
 import { bucketFields, eventBuckets } from "./tokenBuckets";
 import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
-import type { Doc } from "./_generated/dataModel";
-import { internalMutation } from "./_generated/server";
+import type { Doc, Id } from "./_generated/dataModel";
+import { internalMutation, type MutationCtx } from "./_generated/server";
 import { DAY_MS, dayFromTimestamp } from "./lib";
 import { enforceCollectorRateLimit } from "./rateLimits";
 import { assertCollectorMembership } from "./collectorAccess";
@@ -124,6 +124,50 @@ function streakMetrics(days: string[], now = Date.now()) {
   const todayIndex = Math.floor(now / DAY_MS);
   const latestIndex = latest ? Math.floor(Date.parse(`${latest}T00:00:00.000Z`) / DAY_MS) : Number.NaN;
   return { current: todayIndex - latestIndex <= 1 ? run : 0, longest };
+}
+
+async function telemetryActivity(
+  ctx: MutationCtx, profileId: Id<"profiles">, stats: Doc<"profileStats"> | null,
+  dayRollups: Map<string, Rollup>, now: number,
+) {
+  const today = dayFromTimestamp(now);
+  const cutoff = dayFromTimestamp(now - 29 * DAY_MS);
+  const delta = dayRollups.get(today);
+  // Only cache after seeing an active row for today and no future rows.
+  // A nonnegative addition to that row cannot affect the 730-row date set
+  // or streaks. Today's spend can tie (newest wins) or beat the old peak.
+  if (stats?.activitySummarySource === "telemetry" && stats.snapshotSummaryDay === today
+    && dayRollups.size === 1 && delta && delta.totalTokens >= 0 && delta.costMicros >= 0) {
+    const recentDays = await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", q =>
+      q.eq("profileId", profileId).gte("day", cutoff),
+    ).order("desc").take(31);
+    const latest = recentDays[0];
+    if (latest?.day === today && latest.totalTokens > 0) {
+      return {
+        recentDays: recentDays.reverse(), bestRecentDay: latest, summaryDay: today,
+        streaks: { current: stats.currentStreakDays, longest: stats.longestStreakDays },
+      };
+    }
+  }
+
+  const activityRows = await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", q =>
+    q.eq("profileId", profileId),
+  ).order("desc").take(730);
+  const streaks = streakMetrics(activityRows.filter(row => row.totalTokens > 0).map(row => row.day), now);
+  let bestRecentDay = activityRows[0];
+  for (const row of activityRows) {
+    if (row.costMicros > bestRecentDay.costMicros) bestRecentDay = row;
+  }
+  // Keep the original ascending 31-row window (including clock skew). Only
+  // a profile with hundreds of future-dated rows needs a separate read.
+  const recentDays = activityRows.length === 730 && activityRows[729].day >= cutoff
+    ? await ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", q =>
+      q.eq("profileId", profileId).gte("day", cutoff),
+    ).take(31)
+    : activityRows.filter(row => row.day >= cutoff).reverse().slice(0, 31);
+  const latest = activityRows[0];
+  const summaryDay = latest?.day === today && latest.totalTokens > 0 ? today : undefined;
+  return { recentDays, bestRecentDay, summaryDay, streaks };
 }
 
 export const commitBatch = internalMutation({
@@ -472,13 +516,10 @@ export const commitBatch = internalMutation({
       : await ctx.db.query("modelTotals").withIndex("by_profileId_and_totalTokens", (q) => q.eq("profileId", collector.profileId)).order("desc").first();
     const uniqueNewDays = [...uniqueDays].filter((day) => !existingDays.has(day)).length;
     const eventDays = [...uniqueDays].sort();
-    const activityRows = await ctx.db
-      .query("profileDailyTotals")
-      .withIndex("by_profileId_and_day", (q) => q.eq("profileId", collector.profileId))
-      .order("desc")
-      .take(730);
-    const streaks = streakMetrics(activityRows.filter((row) => row.totalTokens > 0).map((row) => row.day), args.receivedAt);
-    const bestRecentDay = [...activityRows].sort((left, right) => right.costMicros - left.costMicros)[0];
+    const summaryAt = Math.max(stats?.lastSyncAt ?? 0, args.receivedAt);
+    const { recentDays, bestRecentDay, summaryDay, streaks } = await telemetryActivity(
+      ctx, collector.profileId, stats, dayRollups, summaryAt,
+    );
     const priorPeakWins = (stats?.peakDayCostMicros ?? -1) > (bestRecentDay?.costMicros ?? -1);
     const lastEventAt = acceptedEvents.reduce((max, event) => Math.max(max, event.occurredAt), stats?.lastEventAt ?? 0);
     const firstDay = [stats?.firstDay, eventDays[0]].filter((value): value is string => Boolean(value)).sort()[0];
@@ -487,6 +528,8 @@ export const commitBatch = internalMutation({
       .filter((event) => event.eventType === "model_request")
       .map((event) => event.source);
     const nextStats = {
+      snapshotSummaryDay: summaryDay,
+      activitySummarySource: "telemetry" as const,
       totalTokens: (stats?.totalTokens ?? 0) + total.totalTokens,
       totalCostMicros: (stats?.totalCostMicros ?? 0) + total.costMicros,
       inputTokens: (stats?.inputTokens ?? 0) + total.inputTokens,
@@ -516,22 +559,17 @@ export const commitBatch = internalMutation({
       peakDay: priorPeakWins ? stats?.peakDay : bestRecentDay?.day,
       peakDayCostMicros: priorPeakWins ? stats?.peakDayCostMicros : bestRecentDay?.costMicros,
       avgCostPerActiveDayMicros: Math.round(((stats?.totalCostMicros ?? 0) + total.costMicros) / Math.max(1, (stats?.activeDays ?? 0) + uniqueNewDays)),
-      lastSyncAt: args.receivedAt,
+      lastSyncAt: summaryAt,
       syncStatus: "healthy" as const,
       syncErrorCode: undefined,
-      updatedAt: args.receivedAt,
+      updatedAt: summaryAt,
     };
     if (stats) await ctx.db.patch(stats._id, nextStats);
     else await ctx.db.insert("profileStats", { workspaceId: collector.workspaceId, profileId: collector.profileId, ...nextStats });
 
     const profile = await ctx.db.get(collector.profileId);
     if (profile) {
-      const thirtyCutoff = dayFromTimestamp(args.receivedAt - 29 * DAY_MS);
-      const sevenCutoff = dayFromTimestamp(args.receivedAt - 6 * DAY_MS);
-      const recentDays = await ctx.db
-        .query("profileDailyTotals")
-        .withIndex("by_profileId_and_day", (q) => q.eq("profileId", collector.profileId).gte("day", thirtyCutoff))
-        .take(31);
+      const sevenCutoff = dayFromTimestamp(summaryAt - 6 * DAY_MS);
       const periodScores = [
         { period: "all" as const, tokens: nextStats.totalTokens, spend: nextStats.totalCostMicros },
         {
@@ -566,7 +604,7 @@ export const commitBatch = internalMutation({
             activeDays: nextStats.activeDays,
             lastEventAt: nextStats.lastEventAt,
             isPublic: profile.isPublic,
-            updatedAt: args.receivedAt,
+            updatedAt: summaryAt,
           };
           if (prior) await ctx.db.patch(prior._id, update);
           else await ctx.db.insert("leaderboardEntries", {
@@ -591,9 +629,13 @@ export const commitBatch = internalMutation({
         totalTokens: network.totalTokens + total.totalTokens,
         totalCostMicros: network.totalCostMicros + total.costMicros,
         totalSessions: network.totalSessions + newSessions,
-        eventsDay,
-        eventsToday: network.eventsDay === eventsDay ? network.eventsToday + total.requests : total.requests,
-        updatedAt: args.receivedAt,
+        // An earlier request can finish after a midnight rollover on this
+        // shared shard. Keep its lifetime totals without rewinding the day.
+        ...(eventsDay < network.eventsDay ? {} : {
+          eventsDay,
+          eventsToday: network.eventsDay === eventsDay ? network.eventsToday + total.requests : total.requests,
+        }),
+        updatedAt: Math.max(network.updatedAt, args.receivedAt),
       });
     } else {
       await ctx.db.insert("networkCounterShards", {
@@ -609,7 +651,10 @@ export const commitBatch = internalMutation({
     }
     }
 
-    await ctx.db.patch(collector._id, { lastSeenAt: args.receivedAt, lastSuccessAt: args.receivedAt });
+    await ctx.db.patch(collector._id, {
+      lastSeenAt: Math.max(collector.lastSeenAt ?? 0, args.receivedAt),
+      lastSuccessAt: Math.max(collector.lastSuccessAt ?? 0, args.receivedAt),
+    });
     await ctx.db.insert("ingestReceipts", {
       workspaceId: collector.workspaceId,
       collectorId: collector._id,

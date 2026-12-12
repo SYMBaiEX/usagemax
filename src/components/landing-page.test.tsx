@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { LandingPage } from "./landing-page";
 
 const { queryMock } = vi.hoisted(() => ({ queryMock: vi.fn() }));
-vi.mock("convex/react", () => ({ useQuery: queryMock }));
+vi.mock("./use-public-data", () => ({
+  usePublicNetwork: () => queryMock("stats", {}),
+  usePublicRankings: (period: string, metric: string, limit: number) => queryMock("leaderboard", { period, metric, limit }),
+}));
 vi.mock("next/link", () => ({
   default: (props: AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...props} />,
 }));
@@ -57,7 +60,7 @@ describe("landing page", () => {
     expect(developerLinks).toContain('href="/sandbox"');
   });
 
-  test("does not invent data while the subscriptions load", () => {
+  test("does not invent data while the public summaries load", () => {
     queryMock.mockReturnValue(undefined);
     const html = renderToStaticMarkup(<LandingPage />);
     expect(html).toContain("Connecting to network");

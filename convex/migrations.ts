@@ -44,6 +44,11 @@ export const backfillProfileDailyTotals = internalMutation({
       else await ctx.db.insert("profileDailyTotals", value);
     }
 
+    for (const profileId of new Set(page.page.map(row => row.profileId))) {
+      const stats = await ctx.db.query("profileStats").withIndex("by_profileId", q => q.eq("profileId", profileId)).unique();
+      if (stats?.snapshotSummaryDay) await ctx.db.patch(stats._id, { snapshotSummaryDay: undefined });
+    }
+
     return {
       continueCursor: page.continueCursor,
       isDone: page.isDone,

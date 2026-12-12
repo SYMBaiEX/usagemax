@@ -130,6 +130,51 @@ Use Vercel WAF rate limits on `/api/v1/devices/link`, `/api/v1/telemetry/llm`,
 Convex independently enforces transactional per-collector request and item
 budgets, so bypassing or discovering the facade does not bypass authorization.
 
+### Cost and capacity checks
+
+Inspect the selected deployment before setting thresholds. The following
+commands are read-only. Use a staging deployment name for capacity trials.
+
+```bash
+bun x convex deployment usage --deployment "$DEPLOYMENT" --json
+bun x convex deployment usage-limits list --deployment "$DEPLOYMENT"
+bun x convex insights --deployment "$DEPLOYMENT" --json
+```
+
+Use warning limits for both a daily spike and a slow increase. Initial
+investigation thresholds for this workload are 50,000 function calls per
+day, 1 GB of database I/O per day and 3 GB per month. Revisit these after a
+week of representative traffic and whenever the plan or active user count
+changes. Warnings leave ingestion running. Treat a hard stop as a separate
+availability decision.
+
+- Check scheduled work first when calls rise without new data. An idle
+  provider queue should poll once a minute. A backlog can trigger eleven
+  more dispatches five seconds apart. New connections request immediate work.
+- For bandwidth, separate cold imports from repeated syncs and compare the
+  cost per changed row. Check public cache hits, visible dashboard sessions,
+  export traffic, retained traces and Vercel transfer separately.
+- Stop a trial on any accounting discrepancy or lost receipt. Investigate
+  first-attempt errors even after successful retries. If the oldest queued
+  import keeps aging or conflicts concentrate in one workspace, reduce
+  simultaneous imports there before raising global concurrency. A split by
+  collector may be necessary for sustained contention on a single profile.
+- Compare usage against the current plan's included units and marginal rates.
+  For a 15-minute schedule, 1,000 always-on devices have 96,000 opportunities
+  to sync per day. Multiply by the observed fraction with changed data and
+  measured cost per sync. Add onboarding, reads and background tasks separately.
+
+### Upgrading the gateway alert scheduler
+
+After deploying the active-project index, seed legacy projects with receipts
+or open alerts that predate the queue. Run the internal mutation with
+`{"cursor":null}`, then use the returned `continueCursor` until `isDone`.
+Each call checks up to 25 projects. Repeating a page is safe.
+
+```bash
+bun x convex run --deployment "$DEPLOYMENT" gatewayOperations:backfillAlertChecks '{"cursor":null}'
+```
+
 ## Ingestion incident
 
 1. Confirm whether failures affect native events, snapshots, or both.
@@ -141,23 +186,137 @@ budgets, so bypassing or discovering the facade does not bypass authorization.
 
 ## Capacity test
 
-Use a dedicated non-production workspace and collector:
+Use synthetic inputs on a disposable backend. Production traffic, production
+credentials, billing webhooks and imported customer data must stay out of this
+test. Run the preview first. It builds the actual CLI upload batches without
+reading credentials, creating users or sending requests.
 
 ```bash
-USAGEMAX_LOADTEST_URL=https://example.test/v1/telemetry/llm \
-USAGEMAX_LOADTEST_TOKEN=umx_dedicated_test_key \
-USAGEMAX_LOADTEST_REQUESTS=1000 \
-USAGEMAX_LOADTEST_CONCURRENCY=10 \
+bun run loadtest:ingest --dry-run
+USAGEMAX_LOADTEST_REQUESTS=1000 USAGEMAX_LOADTEST_CONCURRENCY=25 \
+USAGEMAX_LOADTEST_HTTP_BUDGET=8000 bun run loadtest:ingest --local --dry-run
+USAGEMAX_LOADTEST_LOCAL_MIXED=1 USAGEMAX_LOADTEST_REQUESTS=1000 \
+USAGEMAX_LOADTEST_CONCURRENCY=25 USAGEMAX_LOADTEST_HTTP_BUDGET=8000 \
+bun run loadtest:ingest --local --dry-run
+USAGEMAX_LOADTEST_MODE=mixed USAGEMAX_LOADTEST_REQUESTS=1000 \
+USAGEMAX_LOADTEST_CONCURRENCY=25 USAGEMAX_LOADTEST_HTTP_BUDGET=6000 \
+bun run loadtest:ingest --dry-run
+```
+
+### Disposable local benchmark
+
+Use an empty, isolated self-hosted Convex instance with this revision's schema,
+components and functions deployed. Bind the API to `127.0.0.1:43210` and HTTP
+actions to `127.0.0.1:43211`. Keep outbound integrations disabled. Supply only
+the disposable instance's own `CONVEX_SELF_HOSTED_ADMIN_KEY` in a clean shell
+with no hosted Convex deployment variables or staging credentials. The local
+fixture uses admin identity simulation for the synthetic users. The uploads
+use the resulting write-only collector tokens.
+
+```bash
+CONVEX_SELF_HOSTED_URL=http://127.0.0.1:43210 \
+USAGEMAX_LOADTEST_CONFIRM=disposable-loopback USAGEMAX_LOADTEST_REQUESTS=20 \
+bun run loadtest:ingest --local
+```
+
+For the 1,000-device preview above, repeat with the same count, concurrency and
+HTTP budget after a successful small run. Ten devices per hundred share one
+profile. Every tenth device uploads 14 days and the rest upload one day.
+Partition uploads and completions are replayed. The harness checks 20 live
+dashboards and independently queries all 910 profiles for exact token and
+cost deltas. The planned 7,820 HTTP requests include 5,000 uploads and 2,820
+setup and verification calls. Use `USAGEMAX_LOADTEST_LEGACY_DASHBOARD=1` only
+for comparison with a backend predating the split dashboard queries. Destroy
+the disposable instance and its synthetic database after testing.
+
+Use `USAGEMAX_LOADTEST_LOCAL_MIXED=1` with `--local` to exercise the same
+90-day imports and single-day increments as hosted mixed mode. This variant
+includes one session per device and checks 90-day totals. It skips explicit
+receipt replays and staging preflights. At 1,000 devices the first 50 import
+three sources, including ten writers on the first profile. The 14,450 rows
+require 4,650 uploads plus 2,820 setup and verification calls. Run both
+workloads, since this variant covers different failure modes.
+
+### Hosted staging
+
+Explicitly check the staging facade points at the intended staging database.
+Use a dedicated, non-public workspace with no unrelated writers. Keep the
+credential file outside the repository and restrict it to the operator.
+Use a JSON array of records with a staging collector `token` and the bound
+installation UUID `deviceId`. Mixed mode also needs the exact `profile` handle
+on each record and a short-lived, finance-readable staging `viewerToken` JWT on
+at least one record per profile. Each supplied viewer opens a separate live
+dashboard, up to 50. Use distinct tokens and installations for every device.
+The harness verifies each device and viewer's profile before uploading.
+
+```bash
+USAGEMAX_LOADTEST_MODE=mixed USAGEMAX_LOADTEST_REQUESTS=20 \
+USAGEMAX_LOADTEST_SPREAD_SECONDS=60 USAGEMAX_LOADTEST_CONCURRENCY=2 \
+USAGEMAX_LOADTEST_CONFIRM=staging \
+USAGEMAX_LOADTEST_URL=https://stage.example.test/api/v2/usage/snapshots \
+USAGEMAX_LOADTEST_ALLOWED_ORIGIN=https://stage.example.test \
+USAGEMAX_LOADTEST_CONVEX_URL=https://example-stage-123.convex.cloud \
+USAGEMAX_LOADTEST_ALLOWED_CONVEX_ORIGIN=https://example-stage-123.convex.cloud \
+USAGEMAX_LOADTEST_CREDENTIALS_FILE=/private/staging-collectors.json \
 bun run loadtest:ingest
 ```
 
-Record p50/p95/p99 latency, status distribution, Convex conflicts, function
-execution time, database bandwidth, and subscription lag. This script defaults
-to 100 observability-only events and caps concurrency at 25 so an accidental run
-cannot become an unbounded traffic generator.
+- The default `snapshots` mode exercises 20 wide, 101-model snapshots with two
+  workers and receipt replays. `telemetry` sends zero-token observability
+  events to `/api/v1/telemetry/llm`. These modes accept a single staging
+  `USAGEMAX_LOADTEST_TOKEN` and `USAGEMAX_LOADTEST_DEVICE_ID` instead of a file.
+  Their receipt checks do not establish dashboard reconciliation.
+- For `mixed`, place the shared workspace's devices first to concentrate writes.
+  The first 5% of devices upload 90 days across three sources. The remainder
+  upload a single increment. Each includes one synthetic session. Change
+  `USAGEMAX_LOADTEST_IMPORTS` to select the exact number of historical imports.
+  The 1,000-device preview schedules 14,450 model rows and 5,650 HTTP requests
+  including 1,000 device preflights. Compare a 900-second spread with a
+  zero-second burst under the same worker limit. Start small and check staging
+  spend before increasing the budget. In-flight uploads are bounded by the
+  worker count, even for a synchronized burst.
+- The default `USAGEMAX_LOADTEST_HTTP_BUDGET` is 250. Staging caps it at 25,000
+  and caps concurrency at 25 workers for single-mode tests or 50 for mixed
+  tests. Mixed runs additionally cap input at 20,000 model rows. The harness
+  stops on authentication or throttle responses, inconsistent receipts,
+  dashboard errors or five failed scenarios. Each operation has one attempt
+  by default. For a second trial, set `USAGEMAX_LOADTEST_ATTEMPTS=3` to exercise
+  the CLI's retry policy for snapshot operations. The extra attempts share
+  the unused HTTP budget, including any retries of explicit local signup
+  transaction conflicts. The harness aborts when a retry would exceed this
+  budget. Inspect `firstAttemptErrors` (network and non-2xx upload or preflight
+  errors), `retries` and `signupRetries` even when every scenario succeeds.
+  Revoke test credentials and remove the staging dataset after the test.
+
+### Interpret results
+
+Require zero failures and skipped scenarios, no abort reason, and
+`accountingVerified: true` for mixed and local runs. The mixed workload
+compares each viewer's starting totals with successful uploads across both
+live queries and allows 15 seconds for convergence. The local mode also
+checks every fresh profile independently. A failed run can leave partially
+accepted data. Recreate the fixture before comparing trials.
+
+Track p50/p95/p99 by HTTP operation and scenario, achieved completion rate,
+launch delay, initial dashboard load and final convergence after the last
+successful upload per profile. Launch delay includes worker queueing.
+HTTP byte counts cover request and response bodies in the measured phase.
+Dashboard bytes measure serialized query results. WebSocket handshakes,
+reconnects and internal Convex executions are outside the HTTP budget.
+Record Convex function calls, database bandwidth, scheduled backlog, conflicts
+and Vercel usage before and after each trial. Divide the deltas by completed
+devices and by new model rows. Measure steady syncs and initial imports
+separately, then multiply by expected monthly changed syncs and onboardings
+to estimate cost at current plan rates. Local timings alone cannot certify
+hosted throughput or spend.
 
 ## Recovery
 
+- When Cursor changes a paginated report, the importer keeps the last complete
+  amount and retries from page one after one, two and four minutes plus jitter.
+  Repeated changes to the open day defer another attempt until after UTC midnight.
+  Check the provider report and reconnect if a closed day keeps changing.
+  Changes that preserve page counts and totals can escape this check.
 - A lost snapshot response is replay-safe through collector-scoped partition receipts.
 - A failed run may have committed complete source/day partitions; retrying a new run compares against server-owned snapshots and does not duplicate them.
 - Raw telemetry expires independently of authoritative accounting snapshots.

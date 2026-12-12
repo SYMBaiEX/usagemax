@@ -1,6 +1,6 @@
 # UsageMax enterprise readiness
 
-_Control record — updated September 15, 2026_
+_Control record — capacity guidance updated December 12, 2026_
 
 This is an internal readiness record, not customer-facing product
 documentation or a compliance certificate. For the public team overview, see
@@ -75,12 +75,14 @@ enterprise contract can claim them:
   line matching, accounting close and verified source identity remain open.
 - Live provider contract tests with authorized customer credentials, broader
   provider coverage and independently verified-versus-self-reported trust tiers.
-- Production load evidence at agreed event rates, SLOs, alert thresholds, and
-  documented capacity triggers.
+- Hosted load evidence at agreed event rates and SLOs. Use the
+  [capacity tests](operations-runbook.md#capacity-test) to measure shared
+  workspaces, 90-day onboarding and live dashboards. Review the
+  [cost thresholds](operations-runbook.md#cost-and-capacity-checks) at each
+  launch. Disposable local trials alone cannot establish hosted capacity.
 - Independent application security review and dependency/code scanning evidence.
-- Restore GitHub Actions budget availability so CI/security jobs can actually run,
-  and resolve the Convex Free-plan capacity warning. Neither billing nor protection
-  settings were changed as part of this release.
+- Verify CI and security jobs actually completed for the release and confirm
+  available Convex and Vercel headroom against the current deployment plans.
 - Regional data residency, customer-managed keys, and private network ingestion
   where contractually required.
 

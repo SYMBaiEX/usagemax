@@ -203,7 +203,9 @@ export default async function proxy(request: NextRequest) {
 }
 
 export const config = {
+  // Public JSON responses are anonymous. Collector/gateway routes validate
+  // scoped credentials independently. Neither needs a browser session refresh.
   matcher: [
-    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|webmanifest)).*)",
+    "/((?!_next|api/(?:stats|health|leaderboard|profiles|v1/(?:devices|telemetry|traces|cli-analytics|gateway)|v2/usage)(?:/|$)|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|webmanifest)).*)",
   ],
 };

@@ -67,7 +67,7 @@ export async function GET(request: Request) {
   let first: Page;
   try {
     expectedWorkspaceId = (
-      await fetchQuery(api.workspaces.overview, {}, options)
+      await fetchQuery(api.workspaces.overview, { section: "shell" }, options)
     ).workspace.id;
     first = await loadPage(null);
     await fetchMutation(api.personal.beginExport, { dataset, expectedWorkspaceId }, options);

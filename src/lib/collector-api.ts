@@ -1,3 +1,5 @@
+import { boundedBody } from "./bounded-body";
+
 const convexSiteUrl = process.env.NEXT_PUBLIC_CONVEX_SITE_URL;
 const TOKEN_PATTERN = /^Bearer umx_[a-f0-9]{64}$/;
 const DEVICE_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -93,12 +95,11 @@ export async function forwardCollectorRequest(request: Request, options: Forward
   if (options.requireJson && !request.headers.get("content-type")?.toLowerCase().includes("application/json")) {
     return error("content_type_must_be_application_json", 415, undefined, rateLimitPolicy);
   }
-  const declaredLength = Number(request.headers.get("content-length") ?? 0);
-  if (!Number.isFinite(declaredLength) || declaredLength < 0 || declaredLength > options.maxBytes) {
-    return error("payload_too_large", 413, undefined, rateLimitPolicy);
-  }
-  const body = request.method === "POST" ? await request.arrayBuffer() : new ArrayBuffer(0);
-  if (body.byteLength > options.maxBytes) return error("payload_too_large", 413, undefined, rateLimitPolicy);
+  const body = request.method === "POST"
+    ? await boundedBody(request, options.maxBytes).catch(() => undefined)
+    : new ArrayBuffer(0);
+  if (body === null) return error("payload_too_large", 413, undefined, rateLimitPolicy);
+  if (body === undefined) return error("invalid_request", 400, undefined, rateLimitPolicy);
 
   const headers = new Headers();
   if (authorization) headers.set("authorization", authorization);
@@ -110,12 +111,14 @@ export async function forwardCollectorRequest(request: Request, options: Forward
 
   const upstreamPath = typeof options.path === "function" ? options.path(request) : options.path;
   const response = await fetch(`${convexSiteUrl}${upstreamPath}`, {
+    redirect: "error",
     method: request.method,
     headers,
     body: request.method === "POST" && body.byteLength > 0 ? body : undefined,
     cache: "no-store",
     signal: AbortSignal.timeout(45_000),
-  });
+  }).catch(() => null);
+  if (!response) return error("collector_unavailable", 503, undefined, rateLimitPolicy);
   if (!response.ok && response.headers.get("content-type")?.includes("application/json")) {
     const payload = await response.json().catch(() => null) as { error?: unknown } | null;
     const diagnostic = collectorDiagnostic(payload);

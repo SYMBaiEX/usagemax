@@ -71,7 +71,7 @@ async function computeReport(
       status: receipt.status, hasTrace: !!receipt.trace,
     })),
     ...aggregateGateway(available.map(({ receipt }) => receipt)),
-    alerts: { items, truncated: (check?.truncated ?? false) || active.length > alertListLimit, evaluatedAt: check?.evaluatedAt ?? null },
+    alerts: { items, truncated: (check?.truncated ?? false) || active.length > alertListLimit, evaluatedAt: check?.evaluatedAt || null },
   };
 }
 
@@ -98,19 +98,57 @@ export const workspaceReport = query({
   },
 });
 
+// Run once per deployment upgrading from the credential-based scheduler.
+// Start with cursor: null, then pass continueCursor until isDone.
+export const backfillAlertChecks = internalMutation({
+  args: { cursor: v.union(v.string(), v.null()) },
+  returns: v.object({
+    continueCursor: v.string(), isDone: v.boolean(),
+    projectsScanned: v.number(), checksCreated: v.number(), checksIdled: v.number(),
+  }),
+  handler: async (ctx, { cursor }) => {
+    const page = await ctx.db.query("projects").paginate({ numItems: 25, cursor });
+    let checksCreated = 0;
+    let checksIdled = 0;
+    for (const { _id: projectId, workspaceId, archivedAt } of page.page) {
+      const check = await ctx.db.query("gatewayAlertChecks")
+        .withIndex("by_projectId", q => q.eq("projectId", projectId)).unique();
+      if (check) {
+        if (check.workspaceId === workspaceId && archivedAt !== undefined && !check.idle) {
+          await ctx.db.patch(check._id, { idle: true });
+          checksIdled++;
+        }
+        continue;
+      }
+      // Older pending bills and open alerts can outlive the hourly sample.
+      const receipt = await ctx.db.query("gatewayReceipts")
+        .withIndex("by_projectId_and_historyAt", q => q.eq("projectId", projectId)).first();
+      if (receipt?.workspaceId !== workspaceId) {
+        const open = await ctx.db.query("gatewayAlertEvents")
+          .withIndex("by_projectId_and_active", q => q.eq("projectId", projectId).eq("active", true)).first();
+        if (open?.workspaceId !== workspaceId) continue;
+      }
+      await ctx.db.insert("gatewayAlertChecks", {
+        projectId, workspaceId, evaluatedAt: 0, truncated: false, idle: archivedAt !== undefined ? true : undefined,
+      });
+      checksCreated++;
+    }
+    return {
+      continueCursor: page.continueCursor, isDone: page.isDone,
+      projectsScanned: page.page.length, checksCreated, checksIdled,
+    };
+  },
+});
+
 export const scheduleAlerts = internalMutation({
   args: { cursor: v.union(v.string(), v.null()) },
   returns: v.null(),
   handler: async (ctx, { cursor }) => {
-    const page = await ctx.db.query("projects").paginate({ numItems: 20, cursor });
-    for (const project of page.page) {
-      if (project.archivedAt !== undefined) continue;
-      const ingest = await ctx.db.query("gatewayCredentials")
-        .withIndex("by_projectId_and_revokedAt", (q) => q.eq("projectId", project._id).eq("revokedAt", undefined))
-        .first();
-      if (ingest) await ctx.scheduler.runAfter(0, internal.gatewayOperations.evaluateAlerts, {
-        projectId: project._id, workspaceId: project.workspaceId,
-      });
+    const page = await ctx.db.query("gatewayAlertChecks")
+      .withIndex("by_idle", q => q.eq("idle", undefined))
+      .paginate({ numItems: 50, cursor });
+    for (const { projectId, workspaceId } of page.page) {
+      await ctx.scheduler.runAfter(0, internal.gatewayOperations.evaluateAlerts, { projectId, workspaceId });
     }
     if (!page.isDone) await ctx.scheduler.runAfter(0, internal.gatewayOperations.scheduleAlerts, { cursor: page.continueCursor });
     return null;
@@ -122,7 +160,20 @@ export const evaluateAlerts = internalMutation({
   returns: v.null(),
   handler: async (ctx, { projectId, workspaceId }) => {
     const target = await activeGatewayProject(ctx, projectId, workspaceId);
-    if (!target) return null;
+    if (!target) {
+      // Only archiving has a matching wake-up on restore. Leave checks
+      // queued during temporary access suspension or a cancellable deletion.
+      const project = await ctx.db.get("projects", projectId);
+      if (project?.workspaceId !== workspaceId || project.archivedAt === undefined) return null;
+    }
+    const credential = target && await ctx.db.query("gatewayCredentials")
+      .withIndex("by_projectId_and_revokedAt", q => q.eq("projectId", projectId).eq("revokedAt", undefined)).first();
+    if (!target || !credential) {
+      const check = await ctx.db.query("gatewayAlertChecks")
+        .withIndex("by_projectId", q => q.eq("projectId", projectId)).unique();
+      if (check?.workspaceId === workspaceId && !check.idle) await ctx.db.patch(check._id, { idle: true });
+      return null;
+    }
     const now = Date.now();
     const retentionCutoff = now - Math.max(1, Math.min(365, target.workspace.retentionDays)) * DAY_MS;
     const [rows, pending, active, check] = await Promise.all([
@@ -171,8 +222,14 @@ export const evaluateAlerts = internalMutation({
       if (row.rule === "billing_pending" ? pendingTruncated : truncated) continue;
       await ctx.db.patch("gatewayAlertEvents", row._id, { active: false, updatedAt: now, resolvedAt: now });
     }
-    if (check) await ctx.db.patch("gatewayAlertChecks", check._id, { evaluatedAt: now, truncated: truncated || pendingTruncated });
-    else if (rows.length) await ctx.db.insert("gatewayAlertChecks", { projectId, workspaceId, evaluatedAt: now, truncated: truncated || pendingTruncated });
+    // Keep evaluating pending billing even after the rolling hour expires.
+    // A future-dated receipt within the accepted skew must also wake up.
+    const future = !rows.length && !pending.length && await ctx.db.query("gatewayReceipts")
+      .withIndex("by_projectId_and_historyAt", q => q.eq("projectId", projectId).gt("historyAt", now)).first();
+    const idle = rows.length || pending.length || future || active.length > 300 ? undefined : true as const;
+    const values = { evaluatedAt: now, truncated: truncated || pendingTruncated, idle };
+    if (check) await ctx.db.patch(check._id, values);
+    else if (!idle) await ctx.db.insert("gatewayAlertChecks", { projectId, workspaceId, ...values });
     return null;
   },
 });

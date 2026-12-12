@@ -24,9 +24,9 @@ export const consumeManagementAttempt = internalMutation({
   },
 });
 
-export async function enforceCollectorRateLimit(ctx: MutationCtx, collectorId: string, items = 1) {
+export async function enforceCollectorRateLimit(ctx: MutationCtx, collectorId: string, items = 1, requests = 1) {
   try {
-    await rateLimiter.limit(ctx, "collectorRequests", { key: collectorId, throws: true });
+    await rateLimiter.limit(ctx, "collectorRequests", { key: collectorId, count: requests, throws: true });
     await rateLimiter.limit(ctx, "collectorItems", {
       key: collectorId,
       count: Math.max(1, Math.round(items)),

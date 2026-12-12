@@ -86,7 +86,10 @@ export default defineSchema({
     projectId: v.id("projects"),
     evaluatedAt: v.number(),
     truncated: v.boolean(),
-  }).index("by_projectId", ["projectId"]).index("by_workspaceId", ["workspaceId"]),
+    // Existing checks remain active until evaluated once after rollout.
+    idle: v.optional(v.literal(true)),
+  }).index("by_projectId", ["projectId"]).index("by_workspaceId", ["workspaceId"])
+    .index("by_idle", ["idle"]),
 
   cliAnalyticsReceipts: defineTable({
     day: v.string(),
@@ -300,6 +303,10 @@ export default defineSchema({
     topModelMetric: v.optional(v.union(v.literal("tokens"), v.literal("spend"))),
     sessionCoverage: v.optional(v.union(v.literal("unknown"), v.literal("partial"), v.literal("complete"))),
     summaryScheduledAt: v.optional(v.number()),
+    // UTC day on which the activity, streak and peak projections were reconciled.
+    snapshotSummaryDay: v.optional(v.string()),
+    // The two writers have distinct lookback windows and peak tie rules.
+    activitySummarySource: v.optional(v.union(v.literal("snapshot"), v.literal("telemetry"))),
     firstDay: v.optional(v.string()),
     lastDay: v.optional(v.string()),
     lastEventAt: v.optional(v.number()),
@@ -750,7 +757,7 @@ export default defineSchema({
     completedAt: v.optional(v.number()),
   })
     .index("by_userId_and_requestedAt", ["userId", "requestedAt"])
-    .index("by_scheduledFor", ["scheduledFor"]),
+    .index("by_cancelledAt_and_completedAt_and_scheduledFor", ["cancelledAt", "completedAt", "scheduledFor"]),
 
   quarantine: defineTable({
     workspaceId: v.optional(v.id("workspaces")),

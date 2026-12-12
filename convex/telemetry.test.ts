@@ -251,6 +251,84 @@ describe("telemetry ingestion", () => {
     expect(live.events).toHaveLength(1);
   });
 
+  test("reuses native activity for rankings and reads just the rolling window on same-day growth", async () => {
+    const now = Date.UTC(2026, 8, 20, 12);
+    const dayMs = 86_400_000;
+    await t.run(async ctx => {
+      const stats = await ctx.db.query("profileStats").unique();
+      if (!stats) throw new Error("missing stats");
+      await ctx.db.patch(stats._id, { activeDays: 90, inputTokens: 90, totalTokens: 90, totalCostMicros: 1890 });
+      for (let i = 1; i <= 90; i++) {
+        await ctx.db.insert("profileDailyTotals", {
+          profileId: stats.profileId, workspaceId: stats.workspaceId, day: new Date(now - i * dayMs).toISOString().slice(0, 10),
+          totalTokens: 1, costMicros: i === 1 ? 1000 : 10, requests: 1, errors: 0, sessions: 0, outputTokens: 0, updatedAt: now,
+        });
+      }
+    });
+    const send = (id: string, occurredAt = now, receivedAt = now, costMicros = 500) => t.run(async ctx => {
+      await ctx.runMutation(internal.telemetry.commitBatch, {
+        keyHash, batchId: id, payloadHash: id, receivedAt,
+        events: [event({ eventKey: id, eventHash: id, occurredAt, costMicros })],
+      });
+      return (await ctx.meta.getTransactionMetrics()).documentsRead.used;
+    });
+    const stats = () => t.run(ctx => ctx.db.query("profileStats").unique());
+    const first = await send("first");
+    expect(first).toBeGreaterThanOrEqual(91);
+    expect(first).toBeLessThan(121); // A second read of the 30-day window would exceed this.
+    expect(await stats()).toMatchObject({ currentStreakDays: 91, peakDay: "2026-09-19", peakDayCostMicros: 1000 });
+    expect(await send("tie")).toBeLessThan(75);
+    expect(await stats()).toMatchObject({
+      currentStreakDays: 91, longestStreakDays: 91, activeDays: 91, totalTokens: 330, totalCostMicros: 2890,
+      peakDay: "2026-09-20", peakDayCostMicros: 1000,
+    });
+    const scores = await t.run(ctx => ctx.db.query("leaderboardEntries").collect());
+    expect(scores).toEqual(expect.arrayContaining([
+      expect.objectContaining({ period: "30d", metric: "tokens", score: 269 }),
+      expect.objectContaining({ period: "30d", metric: "spend", score: 2280 }),
+      expect.objectContaining({ period: "7d", metric: "tokens", score: 246 }),
+      expect.objectContaining({ period: "7d", metric: "spend", score: 2050 }),
+    ]));
+
+    expect(await send("history", now - 91 * dayMs, now, 2000)).toBeGreaterThanOrEqual(92);
+    expect(await send("another")).toBeLessThan(75);
+    expect(await stats()).toMatchObject({
+      currentStreakDays: 92, longestStreakDays: 92, activeDays: 92, peakDay: "2026-06-21", peakDayCostMicros: 2000,
+    });
+    expect(await send("tomorrow", now + dayMs, now + dayMs)).toBeGreaterThanOrEqual(93);
+    expect(await stats()).toMatchObject({ currentStreakDays: 93, activeDays: 93, snapshotSummaryDay: "2026-09-21" });
+  });
+
+  test("reconciles inactive and future dates and respects each writer's peak tie rules", async () => {
+    const now = Date.parse("2026-09-20T23:59:59Z");
+    const send = (id: string, occurredAt: number, costMicros: number, totalTokens: number) =>
+      t.mutation(internal.telemetry.commitBatch, {
+        keyHash, batchId: id, payloadHash: id, receivedAt: now,
+        events: [event({ eventKey: id, eventHash: id, occurredAt, costMicros, totalTokens, inputTokens: totalTokens, outputTokens: 0 })],
+      });
+    const stats = () => t.run(ctx => ctx.db.query("profileStats").unique());
+    await send("inactive", now, 0, 0);
+    expect((await stats())?.snapshotSummaryDay).toBeUndefined();
+    await send("activated", now, 50, 1);
+    expect(await stats()).toMatchObject({ currentStreakDays: 1, snapshotSummaryDay: "2026-09-20" });
+    await send("yesterday", now - 86_400_000, 50, 1);
+    expect(await stats()).toMatchObject({ currentStreakDays: 2, peakDay: "2026-09-20" });
+    const run = { keyHash, runId: "mixed", now };
+    await t.mutation(internal.snapshots.beginRun, {
+      ...run, mode: "incremental", sourceCount: 1, partitionCount: 0, inventoryComplete: true,
+      inventoryErrors: 0, inventoryTruncated: false,
+    });
+    await t.mutation(internal.snapshots.completeRun, run);
+    expect(await stats()).toMatchObject({ peakDay: "2026-09-19", activitySummarySource: "snapshot" });
+    await send("today", now, 0, 1);
+    expect(await stats()).toMatchObject({ peakDay: "2026-09-20", activitySummarySource: "telemetry" });
+    await send("skew", now + 2000, 50, 1);
+    expect((await stats())?.snapshotSummaryDay).toBeUndefined();
+    await send("today-again", now, 0, 1);
+    expect(await stats()).toMatchObject({ currentStreakDays: 3, peakDay: "2026-09-21" });
+    expect((await stats())?.snapshotSummaryDay).toBeUndefined();
+  });
+
   test("deduplicates events across different batches", async () => {
     const receivedAt = Date.now();
     await t.mutation(internal.telemetry.commitBatch, {

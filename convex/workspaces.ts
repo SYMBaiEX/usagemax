@@ -116,8 +116,10 @@ export const bootstrap = mutation({
 export const selectPersonal = mutation({
   args: { personal: v.boolean() },
   handler: async (ctx, args) => {
-    const { userId } = await upsertUser(ctx);
-    await ctx.db.patch(userId, { preferPersonalWorkspace: args.personal });
+    const { userId, preferPersonalWorkspace } = await upsertUser(ctx);
+    if (Boolean(preferPersonalWorkspace) !== args.personal) {
+      await ctx.db.patch(userId, { preferPersonalWorkspace: args.personal });
+    }
   },
 });
 
@@ -154,9 +156,33 @@ export const list = query({
   },
 });
 
+async function overviewTeams(
+  ctx: QueryCtx,
+  workspaceId: Id<"workspaces">,
+  userId: Id<"users">,
+  canManage: boolean,
+) {
+  if (canManage) {
+    return ctx.db.query("teams")
+      .withIndex("by_workspaceId", (q) => q.eq("workspaceId", workspaceId))
+      .take(501);
+  }
+  const memberships = await ctx.db.query("teamMembers")
+    .withIndex("by_workspaceId_and_userId_and_leftAt", (q) =>
+      q.eq("workspaceId", workspaceId).eq("userId", userId).eq("leftAt", undefined),
+    )
+    .take(100);
+  const teams = await Promise.all(memberships.map((member) => ctx.db.get(member.teamId)));
+  return teams.filter((team): team is NonNullable<typeof team> => team?.workspaceId === workspaceId);
+}
+
 export const overview = query({
-  args: {},
-  handler: async (ctx) => {
+  // Older clients and the delegated workspace API still receive the complete
+  // response. Most pages need only the shell and role capabilities.
+  args: {
+    section: v.optional(v.union(v.literal("shell"), v.literal("teams"), v.literal("billing"))),
+  },
+  handler: async (ctx, { section }) => {
     const access = await requireWorkspaceMembership(ctx);
     const { workspace, user, reference } = access;
     const canManage = hasWorkspacePermission(
@@ -164,27 +190,12 @@ export const overview = query({
       reference,
       "members:manage",
     );
-    const ownTeams = await ctx.db
-      .query("teamMembers")
-      .withIndex("by_workspaceId_and_userId_and_leftAt", (q) =>
-        q
-          .eq("workspaceId", workspace._id)
-          .eq("userId", user._id)
-          .eq("leftAt", undefined),
-      )
-      .take(100);
-    const teamRows = canManage
-      ? await ctx.db
-          .query("teams")
-          .withIndex("by_workspaceId", (q) =>
-            q.eq("workspaceId", workspace._id),
-          )
-          .take(501)
-      : (await Promise.all(ownTeams.map((m) => ctx.db.get(m.teamId)))).filter(
-          (x) => x !== null,
-        );
+    const teamRows = section === undefined || section === "teams"
+      ? await overviewTeams(ctx, workspace._id, user._id, canManage)
+      : [];
     const projects =
-      canManage || hasWorkspacePermission(access, reference, "finance:read")
+      section === undefined &&
+      (canManage || hasWorkspacePermission(access, reference, "finance:read"))
         ? await ctx.db
             .query("projects")
             .withIndex("by_workspaceId_and_key", (q) =>
@@ -192,7 +203,8 @@ export const overview = query({
             )
             .take(201)
         : [];
-    const billing = hasWorkspacePermission(access, reference, "billing:read")
+    const billing = (section === undefined || section === "billing") &&
+      hasWorkspacePermission(access, reference, "billing:read")
       ? (
           await ctx.db
             .query("workspaceBilling")
@@ -234,7 +246,7 @@ export const overview = query({
 });
 
 export const projects = query({
-  args: { paginationOpts: paginationOptsValidator },
+  args: { paginationOpts: paginationOptsValidator, keyPrefix: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const access = await requireWorkspaceMembership(ctx);
     if (
@@ -242,11 +254,14 @@ export const projects = query({
       !hasWorkspacePermission(access, access.reference, "finance:read")
     )
       throw new ConvexError("FORBIDDEN");
+    const prefix = args.keyPrefix?.trim().toLowerCase();
+    if (prefix && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(prefix)) throw new ConvexError("INVALID_PROJECT_KEY");
     return await ctx.db
       .query("projects")
-      .withIndex("by_workspaceId_and_key", (q) =>
-        q.eq("workspaceId", access.workspace._id),
-      )
+      .withIndex("by_workspaceId_and_key", (q) => {
+        const scoped = q.eq("workspaceId", access.workspace._id);
+        return prefix ? scoped.gte("key", prefix).lt("key", prefix + "\uffff") : scoped;
+      })
       .paginate(args.paginationOpts);
   },
 });
@@ -589,8 +604,15 @@ export const saveProject = mutation({
       archivedAt: args.archived ? Date.now() : undefined,
     };
     let id = args.projectId;
-    if (id) await ctx.db.patch(id, values);
-    else {
+    if (id) {
+      await ctx.db.patch(id, values);
+      if ((existing?.archivedAt !== undefined) !== args.archived) {
+        const projectId = id;
+        const check = await ctx.db.query("gatewayAlertChecks")
+          .withIndex("by_projectId", q => q.eq("projectId", projectId)).unique();
+        if (check) await ctx.db.patch(check._id, { idle: args.archived ? true : undefined });
+      }
+    } else {
       const limit = productPolicy(workspace.plan).projects;
       const rows = await ctx.db
         .query("projects")

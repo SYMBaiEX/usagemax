@@ -84,8 +84,8 @@ export function GatewayWorkspace(props: GatewayProps) {
 }
 
 function GatewayAccess(props: GatewayProps) {
-  const account = useQuery(api.account.current, {});
-  const overview = useQuery(api.workspaces.overview, account?.profile ? {} : "skip");
+  const account = useQuery(api.account.session, {});
+  const overview = useQuery(api.workspaces.overview, account?.profile ? { section: "shell" } : "skip");
 
   if (account === undefined || (account?.profile && overview === undefined)) {
     return <p role="status">Checking workspace access…</p>;

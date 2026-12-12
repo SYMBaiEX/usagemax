@@ -120,6 +120,7 @@ export const store = internalMutation({
       syncAmountMicros: undefined,
       syncSeen: undefined,
       syncExpected: undefined,
+      syncReportRestarts: undefined,
       nextSyncAt: Date.now(),
       consecutiveFailures: 0,
       syncLeaseId: undefined,
@@ -184,20 +185,25 @@ export const disconnect = mutation({
 });
 
 export const dispatch = internalMutation({
-  args: {},
-  handler: async (ctx) => {
+  args: { wavesRemaining: v.optional(v.number()) },
+  returns: v.null(),
+  handler: async (ctx, { wavesRemaining = 0 }) => {
+    const now = Date.now();
+    const due = await ctx.db.query("providerConnections")
+      .withIndex("by_state_and_nextSyncAt", (q) => q.eq("state", "connected").lte("nextSyncAt", now))
+      .take(11);
+    if (!due.length) return null;
     const active = await ctx.db.query("providerConnections")
-      .withIndex("by_state_and_syncLeaseUntil", q => q.eq("state", "connected").gt("syncLeaseUntil", Date.now())).take(20);
+      .withIndex("by_state_and_syncLeaseUntil", q => q.eq("state", "connected").gt("syncLeaseUntil", now)).take(20);
     const capacity = Math.min(10, 20 - active.length);
-    if (capacity === 0) return;
-    const rows = await ctx.db
-      .query("providerConnections")
-      .withIndex("by_state_and_nextSyncAt", (q) =>
-        q.eq("state", "connected").lte("nextSyncAt", Date.now()),
-      )
-      // Bounded dispatch waves; leases protect overlapping cron/continuations.
-      .take(capacity);
-    for (const row of rows) {
+    // One extra candidate tells us whether to keep draining. An empty
+    // queue never schedules a continuation, even when every lease is busy.
+    if (due.length > capacity && wavesRemaining > 0) {
+      await ctx.scheduler.runAfter(5_000, internal.connections.dispatch, {
+        wavesRemaining: wavesRemaining - 1,
+      });
+    }
+    for (const row of due.slice(0, capacity)) {
       const workspace = await ctx.db.get(row.workspaceId);
       if (
         !workspace ||
@@ -220,6 +226,7 @@ export const dispatch = internalMutation({
         leaseId,
       });
     }
+    return null;
   },
 });
 
@@ -259,6 +266,52 @@ export const finish = internalMutation({
       !productPolicy(workspace.plan).enterprise
     )
       return;
+    if (row.syncDay !== undefined && row.syncDay !== args.day) return;
+    if (args.page !== undefined && args.page !== (row.syncPage ?? 1)) return;
+    if (row.provider === "cursor") {
+      // The provider pages a changing report. Check the persisted checkpoint in
+      // the same transaction that accepts a page or publishes the final amount.
+      let changed = args.error === "CURSOR_REPORT_CHANGED";
+      if (!args.error) {
+        const { seen, expected, costMicros } = args;
+        if (args.page === undefined || args.hasMore === undefined ||
+          seen === undefined || !Number.isSafeInteger(seen) || seen < 0 ||
+          expected === undefined || !Number.isSafeInteger(expected) || expected < 0 ||
+          costMicros === undefined || !Number.isSafeInteger(costMicros) || costMicros < 0)
+          throw new ConvexError("INVALID_CURSOR_REPORT");
+        const progress = seen - (row.syncSeen ?? 0);
+        changed = (row.syncExpected !== undefined && expected !== row.syncExpected)
+          || progress < 0 || progress > 500 || costMicros < (row.syncAmountMicros ?? 0)
+          || (args.hasMore ? progress === 0 || seen >= expected : seen !== expected);
+      }
+      if (changed) {
+        // A successful first page clears HTTP failures but must not reset this
+        // per-day budget, otherwise a changing page two could loop forever.
+        const restarts = row.syncReportRestarts ?? 0;
+        const retry = restarts < 3;
+        // A busy team's current-day report may grow faster than we can page.
+        // Try the same day once it closes, with a fresh bounded retry budget.
+        const defer = !retry && args.day === new Date().toISOString().slice(0, 10);
+        const retryAt = defer
+          ? Date.parse(nextDay(args.day) + "T00:01:00Z")
+          : Date.now() + 60_000 * 2 ** Math.min(restarts, 3);
+        await ctx.db.patch(row._id, {
+          state: retry || defer ? "connected" : "error",
+          syncDay: args.day,
+          syncPage: undefined,
+          syncSeen: undefined,
+          syncExpected: undefined,
+          syncAmountMicros: undefined,
+          syncReportRestarts: defer ? undefined : retry ? restarts + 1 : restarts,
+          syncLeaseId: undefined,
+          syncLeaseUntil: undefined,
+          nextSyncAt: retryAt + Math.floor(Math.random() * (defer ? 300_000 : 5_000)),
+          lastError: defer ? "CURSOR_REPORT_WAITING_FOR_DAY_END"
+            : retry ? "CURSOR_REPORT_CHANGED_RETRYING" : "REPORT_CHANGED_DURING_IMPORT_RECONNECT",
+        });
+        return;
+      }
+    }
     if (args.error) {
       const attempts = (row.consecutiveFailures ?? 0) + 1;
       const retry = args.retryable === true && attempts <= 8 && (args.retryAfterMs ?? 0) <= 86_400_000;
@@ -273,11 +326,11 @@ export const finish = internalMutation({
       });
       return;
     }
-    if (args.page !== undefined && args.page !== (row.syncPage ?? 1)) return;
     if (args.hasMore) {
       await ctx.db.patch(row._id, {
         consecutiveFailures: 0,
         lastError: undefined,
+        syncDay: args.day,
         syncPage: (args.page ?? 1) + 1,
         syncAmountMicros: args.costMicros,
         syncSeen: args.seen,
@@ -316,6 +369,7 @@ export const finish = internalMutation({
       syncAmountMicros: undefined,
       syncSeen: undefined,
       syncExpected: undefined,
+      syncReportRestarts: undefined,
       nextSyncAt: Date.now() + (caughtUp ? 15 * 60_000 : 60_000),
       lastSuccessAt: Date.now(),
       lastError: undefined,

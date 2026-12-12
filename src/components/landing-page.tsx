@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { useQuery } from "convex/react";
+import { usePublicNetwork, usePublicRankings } from "./use-public-data";
 import type { FunctionReturnType } from "convex/server";
 
 import { api } from "../../convex/_generated/api";
@@ -19,7 +19,7 @@ import { MotionSurface } from "./motion-surface";
 import { WebMcpTools } from "./webmcp-tools";
 
 type Network = FunctionReturnType<typeof api.public.network>;
-type Ranking = FunctionReturnType<typeof api.public.leaderboard>;
+type Ranking = NonNullable<ReturnType<typeof usePublicRankings>>;
 type Period = "7d" | "30d" | "all";
 type Metric = "tokens" | "spend";
 
@@ -29,7 +29,7 @@ const sources = ["Claude Code", "Codex", "Gemini CLI", "OpenCode", "Copilot CLI"
 
 function NetworkRecord({ network, connected }: { network?: Network; connected: boolean }) {
   return (
-    <section className={`${styles.wrap} ${styles.network}`} aria-label="Live UsageMax network totals">
+    <section className={`${styles.wrap} ${styles.network}`} aria-label="UsageMax network totals">
       <div className={styles.networkLabel}><UsageMark size={24} /><div><strong>The UsageMax network</strong><span className={styles.status}><i data-ready={Boolean(network)} />{network ? "First-party data" : connected ? "Connecting to network" : "Network unavailable"}</span></div></div>
       <dl className={styles.networkStats}>
         <div><dt>Tokens counted</dt><dd>{network ? compactNumber(network.totalTokens, 2) : "—"}</dd></div>
@@ -77,7 +77,7 @@ function PublicLedger({ rows, period, metric, setPeriod, setMetric, connected }:
               {rows?.length ? rows.map((row, index) => (
                 <tr key={row.handle}>
                   <td className={styles.rank}>{String(index + 1).padStart(2, "0")}</td>
-                  <td><Link className={styles.person} href={`/${row.handle}`}>
+                  <td><Link className={styles.person} prefetch={false} href={`/${row.handle}`}>
                     <ProfileAvatar handle={row.handle} />
                     <span><strong>{row.displayName || row.handle}{row.verification === "verified" ? <span className={styles.verified} aria-label="Verified account">✓</span> : null}</strong><small>@{row.handle}</small></span>
                     <ArrowUpRight size={13} />
@@ -193,9 +193,9 @@ function LandingContent({ network, rows, period, metric, setPeriod, setMetric, c
 function ConnectedLanding() {
   const [period, setPeriod] = useState<Period>("all");
   const [metric, setMetric] = useState<Metric>("tokens");
-  const network = useQuery(api.public.network, {});
-  const rows = useQuery(api.public.leaderboard, { period, metric, limit: 5 });
-  return <LandingContent network={network} rows={rows} period={period} metric={metric} setPeriod={setPeriod} setMetric={setMetric} connected />;
+  const network = usePublicNetwork();
+  const rows = usePublicRankings(period, metric, 5);
+  return <LandingContent network={network ?? undefined} rows={rows ?? undefined} period={period} metric={metric} setPeriod={setPeriod} setMetric={setMetric} connected={network !== null && rows !== null} />;
 }
 
 function UnconnectedLanding() {

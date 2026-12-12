@@ -339,6 +339,7 @@ export const repairDuplicateCollector = internalMutation({
       ? leadingByCost
       : await ctx.db.query("modelTotals").withIndex("by_profileId_and_totalTokens", (q) => q.eq("profileId", duplicate.profileId)).order("desc").first();
     const nextStats = {
+      snapshotSummaryDay: undefined,
       totalTokens: subtract(stats.totalTokens, total.totalTokens, "stats.total"),
       totalCostMicros: subtract(stats.totalCostMicros, total.costMicros, "stats.cost"),
       inputTokens: subtract(stats.inputTokens, total.inputTokens, "stats.input"),

@@ -1,3 +1,4 @@
+import { boundedBody } from "@/lib/bounded-body";
 import { apiError, apiResponse } from "@/lib/api-response";
 import { SANDBOX_EVENT_FIELDS, validateSandboxEvent } from "@/lib/sandbox-validation";
 
@@ -7,8 +8,9 @@ const eventKeys = new Set<string>(SANDBOX_EVENT_FIELDS);
 
 export async function POST(request: Request) {
   if (!(request.headers.get("content-type")?.toLowerCase() ?? "").includes("application/json")) return apiError("content_type_must_be_application_json", 415);
-  const body = await request.arrayBuffer();
-  if (body.byteLength > MAX_BYTES) return apiError("payload_too_large", 413);
+  const body = await boundedBody(request, MAX_BYTES).catch(() => undefined);
+  if (body === null) return apiError("payload_too_large", 413);
+  if (!body) return apiError("invalid_sandbox_input", 400);
   let value: unknown;
   try { value = JSON.parse(new TextDecoder().decode(body)); } catch { return apiError("invalid_sandbox_input", 400); }
   if (!value || typeof value !== "object" || Array.isArray(value)) return apiError("invalid_sandbox_input", 400);

@@ -161,6 +161,40 @@ describe("free personal and enterprise controls", () => {
       b.mutation(api.finance.remove, { entryId: rows.page[0]._id }),
     ).rejects.toThrow("MANUAL_ENTRY_NOT_FOUND");
   });
+  test("ledger names and project key search include assignments beyond the first 200 projects", async () => {
+    const session = await owner("allocation");
+    const other = await owner("other");
+    const { workspace } = await session.query(api.workspaces.overview, { section: "shell" });
+    const remoteId = await other.mutation(api.workspaces.saveProject, {
+      name: "Private project", key: "zzz-hidden", costCenter: "", archived: false,
+    });
+    const selected = await t.run(async (ctx) => {
+      await ctx.db.patch(workspace.id, { plan: "enterprise" });
+      for (let index = 0; index < 201; index++) {
+        await ctx.db.insert("projects", {
+          workspaceId: workspace.id, name: "Project " + index, key: "batch-" + index, costCenter: "", createdAt: 1,
+        });
+      }
+      return ctx.db.insert("projects", {
+        workspaceId: workspace.id, name: "Research", key: "zzz-research", costCenter: "R&D", createdAt: 1,
+      });
+    });
+    const results = await session.query(api.workspaces.projects, { keyPrefix: "ZZZ-", paginationOpts: page });
+    expect(results.page.map((project) => project._id)).toEqual([selected]);
+    expect(results.isDone).toBe(true);
+    await expect(session.query(api.workspaces.projects, { keyPrefix: "a/b", paginationOpts: page })).rejects.toThrow("INVALID_PROJECT_KEY");
+
+    await session.mutation(api.finance.record, {
+      entries: [{ ...entry("allocated"), projectId: selected }, { ...entry("duplicate"), projectId: selected }],
+    });
+    const filters = { startDay: entry().day, endDay: entry().day, paginationOpts: page };
+    const rows = await session.query(api.finance.entries, filters);
+    expect(rows.page.map((row) => row.projectName)).toEqual(["Research", "Research"]);
+    // A broken historical reference must never expose another tenant's name.
+    await t.run((ctx) => ctx.db.patch(rows.page[0]._id, { projectId: remoteId }));
+    expect((await session.query(api.finance.entries, filters)).page[0].projectName).toBeNull();
+  });
+
   test("manual deletion reverses financial rollups", async () => {
     const session = await owner();
     await session.mutation(api.finance.record, { entries: [entry()] });
@@ -230,6 +264,16 @@ describe("free personal and enterprise controls", () => {
         })
       ).page,
     ).toEqual([]);
+    await session.mutation(api.personal.savePreferences, {
+      timezone: "America/Chicago", weekStartsOn: "monday", defaultRange: "all",
+      notificationBudgets: true, notificationCoverage: true,
+    });
+    await t.mutation(internal.budgets.evaluateAll, {});
+    expect((await session.query(api.personal.notifications, { paginationOpts: page })).page).toHaveLength(1);
+    const [budget] = await session.query(api.budgets.list, {});
+    await t.run(ctx => ctx.db.patch(budget._id, { evaluatedAt: 1 }));
+    await t.mutation(internal.budgets.evaluateAll, {});
+    expect((await session.query(api.budgets.list, {}))[0].evaluatedAt).toBe(1);
     await expect(
       session.mutation(api.personal.savePreferences, {
         timezone: "bad/timezone",

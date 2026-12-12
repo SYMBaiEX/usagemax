@@ -103,6 +103,20 @@ test("six leaderboard branches exclude crowding and hydrate legacy privacy witho
   expect(await t.query(api.public.networkPulse, {})).toEqual([]);
 });
 
+test("profile availability and signal recheck visibility without exposing personal data", async () => {
+  const { t, ids } = await fixture();
+  const args = { handle: "PUBLIC" };
+  expect(await t.query(api.public.profileVisible, args)).toBe(true);
+  const signal = await t.query(api.public.profileSignal, args);
+  expect(Object.keys(signal!).sort()).toEqual(["created", "published", "revision"]);
+  await t.run(ctx => ctx.db.patch(ids.profileId, { isPublic: false }));
+  expect(await t.query(api.public.profileSignal, args)).toBeNull();
+  expect(await t.query(api.public.profileVisible, args)).toBe(false);
+  await t.run(ctx => ctx.db.patch(ids.profileId, { isPublic: true, verification: "imported" }));
+  expect(await t.query(api.public.profileSignal, args)).toBeNull();
+  expect(await t.query(api.public.profileVisible, args)).toBe(false);
+});
+
 test("live opt-out preserves default and independently enforces visibility", async () => {
   const { t, ids } = await fixture();
   await t.run(ctx => ctx.db.insert("agentLiveStats", { ...ids, externalId: "agent", name: "Agent", model: "model", state: "working", tokensPerSecond: 1, totalTokens: 1, toolCalls: 0, errorCount: 0, sessionStartedAt: 1, updatedAt: 1, expiresAt: 9999999999999 }));

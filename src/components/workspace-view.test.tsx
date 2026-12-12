@@ -92,6 +92,33 @@ vi.mock("./workspace.module.css", () => ({
 vi.mock("@workos-inc/authkit-nextjs/components", () => ({
   useAuth: () => ({ switchToOrganization: vi.fn() }),
 }));
+function readDashboardFixture() {
+  if (fixture.dashboardState === "loading") return undefined;
+  if (fixture.dashboardState === "error") return new Error("Dashboard fixture unavailable");
+  const empty = fixture.dashboardState !== "ready";
+  const current = {
+    startDay: "2026-09-01", endDay: "2026-09-30", totalTokens: empty ? 0 : 248_200_000,
+    costMicros: empty ? null : 48_250_000, requests: empty ? 0 : 576, activeDays: empty ? 0 : 2,
+    recordedDays: empty ? 0 : 2, costTrackedDays: empty ? 0 : 1, recordedRows: empty ? 0 : 3,
+    costTrackedRows: empty ? 0 : 2, uncertainCostRows: 0, truncated: false,
+  };
+  return {
+    current,
+    previous: { ...current, startDay: "2026-08-02", endDay: "2026-08-31", totalTokens: 200_000_000 },
+    trend: empty ? [] : [
+      { day: "2026-09-29", totalTokens: 200_000_000, costMicros: 48_250_000, requests: 576 },
+      { day: "2026-09-30", totalTokens: 48_200_000, costMicros: null, requests: 0 },
+    ],
+    models: empty ? [] : [
+      { model: "gpt-5.6-sol", provider: "openai", totalTokens: 200_000_000, costMicros: 48_250_000, requests: 576 },
+      { model: "swe-2.1", provider: "cognition", totalTokens: 48_200_000, costMicros: null, requests: 0 },
+    ],
+    sources: empty ? [] : [{ source: "devin", totalTokens: 48_200_000, costMicros: null, requests: 0 }],
+    modelCount: empty ? 0 : 2, sourceCount: empty ? 0 : 1, breakdownTruncated: false,
+    collection: { deviceCount: 3, firstDay: fixture.dashboardState === "no-history" ? null : "2024-02-11", lastDay: "2026-09-30" },
+  };
+}
+
 function readFixtureQuery(reference: Parameters<typeof getFunctionName>[0]) {
   switch (getFunctionName(reference)) {
     case "workspaces:overview":
@@ -120,32 +147,37 @@ function readFixtureQuery(reference: Parameters<typeof getFunctionName>[0]) {
         notificationBudgets: true,
         notificationCoverage: true,
       };
-    case "personal:dashboard": {
-      if (fixture.dashboardState === "loading") return undefined;
-      if (fixture.dashboardState === "error") return new Error("Dashboard fixture unavailable");
+    case "personal:dashboardHistory":
+    case "personal:dashboardLatest": {
+      const result = readDashboardFixture();
+      if (!result || result instanceof Error) return result;
+      const history = getFunctionName(reference) === "personal:dashboardHistory";
       const empty = fixture.dashboardState !== "ready";
-      const current = {
-        startDay: "2026-09-01", endDay: "2026-09-30", totalTokens: empty ? 0 : 248_200_000,
-        costMicros: empty ? null : 48_250_000, requests: empty ? 0 : 576, activeDays: empty ? 0 : 2,
-        recordedDays: empty ? 0 : 2, costTrackedDays: empty ? 0 : 1, recordedRows: empty ? 0 : 3,
-        costTrackedRows: empty ? 0 : 2, uncertainCostRows: 0, truncated: false,
-      };
       return {
-        current,
-        previous: { ...current, startDay: "2026-08-02", endDay: "2026-08-31", totalTokens: 200_000_000 },
-        trend: empty ? [] : [
-          { day: "2026-09-29", totalTokens: 200_000_000, costMicros: 48_250_000, requests: 576 },
-          { day: "2026-09-30", totalTokens: 48_200_000, costMicros: null, requests: 0 },
-        ],
-        models: empty ? [] : [
-          { model: "gpt-5.6-sol", provider: "openai", totalTokens: 200_000_000, costMicros: 48_250_000, requests: 576 },
-          { model: "swe-2.1", provider: "cognition", totalTokens: 48_200_000, costMicros: null, requests: 0 },
-        ],
-        sources: empty ? [] : [{ source: "devin", totalTokens: 48_200_000, costMicros: null, requests: 0 }],
-        modelCount: empty ? 0 : 2, sourceCount: empty ? 0 : 1, breakdownTruncated: false,
-        collection: { deviceCount: 3, firstDay: fixture.dashboardState === "no-history" ? null : "2024-02-11", lastDay: "2026-09-30" },
+        ...result,
+        workspaceId: fixture.overview.workspace.id,
+        detailCount: empty ? 0 : history ? 2 : 1,
+        current: {
+          ...result.current,
+          startDay: history ? "2026-09-01" : "2026-09-30",
+          endDay: history ? "2026-09-29" : "2026-09-30",
+          totalTokens: empty ? 0 : history ? 200_000_000 : 48_200_000,
+          costMicros: history ? result.current.costMicros : null,
+          requests: history ? result.current.requests : 0,
+          activeDays: empty ? 0 : 1, recordedDays: empty ? 0 : 1,
+          costTrackedDays: history ? result.current.costTrackedDays : 0,
+          recordedRows: empty ? 0 : history ? 2 : 1,
+          costTrackedRows: history ? result.current.costTrackedRows : 0,
+        },
+        trend: history ? result.trend.slice(0, 1) : result.trend.slice(1),
+        models: history ? result.models.slice(0, 1) : result.models.slice(1),
+        modelCount: empty ? 0 : 1,
+        sources: history ? [] : result.sources,
+        sourceCount: empty || history ? 0 : 1,
       };
     }
+    case "personal:dashboard":
+      return readDashboardFixture();
     case "personal:summary":
       return {
         stats: {
@@ -287,7 +319,8 @@ vi.mock("convex/react", () => ({
                   currency: "USD",
                   kind: "usage",
                   source: "provider",
-                  projectId: "project_1",
+                  projectId: "project_201",
+                  projectName: "Assigned outside first page",
                 },
               ]
             : [];
@@ -416,6 +449,20 @@ describe("workspace product surfaces", () => {
       fixture.failedRenewal = false;
       fixture.enterprise = enterprise;
     }
+  });
+
+  test("ledger keeps existing assignments visible without rendering project pickers on every row", () => {
+    const page = renderToStaticMarkup(<Workspace tab="Ledger" />);
+    expect(page).toContain("Assigned outside first page");
+    expect(page).toContain('aria-label="Change project for anthropic on 2026-09-14, Assigned outside first page"');
+    expect(page).not.toContain('aria-label="Project key prefix"');
+    const overview = {
+      ...fixture.overview,
+      capabilities: { ...fixture.overview.capabilities, "finance:manage": false },
+    } as unknown as Parameters<typeof Ledger>[0]["overview"];
+    const readOnly = renderToStaticMarkup(<Ledger overview={overview} />);
+    expect(readOnly).toContain("Assigned outside first page");
+    expect(readOnly).not.toContain("Change project");
   });
 
   test("team management opens the active team and explains empty membership states", () => {

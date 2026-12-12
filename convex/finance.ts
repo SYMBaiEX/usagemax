@@ -222,7 +222,7 @@ export const entries = query({
   handler: async (ctx, args) => {
     const { workspace } = await requireWorkspaceAccess(ctx, "finance:read");
     if (args.startDay > args.endDay) throw new ConvexError("INVALID_RANGE");
-    return await ctx.db
+    const entries = await ctx.db
       .query("financialEntries")
       .withIndex("by_workspaceId_and_day", (q) =>
         q
@@ -232,6 +232,20 @@ export const entries = query({
       )
       .order("desc")
       .paginate(args.paginationOpts);
+    // Resolve only the distinct allocations on this page. A selected project
+    // can be well beyond the first page of options in a large workspace.
+    const ids = new Set(entries.page.flatMap((entry) => entry.projectId ? [entry.projectId] : []));
+    const projects = await Promise.all([...ids].map((id) => ctx.db.get(id)));
+    const names = new Map<Id<"projects">, string>();
+    for (const project of projects) {
+      if (project?.workspaceId === workspace._id) names.set(project._id, project.name);
+    }
+    return {
+      ...entries,
+      page: entries.page.map((entry) => ({
+        ...entry, projectName: entry.projectId ? names.get(entry.projectId) ?? null : null,
+      })),
+    };
   },
 });
 

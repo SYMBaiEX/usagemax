@@ -6,6 +6,16 @@ import { internal } from "./_generated/api";
 const modules = import.meta.glob("./**/*.ts");
 
 describe("workspace telemetry retention", () => {
+  test("an aggregate-only workspace schedules no empty cleanup", async () => {
+    const t = convexTest(schema, modules);
+    await t.run(ctx => ctx.db.insert("workspaces", {
+      slug: "quiet", name: "Quiet", plan: "free", isPublic: false,
+      retentionDays: 30, createdAt: Date.now(),
+    }));
+    await t.mutation(internal.retention.sweep, {});
+    expect(await t.run(ctx => ctx.db.system.query("_scheduled_functions").first())).toBeNull();
+  });
+
   test("continues expiry for disabled organizations in bounded batches", async () => {
     vi.useFakeTimers();
     try {

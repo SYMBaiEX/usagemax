@@ -83,6 +83,109 @@ describe("private gateway receipts", () => {
     });
   }
 
+  test("the alert queue skips idle projects, coalesces batches and wakes on a revision", async () => {
+    const one = await tenant("queue");
+    await tenant("no-receipts");
+    const schedule = async () => {
+      await t.mutation(internal.gatewayOperations.scheduleAlerts, { cursor: null });
+      const queued = await t.run(ctx => ctx.db.system.query("_scheduled_functions").collect());
+      const count = queued.filter(job => job.name.includes("gatewayOperations:evaluateAlerts") && job.state.kind === "pending").length;
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      return count;
+    };
+    expect(await schedule()).toBe(0);
+    await write(one.ingest.token, [receipt]);
+    await write(one.ingest.token, [{ ...receipt, requestId: "second" }]);
+    const before = await one.session.query(api.gatewayOperations.workspaceReport, { projectId: one.projectId, from: day, through: day });
+    expect(before.alerts.evaluatedAt).toBeNull();
+    expect(await schedule()).toBe(1);
+    vi.setSystemTime(now + 3_600_001);
+    expect(await schedule()).toBe(1);
+    expect(await schedule()).toBe(0);
+    await write(one.ingest.token, [receipt]); // replay
+    expect(await schedule()).toBe(0);
+    await write(one.ingest.token, [{ ...receipt, revision: 2 }]);
+    expect(await schedule()).toBe(1);
+  });
+
+  test("backfills legacy pending bills and open alerts across pages without queuing unused projects", async () => {
+    const pending = await tenant("legacy-pending");
+    const upload = await write(pending.ingest.token, [{
+      ...receipt, status: "error", customerChargeNanos: null, traceId: "a".repeat(32),
+      trace: {
+        billingStatus: "pending",
+        spans: [{ spanId: "1".repeat(16), kind: "request", startedAt: now - 2000, endedAt: now, status: "error" }],
+      },
+    }]);
+    expect(upload.status).toBe(200);
+    await t.run(async ctx => {
+      const check = await ctx.db.query("gatewayAlertChecks").unique();
+      await ctx.db.delete(check!._id);
+      for (let i = 0; i < 25; i++) {
+        await ctx.db.insert("projects", {
+          workspaceId: pending.workspaceId, key: "unused-" + i, name: "Unused", costCenter: "", createdAt: now,
+        });
+      }
+    });
+    const open = await tenant("legacy-open");
+    await t.run(ctx => ctx.db.insert("gatewayAlertEvents", {
+      projectId: open.projectId, workspaceId: open.workspaceId, active: true, openedAt: now, updatedAt: now,
+      key: "provider_errors|fixture", rule: "provider_errors", provider: "fixture", samples: 10, observed: 50,
+    }));
+    vi.setSystemTime(now + 3_700_000);
+    const first = await t.mutation(internal.gatewayOperations.backfillAlertChecks, { cursor: null });
+    expect(first).toMatchObject({ projectsScanned: 25, checksCreated: 1, isDone: false });
+    const second = await t.mutation(internal.gatewayOperations.backfillAlertChecks, { cursor: first.continueCursor });
+    expect(second).toMatchObject({ checksCreated: 1, isDone: true });
+    await t.mutation(internal.gatewayOperations.scheduleAlerts, { cursor: null });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const events = await t.run(ctx => ctx.db.query("gatewayAlertEvents").collect());
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ projectId: pending.projectId, rule: "billing_pending", active: true }),
+      expect.objectContaining({ projectId: open.projectId, rule: "provider_errors", active: false }),
+    ]));
+    const before = await t.run(ctx => ctx.db.query("gatewayAlertChecks").collect());
+    expect(before).toHaveLength(2);
+    expect(before.find(check => check.projectId === open.projectId)?.idle).toBe(true);
+    for (const cursor of [null, first.continueCursor]) {
+      expect(await t.mutation(internal.gatewayOperations.backfillAlertChecks, { cursor }))
+        .toMatchObject({ checksCreated: 0, checksIdled: 0 });
+    }
+    expect(await t.run(ctx => ctx.db.query("gatewayAlertChecks").collect())).toEqual(before);
+  });
+
+  test("legacy archived projects go idle and wake on restore, while temporary suspensions stay queued", async () => {
+    const owner = await tenant("legacy-archive");
+    const { projectId, workspaceId } = owner;
+    const check = () => t.run(ctx => ctx.db.query("gatewayAlertChecks").unique());
+    await write(owner.ingest.token, [receipt]);
+    await t.run(ctx => ctx.db.patch(workspaceId, { accessDisabledAt: now }));
+    await t.mutation(internal.gatewayOperations.evaluateAlerts, { projectId, workspaceId });
+    expect((await check())?.idle).toBeUndefined();
+    await t.run(async ctx => {
+      await ctx.db.patch(workspaceId, { accessDisabledAt: undefined });
+      await ctx.db.patch(projectId, { archivedAt: now });
+    });
+    await t.mutation(internal.gatewayOperations.evaluateAlerts, { projectId, workspaceId });
+    expect((await check())?.idle).toBe(true);
+    const original = (await check())!;
+    await t.run(ctx => ctx.db.patch(original._id, { idle: undefined, evaluatedAt: now }));
+    expect(await t.mutation(internal.gatewayOperations.backfillAlertChecks, { cursor: null }))
+      .toMatchObject({ checksCreated: 0, checksIdled: 1 });
+    expect(await check()).toMatchObject({ idle: true, evaluatedAt: now });
+    await t.run(ctx => ctx.db.delete(original._id));
+    expect(await t.mutation(internal.gatewayOperations.backfillAlertChecks, { cursor: null }))
+      .toMatchObject({ checksCreated: 1, checksIdled: 0 });
+    expect(await check()).toMatchObject({ idle: true, evaluatedAt: 0 });
+    await owner.session.mutation(api.workspaces.saveProject, {
+      projectId, key: "gateway", name: "Gateway fixture", costCenter: "", archived: false,
+    });
+    expect((await check())?.idle).toBeUndefined();
+    await t.mutation(internal.gatewayOperations.scheduleAlerts, { cursor: null });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect((await check())?.evaluatedAt).toBe(now);
+  });
+
   test("validates each receipt in order without storing receipts or recording a successful upload", async () => {
     const owner = await tenant("validation");
     const mixed = await validate(owner.ingest.token, JSON.stringify({

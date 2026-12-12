@@ -66,7 +66,7 @@ vi.mock("convex/react", () => ({
     if (args === "skip") return undefined;
     fixture.calls.push({ name, args });
     switch (name) {
-      case "account:current": return { profile: {} };
+      case "account:session": return { profile: {} };
       case "workspaces:overview": return { capabilities: fixture.capabilities, policy: { enterprise: false }, workspace: { id: "workspace1", name: "Platform" } };
       case "gatewayCredentials:project": return fixture.linkedProject;
       case "gatewayReceipts:list": return { receipts: [fixture.receipt], truncated: true };
@@ -111,7 +111,7 @@ describe("private gateway workspace", () => {
     fixture.capabilities["finance:read"] = false;
     const view = render();
     expect(view).toContain("Gateway access required");
-    expect(fixture.calls.map(({ name }) => name)).toEqual(["account:current", "workspaces:overview"]);
+    expect(fixture.calls.map(({ name }) => name)).toEqual(["account:session", "workspaces:overview"]);
   });
 
   test("resolves a linked request within its project and distinguishes zero from unreported usage", () => {

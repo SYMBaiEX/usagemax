@@ -89,6 +89,8 @@ export const create = internalMutation({
       .take(ACTIVE_KEYS_PER_PROJECT);
     if (active.length >= ACTIVE_KEYS_PER_PROJECT) throw new ConvexError("GATEWAY_CREDENTIAL_LIMIT_REACHED");
     const id = await ctx.db.insert("gatewayCredentials", { workspaceId: workspace._id, projectId, name, scope, keyHash, keyPrefix, createdAt: Date.now() });
+    const check = await ctx.db.query("gatewayAlertChecks").withIndex("by_projectId", q => q.eq("projectId", projectId)).unique();
+    if (check?.idle) await ctx.db.patch(check._id, { idle: undefined });
     await audit(ctx, workspace._id, access.user._id, "gateway.credential_issued", "gatewayCredential", id, "Issued a project gateway credential");
     return id;
   },

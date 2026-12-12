@@ -18,7 +18,7 @@ afterEach(() => {
 
 it("forwards a CLI signal without passing the request IP to Convex", async () => {
   vi.stubEnv("NEXT_PUBLIC_CONVEX_SITE_URL", "https://analytics.convex.site");
-  const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(null, { status: 204 }));
+  const fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>().mockResolvedValue(new Response(null, { status: 204 }));
   vi.stubGlobal("fetch", fetchMock);
   const { POST } = await import("./route");
 

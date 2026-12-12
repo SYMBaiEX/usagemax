@@ -1,5 +1,8 @@
 import type { components } from "./schema";
 
+const MAX_RECEIPTS = 50;
+const MAX_BODY_BYTES = 65_536;
+
 export type GatewayReceipt = components["schemas"]["GatewayReceipt"];
 export type GatewayOperations = components["schemas"]["GatewayOperations"];
 export type GatewayReport = components["schemas"]["GatewayReport"];
@@ -32,10 +35,14 @@ export function createGatewayClient({
   }
 
   async function request<Response>(path: string, body?: unknown): Promise<Response> {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    if (payload && (payload.length > MAX_BODY_BYTES || new TextEncoder().encode(payload).byteLength > MAX_BODY_BYTES)) {
+      throw new RangeError("Gateway request exceeds the 64 KiB limit.");
+    }
     const response = await fetchImpl(new URL(path, base), {
       method: body === undefined ? "GET" : "POST",
       headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: payload,
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(10_000),
@@ -44,12 +51,19 @@ export function createGatewayClient({
     return await response.json() as Response;
   }
 
+  async function receiptBatch<Response>(path: string, receipts: readonly unknown[]) {
+    if (!Array.isArray(receipts) || receipts.length < 1 || receipts.length > MAX_RECEIPTS) {
+      throw new RangeError("A gateway batch must contain 1 to 50 receipts.");
+    }
+    return request<Response>(path, { receipts });
+  }
+
   return {
-    write(receipts: GatewayReceipt[]) {
-      return request<GatewayWriteResult>("/api/v1/gateway/receipts", { receipts });
+    write(receipts: readonly GatewayReceipt[]) {
+      return receiptBatch<GatewayWriteResult>("/api/v1/gateway/receipts", receipts);
     },
     validateReceipts(receipts: readonly unknown[]) {
-      return request<GatewayReceiptValidation>("/api/v1/gateway/receipt-validation", { receipts });
+      return receiptBatch<GatewayReceiptValidation>("/api/v1/gateway/receipt-validation", receipts);
     },
     report({ from, through, limit }: { from: string; through: string; limit?: number }) {
       const params = new URLSearchParams({ from, through });

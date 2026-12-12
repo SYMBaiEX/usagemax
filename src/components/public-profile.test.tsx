@@ -15,7 +15,12 @@ vi.mock("convex/react", () => ({
     const name = getFunctionName(ref);
     state.calls.push({ name, args });
     if (name === "public:live") return state.live;
-    if (name === "public:leaderboard") return state.rankings;
+  },
+}));
+vi.mock("./use-public-data", () => ({
+  usePublicRankings: () => state.rankings,
+  useProfileHistory: (handle: string) => {
+    state.calls.push({ name: "history", args: { handle } });
     return { profile: { handle: "public", displayName: "Public", bio: "" }, stats: null, models: state.models, daily: [], dailyModels: [], breakdowns: { sources: [], devices: [] }, coverage: { daily: "truncated", dailyModels: "truncated", sources: "truncated", devices: "complete" } };
   },
 }));
@@ -25,9 +30,9 @@ vi.mock("./profile-avatar", () => ({ ProfileAvatar: () => null }));
 const { LeaderboardView, ProfileView } = await import("./usagemax");
 
 beforeEach(() => { state.calls = []; state.live = undefined; state.models = []; state.rankings = []; });
-test("history opts out of live reads and overflow is distinct from empty detail", () => {
+test("history uses normalized public handles and overflow is distinct from empty detail", () => {
   const html = renderToStaticMarkup(<ProfileView handle="@PUBLIC" />);
-  expect(state.calls).toContainEqual({ name: "public:profileSnapshot", args: { handle: "public", days: 365, includeLive: false } });
+  expect(state.calls).toContainEqual({ name: "history", args: { handle: "public" } });
   expect(state.calls.filter(call => call.name === "public:live")).toHaveLength(2);
   expect(html).toContain("Daily history unavailable for this volume");
   expect(html).toContain("Sources unavailable for this volume");

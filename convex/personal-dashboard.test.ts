@@ -3,6 +3,7 @@ import { expect, test } from "vitest";
 import { api } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import schema from "./schema";
+import { combineDashboard } from "../src/lib/dashboard-period";
 
 const modules = import.meta.glob("./**/*.ts");
 const args = { days: 7, endDay: "2026-11-29" } as const;
@@ -44,11 +45,19 @@ function dailyUsage(keys: Pick<DailyUsage, "profileId" | "workspaceId">, overrid
 test("workspace dashboard restricts access and rejects invalid days", async () => {
   const { t, profile } = fixture();
   await expect(t.query(api.personal.dashboard, args)).rejects.toThrow("AUTH_REQUIRED");
+  await expect(t.query(api.personal.dashboardHistory, args)).rejects.toThrow("AUTH_REQUIRED");
+  await expect(t.query(api.personal.dashboardLatest, { endDay: args.endDay })).rejects.toThrow("AUTH_REQUIRED");
   const { session, keys } = await profile("dashboard-empty");
   const other = await profile("dashboard-other");
   await t.run((ctx) => ctx.db.insert("dailyUsage", dailyUsage(other.keys, { model: "another-profile" })));
   await expect(session.query(api.personal.dashboard, { ...args, endDay: "2026-02-30" })).rejects.toThrow("INVALID_RANGE");
+  await expect(session.query(api.personal.dashboardHistory, { ...args, endDay: "2026-02-30" })).rejects.toThrow("INVALID_RANGE");
+  await expect(session.query(api.personal.dashboardLatest, { endDay: "bad" })).rejects.toThrow("INVALID_RANGE");
   const result = await session.query(api.personal.dashboard, args);
+  const history = await session.query(api.personal.dashboardHistory, args);
+  const latest = await session.query(api.personal.dashboardLatest, { endDay: args.endDay });
+  expect(combineDashboard(history, latest)).toEqual(result);
+  expect(combineDashboard(history, { ...latest, workspaceId: other.keys.workspaceId })).toBeNull();
   expect(result.current).toMatchObject({ totalTokens: 0, costMicros: null, recordedDays: 0, recordedRows: 0, costTrackedRows: 0, truncated: false });
   expect(result.previous.recordedDays).toBe(0);
   expect(result.collection).toEqual({ deviceCount: 0, firstDay: null, lastDay: null });
@@ -70,6 +79,8 @@ test("organization dashboard follows the selected workspace and requires finance
   const companyMember = t.withIdentity(identity("dashboard-member", organization, "member"));
   await companyMember.mutation(api.workspaces.bootstrap, {});
   await expect(companyMember.query(api.personal.dashboard, args)).rejects.toThrow("FORBIDDEN");
+  await expect(companyMember.query(api.personal.dashboardHistory, args)).rejects.toThrow("FORBIDDEN");
+  await expect(companyMember.query(api.personal.dashboardLatest, { endDay: args.endDay })).rejects.toThrow("FORBIDDEN");
   expect((await member.session.query(api.personal.dashboard, args)).current.totalTokens).toBe(5);
   expect((await company.session.query(api.personal.dashboard, args)).current.totalTokens).toBe(18);
 });
@@ -98,6 +109,9 @@ test("dashboard separates comparison windows and counts known, unknown, and unce
     await ctx.db.insert("dailyUsage", dailyUsage(keys, { day: "2026-11-30", totalTokens: 9_000 }));
   });
   const result = await session.query(api.personal.dashboard, args);
+  const history = await session.query(api.personal.dashboardHistory, args);
+  const latest = await session.query(api.personal.dashboardLatest, { endDay: args.endDay });
+  expect(combineDashboard(history, latest)).toEqual(result);
   expect(result.current).toEqual({
     startDay: "2026-11-23", endDay: "2026-11-29", totalTokens: 142, costMicros: 14, requests: 1,
     recordedDays: 2, activeDays: 2, costTrackedDays: 2, recordedRows: 4, costTrackedRows: 3, uncertainCostRows: 1, truncated: false,
@@ -132,6 +146,10 @@ test("dashboard does not promote a capped legacy breakdown into exact totals or 
     await ctx.db.insert("dailyUsage", dailyUsage(keys, { day: "2026-11-21", totalTokens: 31 }));
   });
   const result = await session.query(api.personal.dashboard, args);
+  const history = await session.query(api.personal.dashboardHistory, args);
+  const latest = await session.query(api.personal.dashboardLatest, { endDay: args.endDay });
+  expect(history.models).toHaveLength(128);
+  expect(combineDashboard(history, latest)).toBeNull();
   expect(result).toMatchObject({ modelCount: 3_000, sourceCount: 1, breakdownTruncated: true });
   expect(result.models).toHaveLength(8);
   expect(result.current).toMatchObject({ totalTokens: 3_041, recordedRows: null, costTrackedRows: null, truncated: true });
@@ -151,6 +169,40 @@ test("dashboard marks rankings partial when older totals outlive their breakdown
     });
   });
   const result = await session.query(api.personal.dashboard, args);
+  const history = await session.query(api.personal.dashboardHistory, args);
+  const latest = await session.query(api.personal.dashboardLatest, { endDay: args.endDay });
+  expect(combineDashboard(history, latest)).toEqual(result);
   expect(result.current).toMatchObject({ totalTokens: 3_100, recordedRows: null, truncated: false });
   expect(result).toMatchObject({ modelCount: 1, breakdownTruncated: true });
+});
+
+test.each([7, 30, 90] as const)("the %i-day live slice can refresh without reading closed days", async (days) => {
+  const { t, profile } = fixture();
+  const { session, keys } = await profile("dashboard-live");
+  const window = { days, endDay: args.endDay };
+  await t.run(async (ctx) => {
+    for (const day of ["2026-11-28", args.endDay]) {
+      for (let i = 0; i < 8; i++) {
+        await ctx.db.insert("dailyUsage", dailyUsage(keys, { day, model: day + "-" + i, totalTokens: 100 + i }));
+      }
+      // The ninth-place model in each slice becomes the combined leader.
+      await ctx.db.insert("dailyUsage", dailyUsage(keys, { day, model: "combined", totalTokens: 90, costBasis: "reported" }));
+    }
+  });
+  const history = await session.query(api.personal.dashboardHistory, window);
+  const latest = await session.query(api.personal.dashboardLatest, { endDay: args.endDay });
+  const combined = combineDashboard(history, latest);
+  expect(combined).toEqual(await session.query(api.personal.dashboard, window));
+  expect(combined?.models[0]).toMatchObject({ model: "combined", totalTokens: 180, costMicros: 0 });
+  expect(combined?.trend).toHaveLength(days);
+  expect(combineDashboard({ ...history, detailCount: 3_000 - latest.detailCount }, latest)).toEqual(combined);
+  expect(combineDashboard({ ...history, detailCount: 3_001 - latest.detailCount }, latest)).toBeNull();
+
+  await t.run((ctx) => ctx.db.insert("dailyUsage", dailyUsage(keys, {
+    source: "devin", provider: "cognition", model: "swe-2.1", totalTokens: 400, costMicros: 375, costBasis: "estimated",
+  })));
+  const live = await session.query(api.personal.dashboardLatest, { endDay: args.endDay });
+  expect(await session.query(api.personal.dashboardHistory, window)).toEqual(history);
+  expect(combineDashboard(history, live)).toEqual(await session.query(api.personal.dashboard, window));
+  expect(live.current).toMatchObject({ costMicros: 375, recordedRows: 10 });
 });

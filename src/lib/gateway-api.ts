@@ -1,3 +1,4 @@
+import { boundedBody } from "./bounded-body";
 import { apiError } from "./api-response";
 
 const MAX_RECEIPT_BATCH_BYTES = 64 * 1024;
@@ -25,19 +26,14 @@ export async function forwardGatewayRequest(request: Request, path: string) {
   let body: ArrayBuffer | undefined;
   if (request.method === "POST") {
     const contentType = request.headers.get("content-type");
-    const contentLength = Number(request.headers.get("content-length") ?? 0);
     if (contentType?.split(";")[0].trim().toLowerCase() !== "application/json") {
       return gatewayError("content_type_must_be_application_json", 415, "The batch must be JSON.", "Send Content-Type: application/json.");
     }
-    if (!Number.isFinite(contentLength) || contentLength < 0 || contentLength > MAX_RECEIPT_BATCH_BYTES) {
-      return gatewayError("payload_too_large", 413, "The batch exceeds 64 KiB.", "Split the batch and retry.");
-    }
     headers.set("content-type", contentType);
-    body = await request.arrayBuffer().catch(() => undefined);
-    if (!body) return gatewayError("invalid_request", 400, "The batch could not be read.", "Send a JSON body.");
-    if (body.byteLength > MAX_RECEIPT_BATCH_BYTES) {
-      return gatewayError("payload_too_large", 413, "The batch exceeds 64 KiB.", "Split the batch and retry.");
-    }
+    const batch = await boundedBody(request, MAX_RECEIPT_BATCH_BYTES).catch(() => undefined);
+    if (batch === null) return gatewayError("payload_too_large", 413, "The batch exceeds 64 KiB.", "Split the batch and retry.");
+    if (!batch) return gatewayError("invalid_request", 400, "The batch could not be read.", "Send a JSON body.");
+    body = batch;
   }
   try {
     const separator = path.indexOf("?");

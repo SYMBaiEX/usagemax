@@ -7,7 +7,9 @@ crons.cron("trim expired telemetry", "17 3 * * *", internal.telemetry.deleteExpi
 crons.cron("trim expired CLI analytics", "11 0 * * *", internal.productAnalytics.purgeExpired, {});
 crons.cron("resume due account deletions", "47 3 * * *", internal.account.processDueDeletionRequests, {});
 crons.interval("evaluate monthly budgets", { minutes: 30 }, internal.budgets.evaluateAll, { cursor: null });
-crons.interval("shared provider import queue", { seconds: 5 }, internal.connections.dispatch, {});
+// Only the minute poll can start a short burst. Saving a connection also
+// triggers a single immediate dispatch without spawning another polling loop.
+crons.interval("shared provider import queue", { minutes: 1 }, internal.connections.dispatch, { wavesRemaining: 11 });
 crons.interval("workspace telemetry retention", { hours: 24 }, internal.retention.sweep, {});
 crons.interval("quiet coverage notifications", { hours: 24 }, internal.coverageAlerts.check, {});
 
