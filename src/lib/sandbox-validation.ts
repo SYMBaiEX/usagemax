@@ -4,7 +4,7 @@ const MAX_FUTURE_SKEW_MS = 5 * 60_000;
 export const SANDBOX_EVENT_FIELDS = [
   "eventKey", "logicalRequestId", "sessionId", "agentId", "agentExternalId", "parentAgentId", "parentAgentExternalId", "agentName",
   "eventType", "source", "provider", "requestedModel", "model", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
-  "reasoningTokens", "totalTokens", "costMicros", "costBasis", "pricingSource", "pricingVersion", "serviceTier", "region", "currency",
+  "reasoningTokens", "totalTokens", "costMicros", "costBasis", "pricingSource", "pricingVersion", "modality", "serviceTier", "region", "currency",
   "projectId", "costCenter", "latencyMs", "timeToFirstTokenMs", "status", "state", "task", "traceId", "spanId", "occurredAt", "schemaVersion",
   "completeness", "accountingMode",
 ] as const;
@@ -51,6 +51,7 @@ const durationFields: Record<string, number> = {
 };
 
 const enumFields: Record<string, readonly string[]> = {
+  modality: ["text"],
   eventType: ["model_request", "tool_call", "agent_state", "outcome"],
   status: ["ok", "error", "cancelled"],
   costBasis: ["reported", "estimated", "unknown"],

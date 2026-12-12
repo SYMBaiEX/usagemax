@@ -7,6 +7,8 @@ import { DAY_MS, dayFromTimestamp } from "./lib";
 import { enforceCollectorRateLimit } from "./rateLimits";
 import { assertCollectorMembership } from "./collectorAccess";
 import { ensureProfileDevice } from "./devices";
+import { canonicalPriceModel, priceLookup } from "./officialPricingLookup";
+import { verifiedEstimatedCost } from "./verifiedModelPricing";
 
 export const telemetryEventValidator = v.object({
   eventKey: v.string(),
@@ -31,6 +33,7 @@ export const telemetryEventValidator = v.object({
   costBasis: v.union(v.literal("reported"), v.literal("estimated"), v.literal("unknown")),
   pricingSource: v.optional(v.string()),
   pricingVersion: v.optional(v.string()),
+  modality: v.optional(v.literal("text")),
   serviceTier: v.optional(v.string()),
   region: v.optional(v.string()),
   currency: v.optional(v.string()),
@@ -49,6 +52,40 @@ export const telemetryEventValidator = v.object({
 });
 
 type Event = typeof telemetryEventValidator.type;
+const eventFields = Object.keys(telemetryEventValidator.fields) as (keyof Event)[];
+
+function isSchemaUpgrade(prior: Doc<"telemetryEvents">, event: Event) {
+  // Earlier adapters discarded modality. Accept newly retained text evidence
+  // on replay without applying it to previously recorded usage.
+  const addsModality = !prior.modality && event.modality === "text";
+  if (event.schemaVersion !== 2 || !(prior.schemaVersion === 1 || (prior.schemaVersion === 2 && addsModality))) return false;
+  return eventFields.every(key => key === "eventHash" || key === "schemaVersion"
+    || (key === "modality" && addsModality) || prior[key] === event[key]);
+}
+
+async function estimateRequest(event: Event, lookup: ReturnType<typeof priceLookup>) {
+  if (event.eventType !== "model_request" || event.status !== "ok" || event.schemaVersion !== 2
+    || event.costBasis !== "unknown" || event.costMicros !== 0 || event.pricingSource || event.pricingVersion
+    || event.serviceTier !== "standard" || event.region !== "global" || event.currency !== "USD" || event.modality !== "text"
+    || event.state === "synced" || event.eventKey.startsWith("ccusage-") || event.source.toLowerCase().startsWith("ccusage")
+    || event.completeness !== "reported" || event.inputTokens <= 0 || event.outputTokens <= 0) return null;
+
+  // A premium alias can resolve to a base model in the response. Never
+  // silently apply a standard price to a different requested variant.
+  if (event.requestedModel && canonicalPriceModel(event.provider, event.requestedModel)
+    !== canonicalPriceModel(event.provider, event.model)) return null;
+  // v2 input/output include cache and reasoning. The quote expects disjoint buckets.
+  const buckets = eventBuckets(event);
+  if (buckets.unclassifiedTokens !== 0) return null;
+  const day = dayFromTimestamp(event.occurredAt);
+  const card = await lookup(event.provider, event.model, day);
+  if (!card) return null;
+  return verifiedEstimatedCost({
+    ...event, ...buckets, day, costBasis: "estimated",
+    evidence: { standardGlobalText: true, singleRequest: true },
+  }, card);
+}
+
 type Rollup = {
   inputTokens: number;
   outputTokens: number;
@@ -210,7 +247,9 @@ export const commitBatch = internalMutation({
 
     await enforceCollectorRateLimit(ctx, String(collector._id), args.events.length);
 
+    const lookup = priceLookup(ctx, args.receivedAt);
     const acceptedEvents: Event[] = [];
+    const costSources = new Set<string>();
     let duplicates = 0;
     let conflicts = 0;
     for (const event of args.events) {
@@ -219,10 +258,7 @@ export const commitBatch = internalMutation({
         .withIndex("by_collectorId_and_eventKey", (q) => q.eq("collectorId", collector._id).eq("eventKey", event.eventKey))
         .unique();
       if (prior) {
-        const versionOnlyUpgrade = prior.schemaVersion === 1 && event.schemaVersion === 2
-          && Object.entries(event).every(([key, value]) => key === "eventHash" || key === "schemaVersion"
-            || (prior as unknown as Record<string, unknown>)[key] === value);
-        if (prior.eventHash === event.eventHash || versionOnlyUpgrade) duplicates += 1;
+        if (prior.eventHash === event.eventHash || isSchemaUpgrade(prior, event)) duplicates += 1;
         else {
           conflicts += 1;
           await ctx.db.insert("quarantine", {
@@ -234,15 +270,20 @@ export const commitBatch = internalMutation({
         }
         continue;
       }
+      // Deduplication uses the original, normalized payload hash even after a
+      // new catalog becomes available. Already accepted events are never repriced.
+      const quote = await estimateRequest(event, lookup);
+      const accepted: Event = quote ? { ...event, ...quote, costBasis: "estimated" } : event;
+      if (event.eventType === "model_request") costSources.add(quote?.pricingSource ?? "collector");
       await ctx.db.insert("telemetryEvents", {
         workspaceId: collector.workspaceId,
         profileId: collector.profileId,
         collectorId: collector._id,
-        ...event,
+        ...accepted,
         bucketVersion: 1,
         receivedAt: args.receivedAt,
       });
-      acceptedEvents.push(event);
+      acceptedEvents.push(accepted);
     }
 
     const dailyRollups = new Map<string, Rollup>();
@@ -527,6 +568,7 @@ export const commitBatch = internalMutation({
     const acceptedUsageSources = acceptedEvents
       .filter((event) => event.eventType === "model_request")
       .map((event) => event.source);
+    if (stats?.totalTokens) costSources.add(stats.costSource ?? "multiple-sources");
     const nextStats = {
       snapshotSummaryDay: summaryDay,
       activitySummarySource: "telemetry" as const,
@@ -541,9 +583,7 @@ export const commitBatch = internalMutation({
       costBasis: mergeCostBasis(stats?.costBasis, aggregateCostBasis(total.costBasisMask)),
       costSource: total.costBasisMask === 0
         ? stats?.costSource
-        : stats?.totalTokens
-          ? "multiple-sources"
-          : "collector",
+        : costSources.size > 1 ? "multiple-sources" : costSources.values().next().value,
       sources: [...new Set([...(stats?.sources ?? []), ...acceptedUsageSources])].sort(),
       sessions: (stats?.sessions ?? 0) + newSessions,
       activeDays: (stats?.activeDays ?? 0) + uniqueNewDays,

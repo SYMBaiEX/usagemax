@@ -155,6 +155,16 @@ const uploadProviderUsage = httpAction(async (ctx, request) => {
   }
 });
 
+// A malformed field must not become evidence for a rate after normalization
+// truncates strings or clamps negative/invalid counters to zero.
+function validPricingCounters(values: unknown[], otlp = false) {
+  return values.every(raw => {
+    if (raw === undefined) return true;
+    const n = otlp && typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000_000_000;
+  });
+}
+
 function nativeEvent(value: unknown, now: number): Omit<NormalizedEvent, "eventHash"> {
   const event = object(value);
   if (!event) throw new Error("INVALID_EVENT");
@@ -206,6 +216,14 @@ function nativeEvent(value: unknown, now: number): Omit<NormalizedEvent, "eventH
     costBasis,
     pricingSource: optionalText(event.pricingSource, 120),
     pricingVersion: optionalText(event.pricingVersion, 120),
+    modality: event.modality === "text" && String(event.currency).toUpperCase() === "USD"
+      && (event.schemaVersion === undefined || event.schemaVersion === 1 || event.schemaVersion === 2)
+      && (event.status === undefined || event.status === "ok")
+      && (event.eventType === undefined || event.eventType === "model_request")
+      && (event.costMicros === undefined || event.costMicros === 0)
+      && (event.totalTokens === undefined || event.totalTokens === inputTokens + outputTokens)
+      && validPricingCounters([event.inputTokens, event.outputTokens, event.cacheReadTokens,
+        event.cacheWriteTokens, event.reasoningTokens]) ? "text" : undefined,
     serviceTier: optionalText(event.serviceTier, 40),
     region: optionalText(event.region, 60),
     currency: optionalText(event.currency, 3)?.toUpperCase(),
@@ -332,6 +350,12 @@ function otelEvents(body: JsonObject, now: number): Omit<NormalizedEvent, "event
           costBasis: hasReportedCost ? "reported" : "unknown",
           pricingSource: optionalText(attrs["gen_ai.usage.cost.source"] ?? attrs["usagemax.pricing.source"], 120),
           pricingVersion: optionalText(attrs["gen_ai.usage.cost.version"] ?? attrs["usagemax.pricing.version"], 120),
+          modality: attrs["usagemax.modality"] === "text"
+            && String(attrs["gen_ai.usage.cost.currency"] ?? attrs["usagemax.currency"]).toUpperCase() === "USD"
+            && !("gen_ai.usage.cost_micros" in attrs || "gen_ai.usage.cost" in attrs)
+            && validPricingCounters(Object.entries(attrs)
+              .filter(([k]) => k.startsWith("gen_ai.usage.") && k.endsWith("_tokens"))
+              .map(([, n]) => n), true) ? "text" : undefined,
           serviceTier: optionalText(attrs["gen_ai.request.service_tier"] ?? attrs["usagemax.service_tier"], 40),
           region: optionalText(attrs["cloud.region"] ?? attrs["usagemax.region"], 60),
           currency: optionalText(attrs["gen_ai.usage.cost.currency"] ?? attrs["usagemax.currency"], 3)?.toUpperCase(),

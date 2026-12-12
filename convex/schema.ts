@@ -455,6 +455,7 @@ export default defineSchema({
     costBasis: v.optional(v.union(v.literal("reported"), v.literal("estimated"), v.literal("unknown"))),
     pricingSource: v.optional(v.string()),
     pricingVersion: v.optional(v.string()),
+    modality: v.optional(v.literal("text")),
     serviceTier: v.optional(v.string()),
     region: v.optional(v.string()),
     currency: v.optional(v.string()),
@@ -621,6 +622,8 @@ export default defineSchema({
     errors: v.number(),
     costBasis: v.union(v.literal("reported"), v.literal("estimated"), v.literal("api-equivalent"), v.literal("unknown")),
     pricingVersion: v.optional(v.string()),
+    pricingRetryAt: v.optional(v.number()),
+    pricingRetryAttempts: v.optional(v.number()),
     priceCorrection: v.optional(v.object({
       originalCostMicros: v.number(),
       rateCardVersion: v.string(),
@@ -632,6 +635,7 @@ export default defineSchema({
     lastUsedAt: v.number(),
     updatedAt: v.number(),
   })
+    .index("by_pricingRetryAt", ["pricingRetryAt"])
     .index("by_collectorId_and_source_and_day", ["collectorId", "source", "day"])
     .index("by_collectorId_and_source_and_day_and_provider_and_model", ["collectorId", "source", "day", "provider", "model"])
     .index("by_profileId_and_day", ["profileId", "day"]),
