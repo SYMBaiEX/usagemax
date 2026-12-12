@@ -2,10 +2,12 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AnchorHTMLAttributes } from "react";
 import { getFunctionName } from "convex/server";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { AccountView } from "./account-view";
+import { AutomaticSync, PairingCommand, type Launcher } from "./account-collector";
 
 const fixture = vi.hoisted(() => ({
+  changes: {} as Record<string, unknown>,
   account: {
     user: { name: "Ada", email: "ada@example.com", avatarUrl: null },
     workspace: { id: "workspace_ada", name: "Ada", kind: "personal", role: "owner" },
@@ -56,9 +58,9 @@ vi.mock("convex/react", () => ({
     reference === "skip"
       ? undefined
       : getFunctionName(reference) === "account:current"
-        ? fixture.account
+        ? { ...fixture.account, ...fixture.changes }
         : undefined,
-  usePaginatedQuery: () => ({ results: [], status: "Exhausted", loadMore: vi.fn() }),
+  usePaginatedQuery: () => ({ results: [], status: "LoadingFirstPage", loadMore: vi.fn() }),
 }));
 
 describe("account deletion billing hold", () => {
@@ -106,5 +108,74 @@ describe("account deletion billing hold", () => {
     expect(html).not.toContain('action="/api/billing/portal?flow=account');
     fixture.account.deletionRequest.waitingForBillingCancellation = true;
     fixture.account.deletionRequest.billingCancellationConfirmed = false;
+  });
+});
+
+describe("computer pairing and sync diagnostics", () => {
+  afterEach(() => { fixture.changes = {}; });
+
+  const command = ({
+    runner = "npm", status, now = 1,
+  }: { runner?: Launcher; status?: Parameters<typeof PairingCommand>[0]["status"]; now?: number }) =>
+    renderToStaticMarkup(<PairingCommand runner={runner} code="UMX-TEST" expiresAt={20}
+      now={now} status={status} copied={false} copy={vi.fn()} />);
+
+  test("offers the documented one-shot commands and installs scheduling from a persistent location", () => {
+    expect(command({})).toContain("npx --yes usagemax link UMX-TEST");
+    expect(command({ runner: "Bun" })).toContain("bunx usagemax link UMX-TEST");
+    expect(command({ runner: "Installed" })).toContain(">usagemax link UMX-TEST<");
+    const schedule = renderToStaticMarkup(<AutomaticSync runner="npm" />);
+    expect(schedule).toContain("npm install -g usagemax");
+    expect(schedule).toContain(">usagemax service install<");
+    expect(schedule).toContain(">usagemax service status<");
+    expect(schedule).not.toContain("npx");
+  });
+
+  test("hides expired, cancelled and consumed codes and distinguishes a failed upload from an earlier success", () => {
+    expect(command({ now: 20 })).not.toContain("UMX-TEST");
+    expect(command({ status: null })).not.toContain("UMX-TEST");
+    const redeemed = { createdAt: 1, expiresAt: 20, redeemedAt: 2, collectorName: "Desktop",
+      firstUploadAt: 3, failedAt: undefined, failureCode: undefined, syncPhase: "complete" as const };
+    const success = command({ status: redeemed, now: 21 });
+    expect(success).toContain("First sync confirmed");
+    expect(success).not.toContain("UMX-TEST");
+    const failure = command({ status: { ...redeemed, syncPhase: "failed", failedAt: 4 } });
+    expect(failure).not.toContain("First sync confirmed");
+    expect(failure).toContain("npx --yes usagemax doctor --deep");
+    expect(failure).not.toContain("UMX-TEST");
+  });
+
+  test("shows only unexpired links, names the affected computer, and calls out incomplete data", () => {
+    fixture.changes = {
+      deletionRequest: null,
+      pendingLinks: [
+        { id: "new", deviceName: "Travel computer", expiresAt: Date.now() + 60_000 },
+        { id: "old", deviceName: "Expired computer", expiresAt: Date.now() - 1 },
+      ],
+      collectors: [{ id: "desktop", name: "Desktop", platform: "darwin", keyPrefix: "umx",
+        lastSyncPhase: "failed", inventoryErrors: 3, inventoryTruncated: true, lastFailureAt: 100 }],
+      coverage: { phase: "failed", deviceName: "Desktop", status: "partial", acceptedPartitions: 1, partitionCount: 4 },
+    };
+    const html = renderToStaticMarkup(<AccountView />);
+    expect(html).toContain("Cancel command for Travel computer");
+    expect(html).not.toContain("Expired computer");
+    expect(html).toContain("Sync interrupted");
+    expect(html).toContain("The inventory was truncated");
+    expect(html).toContain("Inventory errors</dt><dd>3");
+    expect(html).not.toContain("Parser-certified retained history");
+  });
+
+  test("suppresses public visibility controls and pairing steps for a read-only company workspace", () => {
+    fixture.changes = {
+      deletionRequest: null,
+      workspace: { ...fixture.account.workspace, kind: "organization" },
+      capabilities: { "profile:manage": true },
+    };
+    const html = renderToStaticMarkup(<AccountView />);
+    expect(html).toContain("Edit profile");
+    expect(html).toContain("Ask a workspace administrator");
+    expect(html).not.toContain("Make public");
+    expect(html).not.toContain("Generate link command");
+    expect(html).not.toContain("First sync confirmed");
   });
 });
