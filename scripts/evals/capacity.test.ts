@@ -33,6 +33,9 @@ describe("capacity controls", () => {
     expect(preview(workload({ USAGEMAX_LOADTEST_REQUESTS: "1000" }, true))).toMatchObject({
       profiles: 910, viewers: 20, imports: 100, snapshotChunks: 2300, plannedHttpRequests: 7820, withinHttpBudget: false,
     });
+    expect(preview(workload({ USAGEMAX_LOADTEST_REQUESTS: "1000", USAGEMAX_LOADTEST_LOCAL_MIXED: "1" }, true))).toMatchObject({
+      profiles: 910, viewers: 20, imports: 50, snapshotChunks: 14450, rows: 14450, plannedHttpRequests: 7470,
+    });
   });
 
   test("limits users, rows, workers, requests and time before any traffic", async () => {

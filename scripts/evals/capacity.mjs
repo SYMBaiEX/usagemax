@@ -25,9 +25,11 @@ export function workload(env, local = false) {
     if (mode !== "local") throw new Error("Do not mix staging modes with --local.");
     const scenarios = integer("REQUESTS", 20, 1, 1000);
     const profiles = new Set(localProfiles(scenarios)).size;
+    const localMixed = integer("LOCAL_MIXED", 0, 0, 1) === 1;
+    const imports = localMixed ? Math.ceil(scenarios / 20) : Math.floor(scenarios / 10);
     return {
       mode, attempts, scenarios, concurrency: integer("CONCURRENCY", 2, 1, 50),
-      imports: Math.floor(scenarios / 10), rows: scenarios + Math.floor(scenarios / 10) * 13,
+      localMixed, imports, rows: scenarios + imports * (localMixed ? 269 : 13),
       spreadSeconds: integer("SPREAD_SECONDS", 0, 0, 1800),
       httpBudget: integer("HTTP_BUDGET", 250, 1, 10_000),
       localHttpRequests: scenarios + profiles * 2, profiles, viewers: Math.min(20, profiles),
@@ -89,7 +91,7 @@ export function validateCollectors(collectors, plan) {
 function scenario(plan, campaign, index, now) {
   const runId = campaign + ":" + index;
   if (plan.mode === "telemetry") return { runId, operations: [{ operation: "telemetry" }], rows: 0, tokens: 0, cost: 0, chunks: 0 };
-  const local = plan.mode === "local";
+  const local = plan.mode === "local" && !plan.localMixed;
   const wide = plan.mode === "snapshots";
   const replay = wide || local;
   const history = local ? index % 10 === 9 : index < plan.imports;
@@ -123,7 +125,7 @@ function scenario(plan, campaign, index, now) {
 
 export function preview(plan) {
   // Build one real upload of each distinct shape without retaining 1,000 journals.
-  const shapes = plan.mode === "local" ? [[9, plan.imports], [0, plan.scenarios - plan.imports]]
+  const shapes = plan.mode === "local" && !plan.localMixed ? [[9, plan.imports], [0, plan.scenarios - plan.imports]]
     : [[0, plan.imports], [plan.imports, plan.scenarios - plan.imports]];
   const preflight = plan.mode === "mixed" ? plan.scenarios : 0;
   let plannedHttpRequests = preflight + (plan.localHttpRequests ?? 0), chunks = 0;
@@ -160,7 +162,7 @@ function observeDashboard(client, config, endDay, stop, local, legacy) {
     }
     const queries = legacy ? ["dashboard"] : ["dashboardLatest", "dashboardHistory"];
     await Promise.all(queries.map(name => new Promise(resolve => {
-      const args = name === "dashboardLatest" ? { endDay } : { endDay, days: local ? 30 : 90 };
+      const args = name === "dashboardLatest" ? { endDay } : { endDay, days: local?.days ?? 90 };
       client.onUpdate(makeFunctionReference("personal:" + name), args, result => {
         const value = result?.current;
         if (!Number.isSafeInteger(value?.totalTokens) || !Number.isSafeInteger(value.costMicros ?? 0) || value.truncated) {
@@ -237,7 +239,7 @@ export async function runCampaign(plan, target, collectors, {
       if ([401, 403, 429].includes(status)) stop("http_" + status);
       const body = await response.arrayBuffer();
       downloadBytes += body.byteLength;
-      return new Response(body, { status });
+      return new Response(body, { status, headers: response.headers });
     } finally {
       if (!retry && !(status >= 200 && status < 300)) firstAttemptErrors++;
       statuses.set(status, (statuses.get(status) ?? 0) + 1);

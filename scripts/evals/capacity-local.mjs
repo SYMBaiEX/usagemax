@@ -70,13 +70,14 @@ export async function provisionLocal(env, plan) {
       collectors[i] = { token, deviceId: randomUUID(), profile };
     }
   });
+  const days = plan.localMixed ? 90 : 30;
   return {
-    authenticate, viewers, collectors, signupRetries, requests: () => sent,
+    authenticate, viewers, collectors, days, signupRetries, requests: () => sent,
     async verify(expected, endDay) {
       let verified = 0;
       await pool(profiles, async profile => {
         // Cross-check every profile using a separate, single-shot dashboard read.
-        const { current } = await clients.get(profile).query("personal:dashboard", { days: 30, endDay });
+        const { current } = await clients.get(profile).query("personal:dashboard", { days, endDay });
         const target = expected.get(profile);
         if (target && !current.truncated && current.totalTokens === target.tokens && current.costMicros === target.cost) verified++;
       });
