@@ -410,9 +410,13 @@ export function buildSnapshotPlan(report, priorSnapshots, {
     if (!identity) continue;
     const previous = priorRow?.current ?? snapshotCounters();
     let current = currentRow?.current ?? snapshotCounters();
+    // Devin request counts depend on optional IDs. Losing IDs in a later
+    // scan is not evidence that the independently metered tokens disappeared.
+    const fewerRequestIds = identity.source === "devin" && current.requests < previous.requests;
+    if (!complete && fewerRequestIds) current = { ...current, requests: previous.requests };
     const usageRegressed = snapshotCounterFields.some((field) => field !== "costMicros" && current[field] < previous[field]);
     const costRegressed = current.costMicros < previous.costMicros;
-    const regressed = usageRegressed || costRegressed;
+    const regressed = usageRegressed || costRegressed || fewerRequestIds;
     if (regressed) {
       regressions.push(key);
       regressionDetails.push({

@@ -153,6 +153,31 @@ describe("authoritative collector snapshots", () => {
     }
   });
 
+  test("older Devin uploads can add tokens and cost without erasing verified requests", async () => {
+    const now = Date.parse("2026-11-29T12:00:00Z");
+    await seed(t, now);
+    const sync = async (revision: number, inputTokens: number, requests: number, certified = false) => {
+      const run = { keyHash, runId: `request-ids-${revision}`, now: now + revision };
+      await t.mutation(internal.snapshots.beginRun, { ...run, mode: "full", sourceCount: 1, partitionCount: 1,
+        inventoryComplete: true, inventoryErrors: 0, inventoryTruncated: false, parserCoverageCertified: certified });
+      await t.mutation(internal.snapshots.commitPartition, { ...run, partitionId: run.runId, payloadHash: run.runId, revision,
+        source: "devin", day: "2026-11-28", complete: certified, pricingVersion: "ccusage@20.1.2:live-with-bundled-fallback:direct-v1",
+        rows: [{ ...rowForCoverage("swe-2.1", inputTokens, now), provider: "cognition", costBasis: "unknown",
+          current: { ...counters(inputTokens, 0), requests } }] });
+      await t.mutation(internal.snapshots.completeRun, run);
+      return t.run(ctx => ctx.db.query("dailyUsage").unique());
+    };
+    const initial = await sync(1, 50, 2);
+    expect(initial).toMatchObject({ totalTokens: 50, requests: 2, costBasis: "estimated" });
+    const legacy = await sync(2, 110, 0);
+    expect(legacy).toMatchObject({ totalTokens: 110, requests: 2 });
+    expect(legacy!.costMicros).toBeGreaterThan(initial!.costMicros);
+    expect(await sync(3, 120, 1)).toMatchObject({ totalTokens: 120, requests: 2 });
+    expect(await sync(4, 40, 1)).toMatchObject({ totalTokens: 120, requests: 2 });
+    expect(await t.run(ctx => ctx.db.query("collectorUsageSnapshots").unique())).toMatchObject({ totalTokens: 120, requests: 2 });
+    expect(await sync(5, 120, 1, true)).toMatchObject({ totalTokens: 120, requests: 1 });
+  });
+
   test("estimates saved and incremental Devin snapshots without changing token counts or reported charges", async () => {
     vi.useFakeTimers();
     const now = Date.parse("2026-11-29T12:00:00Z");

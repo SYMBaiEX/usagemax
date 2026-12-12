@@ -612,12 +612,17 @@ async function applyPartition(ctx: MutationCtx, state: PartitionState, args: Bat
       const prior = priorSnapshots.find((candidate) => candidate.provider === row.provider && candidate.model === row.model);
       if (prior?.seenRunId === args.runId) throw new ConvexError("DUPLICATE_SNAPSHOT_ROW");
       if (prior?.costBasis === "reported" && row.costBasis !== "reported") continue;
+      // A collector predating Devin request IDs sends zero even on a day
+      // with new tokens. Preserve the verified count before pricing or
+      // comparing usage. Only a certified reconciliation can lower it.
+      const knownRequests = prior?.requests ?? row.previous.requests;
+      let current = !certified && args.source === "devin" && row.current.requests < knownRequests
+        ? { ...row.current, requests: knownRequests } : row.current;
       const base = run.baselineMode === "adopt-current"
-        ? row.current
+        ? current
         : prior
           ? Object.fromEntries(counterFields.map((field) => [field, prior[field]])) as Counters
           : row.previous;
-      let current = row.current;
       let basis = row.costBasis;
       let priceCorrection: Doc<"collectorUsageSnapshots">["priceCorrection"];
       let unavailable = false;

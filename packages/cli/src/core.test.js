@@ -477,6 +477,24 @@ test("incremental scan preserves old checkpoints for subsequent authoritative de
   assert.equal(Object.keys(later.nextSnapshots).length, 1);
 });
 
+test("fewer verified Devin request IDs preserve the prior count without hiding new tokens", () => {
+  const report = (inputTokens, requests) => ({ daily: [{
+    agent: "devin", period: "2026-11-29", modelBreakdowns: [{ modelName: "swe-2.1", inputTokens, requests }],
+  }] });
+  const { nextSnapshots } = buildSnapshotPlan(report(50, 2), {}, { complete: false });
+  const key = Object.keys(nextSnapshots)[0];
+  for (const requests of [undefined, 0, 1]) {
+    const updated = buildSnapshotPlan(report(110, requests), nextSnapshots, { complete: false });
+    assert.equal(updated.nextSnapshots[key].requests, 2);
+    assert.equal(updated.nextSnapshots[key].totalTokens, 110);
+    assert.deepEqual(updated.partitions[0].rows[0].current, updated.nextSnapshots[key]);
+    assert.deepEqual(updated.regressions, [key]);
+    assert.equal(buildSnapshotPlan(report(110, requests), updated.nextSnapshots, { complete: false }).partitions.length, 0);
+  }
+  assert.deepEqual(buildSnapshotPlan(report(10, 1), nextSnapshots, { complete: false }).nextSnapshots, nextSnapshots);
+  assert.equal(buildSnapshotPlan(report(110, 1), nextSnapshots, { complete: true }).nextSnapshots[key].requests, 1);
+});
+
 test("every independent counter regression protects its checkpoint vector", () => {
   const first = buildSnapshotPlan(report, {}, { full: true });
   const key = Object.keys(first.nextSnapshots)[0];
