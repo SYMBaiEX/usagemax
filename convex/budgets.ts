@@ -56,14 +56,12 @@ export async function evaluateBudget(
       .unique();
     if (total?.entries) observedMicros = total.amountMicros;
   }
-  const preferences = await ctx.db
-    .query("preferences")
-    .withIndex("by_userId", (q) => q.eq("userId", budget.ownerId))
-    .unique();
   const crossed =
     observedMicros !== undefined &&
     observedMicros >= (budget.limitMicros * budget.thresholdPercent) / 100;
   const dedupeKey = `budget:${budget._id}:${month}`;
+  // Older rows marked thresholds as notified even while opted out. The
+  // deduplicated notice is the authority if an owner opts back in.
   const existing = crossed
     ? await ctx.db
         .query("notifications")
@@ -72,7 +70,11 @@ export async function evaluateBudget(
         )
         .unique()
     : null;
-  if (crossed && !existing && preferences?.notificationBudgets !== false)
+  const preferences = crossed && !existing
+    ? await ctx.db.query("preferences").withIndex("by_userId", q => q.eq("userId", budget.ownerId)).unique()
+    : null;
+  const send = crossed && !existing && preferences?.notificationBudgets !== false;
+  if (send)
     await ctx.db.insert("notifications", {
       workspaceId: workspace._id,
       userId: budget.ownerId,
@@ -82,11 +84,13 @@ export async function evaluateBudget(
       detail: `${budget.source === "tracked" ? "Tracked cost (not an invoice)" : budget.basis + " ledger cost"} crossed your monthly threshold. This alert does not block provider spending.`,
       createdAt: now,
     });
+  const delivered = (send || existing) && budget.lastNotifiedMonth !== month;
+  if (budget.observedMicros === observedMicros && budget.lastEvaluatedMonth === month && !delivered) return;
   await ctx.db.patch(budget._id, {
     observedMicros,
     lastEvaluatedMonth: month,
     evaluatedAt: now,
-    ...(crossed ? { lastNotifiedMonth: month } : {}),
+    ...(delivered ? { lastNotifiedMonth: month } : {}),
   });
 }
 

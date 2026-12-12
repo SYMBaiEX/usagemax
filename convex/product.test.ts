@@ -230,6 +230,16 @@ describe("free personal and enterprise controls", () => {
         })
       ).page,
     ).toEqual([]);
+    await session.mutation(api.personal.savePreferences, {
+      timezone: "America/Chicago", weekStartsOn: "monday", defaultRange: "all",
+      notificationBudgets: true, notificationCoverage: true,
+    });
+    await t.mutation(internal.budgets.evaluateAll, {});
+    expect((await session.query(api.personal.notifications, { paginationOpts: page })).page).toHaveLength(1);
+    const [budget] = await session.query(api.budgets.list, {});
+    await t.run(ctx => ctx.db.patch(budget._id, { evaluatedAt: 1 }));
+    await t.mutation(internal.budgets.evaluateAll, {});
+    expect((await session.query(api.budgets.list, {}))[0].evaluatedAt).toBe(1);
     await expect(
       session.mutation(api.personal.savePreferences, {
         timezone: "bad/timezone",

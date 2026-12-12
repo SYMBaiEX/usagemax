@@ -1952,7 +1952,7 @@ export function Budgets({ editable }: { editable: boolean }) {
                       <span>{row.source === "tracked" ? "Tracked usage" : `${row.basis[0].toUpperCase()}${row.basis.slice(1)} ledger`}</span>
                       <span>Alert at {row.thresholdPercent}%</span>
                       <span>{row.enabled ? "Enabled" : "Paused"}</span>
-                      {row.evaluatedAt ? <time dateTime={new Date(row.evaluatedAt).toISOString()}>Last checked {dateTime(row.evaluatedAt)}</time> : null}
+                      {row.evaluatedAt ? <time dateTime={new Date(row.evaluatedAt).toISOString()}>Last updated {dateTime(row.evaluatedAt)}</time> : null}
                     </div>
                     {observed === undefined && <p className={financeStyles.budgetMeta}>Spending evidence for this month is unavailable.</p>}
                     {editable && (
