@@ -8,7 +8,10 @@ import {
   requireWorkspaceAccess,
   audit,
 } from "./account";
-import { cleanText, DAY_MS, dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME } from "./lib";
+import {
+  cleanText, DASHBOARD_DETAIL_LIMIT, DASHBOARD_RANK_LIMIT,
+  DAY_MS, dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME,
+} from "./lib";
 import { productPolicy } from "./productPolicy";
 import { gatewayExportRange, gatewayReceiptExportPage } from "./gatewayReceipts";
 import { providerHistoryPage } from "./providerUsage";
@@ -172,8 +175,7 @@ export const summary = query({
   },
 });
 
-const dashboardDetailLimit = 3_000;
-const dashboardBreakdownLimit = 8;
+const dashboardGroupLimit = 128;
 const dashboardNumber = v.union(v.number(), v.null());
 const dashboardUsage = v.object({
   totalTokens: v.number(),
@@ -231,8 +233,8 @@ function rollupDashboardPeriod(
   detail: Doc<"dailyUsage">[],
 ) {
   const start = end - (days - 1) * DAY_MS;
-  const detailCutoff = detail[dashboardDetailLimit]?.day;
-  const rows = detail.slice(0, dashboardDetailLimit);
+  const detailCutoff = detail[DASHBOARD_DETAIL_LIMIT]?.day;
+  const rows = detail.slice(0, DASHBOARD_DETAIL_LIMIT);
   const byDay = new Map(totals.map((row) => [row.day, row]));
   const detailByDay = new Map<string, DashboardUsage>();
   let costTrackedRows = 0;
@@ -291,7 +293,7 @@ function rollupDashboardPeriod(
   return { period, trend, rows };
 }
 
-function dashboardBreakdowns(rows: Doc<"dailyUsage">[]) {
+function dashboardBreakdowns(rows: Doc<"dailyUsage">[], limit: number) {
   const models = new Map<string, typeof dashboardModel.type>();
   const sources = new Map<string, typeof dashboardSource.type>();
   for (const row of rows) {
@@ -306,63 +308,115 @@ function dashboardBreakdowns(rows: Doc<"dailyUsage">[]) {
   }
   const rank = <Value extends DashboardUsage>(groups: Map<string, Value>) => [...groups]
     .sort(([leftKey, left], [rightKey, right]) => right.totalTokens - left.totalTokens || leftKey.localeCompare(rightKey))
-    .slice(0, dashboardBreakdownLimit)
+    .slice(0, limit)
     .map(([, value]) => value);
   return { models: rank(models), sources: rank(sources), modelCount: models.size, sourceCount: sources.size };
 }
 
+const dashboardArgs = { days: v.union(v.literal(7), v.literal(30), v.literal(90)), endDay: v.string() };
+const dashboardCollection = v.object({
+  deviceCount: v.number(),
+  firstDay: v.union(v.string(), v.null()),
+  lastDay: v.union(v.string(), v.null()),
+});
+const dashboardRange = v.object({
+  current: dashboardPeriod,
+  trend: v.array(dashboardDay),
+  models: v.array(dashboardModel),
+  sources: v.array(dashboardSource),
+  modelCount: v.number(),
+  sourceCount: v.number(),
+});
+
+function dashboardEnd(endDay: string) {
+  const end = Date.parse(`${endDay}T00:00:00.000Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(endDay) || !Number.isFinite(end) || end < MIN_EVENT_TIME || dayFromTimestamp(end) !== endDay) {
+    throw new ConvexError("INVALID_RANGE");
+  }
+  return end;
+}
+
+async function readDashboardPeriod(ctx: QueryCtx, profileId: Id<"profiles">, end: number, days: number) {
+  const startDay = dayFromTimestamp(end - (days - 1) * DAY_MS);
+  const endDay = dayFromTimestamp(end);
+  const [totals, detail] = await Promise.all([
+    ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", (q) =>
+      q.eq("profileId", profileId).gte("day", startDay).lte("day", endDay)).take(days),
+    ctx.db.query("dailyUsage").withIndex("by_profileId_and_day", (q) =>
+      q.eq("profileId", profileId).gte("day", startDay).lte("day", endDay))
+      .order("desc").take(DASHBOARD_DETAIL_LIMIT + 1),
+  ]);
+  return { ...rollupDashboardPeriod(end, days, totals, detail), detailCount: detail.length };
+}
+
+async function readCollection(ctx: QueryCtx, profileId: Id<"profiles">) {
+  const stats = await ctx.db.query("profileStats").withIndex("by_profileId", (q) => q.eq("profileId", profileId)).unique();
+  return {
+    deviceCount: stats?.deviceCount ?? 0,
+    firstDay: stats?.firstDay ?? null,
+    lastDay: stats?.lastDay ?? null,
+  };
+}
+
+// The comparison and closed days stay reactive to corrections and historical
+// imports. Neither range includes the live day or depends on profileStats.
+const dashboardSlice = dashboardRange.extend({ workspaceId: v.id("workspaces"), detailCount: v.number() });
+
+export const dashboardHistory = query({
+  args: dashboardArgs,
+  returns: dashboardSlice.extend({ previous: dashboardPeriod }),
+  handler: async (ctx, { days, endDay }) => {
+    const { profile } = await requireWorkspaceAccess(ctx, "finance:read");
+    const end = dashboardEnd(endDay);
+    const [history, previous] = await Promise.all([
+      readDashboardPeriod(ctx, profile._id, end - DAY_MS, days - 1),
+      readDashboardPeriod(ctx, profile._id, end - days * DAY_MS, days),
+    ]);
+    return {
+      workspaceId: profile.workspaceId, detailCount: history.detailCount,
+      current: history.period, previous: previous.period, trend: history.trend,
+      ...dashboardBreakdowns(history.rows, dashboardGroupLimit),
+    };
+  },
+});
+
+export const dashboardLatest = query({
+  args: { endDay: v.string() },
+  returns: dashboardSlice.extend({ collection: dashboardCollection }),
+  handler: async (ctx, { endDay }) => {
+    const { profile } = await requireWorkspaceAccess(ctx, "finance:read");
+    const end = dashboardEnd(endDay);
+    const [latest, collection] = await Promise.all([
+      readDashboardPeriod(ctx, profile._id, end, 1),
+      readCollection(ctx, profile._id),
+    ]);
+    return {
+      workspaceId: profile.workspaceId, detailCount: latest.detailCount,
+      current: latest.period, trend: latest.trend, collection,
+      ...dashboardBreakdowns(latest.rows, dashboardGroupLimit),
+    };
+  },
+});
+
+// Retain the single transaction for older clients and high-cardinality windows
+// where a bounded set of groups cannot determine the combined ranking.
 export const dashboard = query({
-  args: { days: v.union(v.literal(7), v.literal(30), v.literal(90)), endDay: v.string() },
-  returns: v.object({
-    current: dashboardPeriod,
-    previous: dashboardPeriod,
-    trend: v.array(dashboardDay),
-    models: v.array(dashboardModel),
-    sources: v.array(dashboardSource),
-    modelCount: v.number(),
-    sourceCount: v.number(),
-    breakdownTruncated: v.boolean(),
-    collection: v.object({
-      deviceCount: v.number(),
-      firstDay: v.union(v.string(), v.null()),
-      lastDay: v.union(v.string(), v.null()),
-    }),
+  args: dashboardArgs,
+  returns: dashboardRange.extend({
+    previous: dashboardPeriod, breakdownTruncated: v.boolean(), collection: dashboardCollection,
   }),
   handler: async (ctx, { days, endDay }) => {
     const { profile } = await requireWorkspaceAccess(ctx, "finance:read");
-    const end = Date.parse(`${endDay}T00:00:00.000Z`);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(endDay) || !Number.isFinite(end) || end < MIN_EVENT_TIME || dayFromTimestamp(end) !== endDay) {
-      throw new ConvexError("INVALID_RANGE");
-    }
-    const startDay = dayFromTimestamp(end - (days - 1) * DAY_MS);
-    const comparisonEnd = end - days * DAY_MS;
-    const comparisonEndDay = dayFromTimestamp(comparisonEnd);
-    const comparisonStartDay = dayFromTimestamp(comparisonEnd - (days - 1) * DAY_MS);
-    const detailFor = (start: string, through: string) => ctx.db
-      .query("dailyUsage")
-      .withIndex("by_profileId_and_day", (q) => q.eq("profileId", profile._id).gte("day", start).lte("day", through))
-      .order("desc")
-      .take(dashboardDetailLimit + 1);
-    const [totals, currentRows, previousRows, stats] = await Promise.all([
-      ctx.db.query("profileDailyTotals").withIndex("by_profileId_and_day", (q) =>
-        q.eq("profileId", profile._id).gte("day", comparisonStartDay).lte("day", endDay)).take(days * 2),
-      detailFor(startDay, endDay),
-      detailFor(comparisonStartDay, comparisonEndDay),
-      ctx.db.query("profileStats").withIndex("by_profileId", (q) => q.eq("profileId", profile._id)).unique(),
+    const end = dashboardEnd(endDay);
+    const [current, previous, collection] = await Promise.all([
+      readDashboardPeriod(ctx, profile._id, end, days),
+      readDashboardPeriod(ctx, profile._id, end - days * DAY_MS, days),
+      readCollection(ctx, profile._id),
     ]);
-    const current = rollupDashboardPeriod(end, days, totals.filter((row) => row.day >= startDay), currentRows);
-    const previous = rollupDashboardPeriod(comparisonEnd, days, totals.filter((row) => row.day < startDay), previousRows);
     return {
-      current: current.period,
-      previous: previous.period,
-      trend: current.trend,
-      ...dashboardBreakdowns(current.rows),
+      current: current.period, previous: previous.period, trend: current.trend, collection,
+      ...dashboardBreakdowns(current.rows, DASHBOARD_RANK_LIMIT),
       breakdownTruncated: current.period.recordedRows === null,
-      collection: {
-        deviceCount: stats?.deviceCount ?? 0,
-        firstDay: stats?.firstDay ?? null,
-        lastDay: stats?.lastDay ?? null,
-      },
     };
   },
 });

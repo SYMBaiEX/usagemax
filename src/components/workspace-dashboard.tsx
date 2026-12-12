@@ -6,6 +6,7 @@ import { useQueries } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { connectComputerHref, connectTelemetryHref, workspaceUsageHref } from "@/lib/product-navigation";
 import { api } from "../../convex/_generated/api";
+import { combineDashboard } from "@/lib/dashboard-period";
 import { ArrowRight } from "./icons";
 import { useUtcDay } from "./use-utc-day";
 import { WorkspaceUsageTrend } from "./workspace-usage-trend";
@@ -194,17 +195,42 @@ function UnavailableDashboard() {
   );
 }
 
+function useDashboard(days: Range, endDay: string) {
+  // Keep one stable subscription set and retire both split reads if a large
+  // workspace needs the single-query fallback for this date range.
+  const [fallbackRange, setFallbackRange] = useState<string | null>(null);
+  const range = `${days}:${endDay}`;
+  const fallback = fallbackRange === range;
+  const queries = useMemo((): Parameters<typeof useQueries>[0] => {
+    if (fallback) return { dashboard: { query: api.personal.dashboard, args: { days, endDay } } };
+    return {
+      history: { query: api.personal.dashboardHistory, args: { days, endDay } },
+      latest: { query: api.personal.dashboardLatest, args: { endDay } },
+    };
+  }, [days, endDay, fallback]);
+  const { history, latest, dashboard } = useQueries(queries) as {
+    history?: FunctionReturnType<typeof api.personal.dashboardHistory> | Error;
+    latest?: FunctionReturnType<typeof api.personal.dashboardLatest> | Error;
+    dashboard?: Dashboard | Error;
+  };
+  if (fallback) return dashboard;
+  if (history instanceof Error || latest instanceof Error) {
+    setFallbackRange(range);
+    return undefined;
+  }
+  if (!history || !latest) return undefined;
+  const combined = combineDashboard(history, latest);
+  if (!combined) setFallbackRange(range);
+  return combined ?? undefined;
+}
+
 export function WorkspaceDashboard({ defaultRange, retentionDays, personal, canExport }: {
   defaultRange?: "7d" | "30d" | "90d" | "all"; retentionDays: number; personal: boolean; canExport: boolean;
 }) {
   const [range, setRange] = useState<Range | null>(null);
   const days = range ?? (defaultRange === "7d" ? 7 : defaultRange === "90d" ? 90 : 30);
   const endDay = useUtcDay();
-  // Convex uses the request object's identity to track the subscription.
-  const dashboardQueries = useMemo(() => ({ dashboard: { query: api.personal.dashboard, args: { days, endDay } } }), [days, endDay]);
-  const { dashboard: result } = useQueries(dashboardQueries) as {
-    dashboard: Dashboard | Error | undefined;
-  };
+  const result = useDashboard(days, endDay);
   const unavailable = result instanceof Error;
   const dashboard = unavailable ? undefined : result;
   const period = dashboard?.current;

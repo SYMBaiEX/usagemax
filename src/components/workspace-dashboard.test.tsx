@@ -25,7 +25,7 @@ test.each(["loading", "error"] as const)("renders the dashboard when the Convex 
     journal: () => undefined,
     localQueryLogs: () => undefined,
     localQueryResult: () => {
-      if (state === "error" && getFunctionName(query) === "personal:dashboard") {
+      if (state === "error" && getFunctionName(query).startsWith("personal:dashboard")) {
         throw new Error("Analytics unavailable");
       }
       return undefined;
