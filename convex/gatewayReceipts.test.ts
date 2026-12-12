@@ -274,6 +274,40 @@ describe("private gateway receipts", () => {
     expect((await owner.session.query(api.personal.exportPage, args)).page).toEqual([]);
   });
 
+  test("busy projects still raise provider alerts without clearing incidents on incomplete samples", async () => {
+    const { projectId, workspaceId, ingest, session } = await tenant("busy");
+    expect((await write(ingest.token, [receipt])).status).toBe(200);
+    await t.run(async ctx => {
+      const seed = await ctx.db.query("gatewayReceipts").unique();
+      if (!seed) throw new Error("Missing fixture receipt");
+      await ctx.db.insert("gatewayAlertEvents", {
+        workspaceId, projectId, provider: "older", key: "slow_provider|older", rule: "slow_provider",
+        active: true, observed: 7000, samples: 8, openedAt: now - 1000, updatedAt: now - 1000,
+      });
+      for (let index = 0; index < 1000; index++) {
+        const requestId = "over-limit-" + index;
+        await ctx.db.insert("gatewayReceipts", {
+          workspaceId, projectId, requestId, payloadHash: seed.payloadHash, historyAt: now,
+          receipt: { ...seed.receipt, requestId, status: "error", trace: {
+            billingStatus: "final", spans: [{
+              spanId: "1".repeat(16), kind: "provider", provider: "busy", model: seed.receipt.model,
+              startedAt: now - 6000, endedAt: now, status: "error", httpStatus: 502, outcome: "http_error",
+            }],
+          } },
+        });
+      }
+    });
+    await t.mutation(internal.gatewayOperations.evaluateAlerts, { projectId, workspaceId });
+    const { alerts } = await session.query(api.gatewayOperations.workspaceReport, { projectId, from: day, through: day });
+    expect(alerts.truncated).toBe(true);
+    expect(alerts.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ rule: "provider_errors", provider: "busy", observed: 100 }),
+      expect.objectContaining({ rule: "slow_provider", provider: "busy", observed: 6000 }),
+      expect.objectContaining({ rule: "slow_provider", provider: "older" }),
+    ]));
+    expect(alerts.items.every(row => !row.resolvedAt)).toBe(true);
+  });
+
   test("rejects unsafe spans and reports scoped attempts, costs, and alert lifecycle", async () => {
     const one = await tenant("ops-owner");
     const other = await tenant("ops-other");
@@ -380,6 +414,30 @@ describe("private gateway receipts", () => {
     expect(await wireStatus.json()).toEqual({ ok: true, scope: "ingest", lastSuccessAt: now + DAY_MS / 2 });
   });
 
+  test("gateway history pages past fifty tied settlements without exposing full receipts or other workspaces", async () => {
+    const owner = await tenant("paginated");
+    const other = await tenant("isolated");
+    const rows = Array.from({ length: 51 }, (_, index) => ({ ...receipt, requestId: "row-" + index }));
+    expect((await write(owner.ingest.token, rows.slice(0, 50))).status).toBe(200);
+    expect((await write(owner.ingest.token, rows.slice(50))).status).toBe(200);
+    const filters = { projectId: owner.projectId, from: day, through: day, paginationOpts: { numItems: 50, cursor: null } };
+    const first = await owner.session.query(api.gatewayReceipts.history, filters);
+    expect(first.isDone).toBe(false);
+    expect(first.page).toHaveLength(50);
+    expect(Object.keys(first.page[0]).sort()).toEqual(["model", "provider", "requestId", "settledAt", "status"]);
+    const next = { ...filters, paginationOpts: { numItems: 50, cursor: first.continueCursor } };
+    const second = await owner.session.query(api.gatewayReceipts.history, next);
+    expect(second.isDone).toBe(true);
+    expect(new Set([...first.page, ...second.page].map(row => row.requestId)).size).toBe(51);
+    await expect(other.session.query(api.gatewayReceipts.history, next)).rejects.toThrow("GATEWAY_PROJECT_NOT_FOUND");
+    await expect(owner.session.query(api.gatewayReceipts.history, { ...filters, from: "2026-10-21" }))
+      .rejects.toThrow("INVALID_GATEWAY_RANGE");
+    await t.run(ctx => ctx.db.patch(owner.workspaceId, { retentionDays: 1 }));
+    vi.setSystemTime(now + DAY_MS + 1);
+    // The calendar range overlaps retention, but the first page is already expired.
+    expect(await owner.session.query(api.gatewayReceipts.history, filters)).toMatchObject({ page: [], isDone: true });
+  });
+
   test("isolates tenant projects, scopes, credentials, and exposes audited lifecycle operations", async () => {
     const one = await tenant("one");
     const two = await tenant("two");
@@ -442,6 +500,7 @@ describe("private gateway receipts", () => {
     await expect(manager.action(api.gatewayCredentials.issue, { projectId: one.projectId, name: "Unauthorized reports", scope: "report" }))
       .rejects.toThrow("FORBIDDEN");
     await expect(manager.query(api.gatewayReceipts.list, { projectId: one.projectId, from: day, through: day })).rejects.toThrow("FORBIDDEN");
+    await expect(manager.query(api.gatewayReceipts.history, { projectId: one.projectId, from: day, through: day, paginationOpts })).rejects.toThrow("FORBIDDEN");
     await expect(finance.query(api.gatewayCredentials.list, { projectId: one.projectId })).rejects.toThrow("FORBIDDEN");
     const managerKey = await manager.action(api.gatewayCredentials.issue, { projectId: one.projectId, name: "Authorized writer", scope: "ingest" });
     expect((await write(managerKey.token, [receipt])).status).toBe(200);
@@ -484,6 +543,9 @@ describe("private gateway receipts", () => {
     expect((await read(one.report.token, "/" + receipt.requestId)).status).toBe(404);
     expect(await (await read(one.report.token, `?from=${day}&through=${day}`)).json()).toEqual({ receipts: [], truncated: false });
     expect(await one.session.query(api.gatewayReceipts.get, { projectId: one.projectId, requestId: receipt.requestId })).toBeNull();
+    expect((await one.session.query(api.gatewayReceipts.history, {
+      projectId: one.projectId, from: day, through: day, paginationOpts: { numItems: 50, cursor: null },
+    })).page).toEqual([]);
     expect(await t.mutation(internal.retention.trim, { workspaceId: one.workspaceId })).toMatchObject({ gatewayReceiptsRemoved: 1 });
     expect((await write(one.ingest.token, [{ ...receipt, requestId: "fresh", settledAt: now + 2 * DAY_MS }])).status).toBe(200);
     await t.run(async (ctx) => {

@@ -342,6 +342,11 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
     </p>
     {report.truncated && <p className={styles.hint}>This report reached its receipt limit. Choose a shorter date range to see more detail.</p>}
     {report.groupsTruncated && <p className={styles.hint}>Showing up to 100 providers and 100 models.</p>}
+    {alerts.truncated && (
+      <p className={styles.hint} role="status">
+        <strong>Limited alert coverage.</strong> Provider checks use up to the latest 1,000 receipts per hour. Alerts or pending charges may be incomplete.
+      </p>
+    )}
     <div className={gateway.breakdowns}>
       <GatewayBreakdown label="Daily activity" rows={report.daily} />
       <GatewayBreakdown label="Provider breakdown" rows={report.providers} />
@@ -350,13 +355,19 @@ function GatewayOperations({ projectId, from, through }: { projectId: Id<"projec
         <summary>Operational alerts</summary>
         <p className={styles.hint}>{alerts.evaluatedAt === null
           ? "Alert evaluation pending."
-          : `Last evaluated ${utc(alerts.evaluatedAt)}.`}</p>
+          : `Last evaluated ${utc(alerts.evaluatedAt)}. Up to 50 project alerts appear here, with open alerts first.`}</p>
         {alerts.items.length ? <ul>{alerts.items.map((alert) => (
           <li key={`${alert.key}:${alert.openedAt}`}>
             {rules[alert.rule]} · {alert.provider} · {alert.resolvedAt === undefined ? "Open" : "Resolved"} · {utc(alert.updatedAt)}
+            <p className={styles.hint}>
+              {alert.rule === "provider_errors"
+                ? `${integer.format(alert.observed)}% errors across ${integer.format(alert.samples)} attempts`
+                : alert.rule === "slow_provider"
+                  ? `P95 ${integer.format(alert.observed)} ms across ${integer.format(alert.samples)} samples`
+                  : `${integer.format(alert.observed)} pending ${alert.observed === 1 ? "receipt" : "receipts"}`}
+            </p>
           </li>
-        ))}</ul> : alerts.evaluatedAt !== null ? <p>No alerts have been recorded for this project.</p> : null}
-        {alerts.truncated && <p className={styles.hint}>Alert coverage is limited to the recent evaluation window.</p>}
+        ))}</ul> : alerts.evaluatedAt !== null && !alerts.truncated ? <p>No alerts have been recorded for this project.</p> : null}
       </details>
     </div>
   </section>;
@@ -395,7 +406,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
   const [range, setRange] = useState({ from: lastWeek, through: today });
   const { from, through } = range;
   const exportSearch = new URLSearchParams({ dataset: "gateway-receipts", projectId, from, through });
-  const page = useQuery(api.gatewayReceipts.list, { projectId, ...range, limit: 50 });
+  const history = usePaginatedQuery(api.gatewayReceipts.history, { projectId, ...range }, { initialNumItems: 50 });
   const [requested, selectReceipt] = useState(receiptHint);
   const [search, setSearch] = useState(receiptHint ?? "");
   const [searchError, setSearchError] = useState(false);
@@ -492,13 +503,13 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
         {canExport && <a className="button button-outline" href={`/api/workspace/export?${exportSearch}`}>Export these dates</a>}
       </div>
       <h3 className={gateway.rangeHeading}>Recent receipts</h3>
-      {page === undefined ? (
+      {history.status === "LoadingFirstPage" ? (
         <p className={styles.hint} role="status">Loading settlements…</p>
-      ) : page.receipts.length === 0 ? (
+      ) : history.results.length === 0 && history.status === "Exhausted" ? (
         <div className={styles.empty}><p>No receipts for this project in this range. Change the dates or find a retained receipt by request ID.</p></div>
       ) : (
         <>
-          {page.truncated && <p className={styles.hint}>Showing the latest 50 receipts. Find an older receipt by request ID.</p>}
+          <p className={styles.hint} role="status">{integer.format(history.results.length)} {history.results.length === 1 ? "receipt" : "receipts"} loaded · Newest first</p>
           <div className={`${styles.scroll} ${gateway.desktopTable} ${gateway.receiptsTable} ${gateway.scrollRegion}`} role="region" aria-label="Recent gateway receipts" tabIndex={0}>
             <table className={styles.table}>
               <thead>
@@ -510,7 +521,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
                 </tr>
               </thead>
               <tbody>
-                {page.receipts.map((row) => (
+                {history.results.map((row) => (
                   <tr key={row.requestId}>
                     <td>
                       <ReceiptButton requestId={row.requestId} selected={requested === row.requestId} onSelect={chooseRecentReceipt} />
@@ -525,7 +536,7 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
             </table>
           </div>
           <ul className={gateway.mobileRecords} role="list" aria-label="Recent gateway receipts">
-            {page.receipts.map((row) => (
+            {history.results.map((row) => (
               <li key={row.requestId}>
                 <ReceiptButton requestId={row.requestId} selected={requested === row.requestId} onSelect={chooseRecentReceipt} />
                 <p className={gateway.recordMeta}>{row.resolvedModel ?? row.model} · {row.provider}</p>
@@ -536,6 +547,12 @@ function GatewayReceipts({ projectId, receiptHint, today, canExport }: {
               </li>
             ))}
           </ul>
+          {history.status !== "Exhausted" && (
+            <button type="button" className="button button-outline" disabled={history.status === "LoadingMore"}
+              onClick={() => history.loadMore(50)}>
+              {history.status === "LoadingMore" ? "Loading receipts…" : "Load older receipts"}
+            </button>
+          )}
         </>
       )}
     </section>

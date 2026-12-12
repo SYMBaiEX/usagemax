@@ -124,6 +124,8 @@ export const manageInvitation = action({
       id: args.id,
       allowPending: args.operation === "reconcile",
     });
+    if (args.operation === "resend" && (row.state !== "pending" || row.expiresAt <= Date.now()))
+      throw new ConvexError("INVITATION_NOT_PENDING");
     const sdk = workos();
     if (args.operation === "reconcile") {
       const organizationId = accessReference(identity).organizationId;

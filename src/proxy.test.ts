@@ -82,6 +82,27 @@ describe("public markdown negotiation", () => {
     expect(recovery.headers.get("x-middleware-rewrite")).toBe("https://usagemax.com/not-found.md");
   });
 
+  it.each([
+    ["/builder", "text/markdown"],
+    ["/@builder.md", "text/html"],
+    ["/builder", "*/*"],
+  ])("routes %s directly to the profile handler with %s", async (path, accept) => {
+    const probe = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected probe"));
+    try {
+      const response = await proxy(new NextRequest("https://usagemax.com" + path, { headers: { accept } }));
+      expect(response.headers.get("x-middleware-rewrite")).toBe("https://usagemax.com/profile.md?handle=builder");
+      expect(response.headers.get("cache-control")).toBe("public, max-age=0, s-maxage=5, must-revalidate");
+      expect(probe).not.toHaveBeenCalled();
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
+  it.each(["not-found.md", "profile.md", "AGENTS.md"])("preserves the canonical %s endpoint", async (path) => {
+    const response = await proxy(new NextRequest("https://usagemax.com/" + path, { headers: { accept: "*/*" } }));
+    expect(response.headers.get("x-middleware-rewrite")).toBeNull();
+  });
+
   it("keeps signed-out workspace navigation behind the auth gate", async () => {
     const response = await proxy(new NextRequest("https://usagemax.com/workspace?tab=usage&_rsc=fixture", { headers: { rsc: "1", accept: "*/*" } }));
     expect(response.status).toBe(307);

@@ -11,7 +11,11 @@ const fixture = vi.hoisted(() => ({
   enterprise: false,
   dashboardState: "ready" as "ready" | "loading" | "empty" | "no-history" | "error",
   failedRenewal: false,
+  deletionPending: false,
+  billingStatus: "" as "" | "trialing" | "canceled" | "incomplete",
   candidateStatus: "Exhausted" as "Exhausted" | "CanLoadMore" | "LoadingFirstPage",
+  candidateQuery: vi.fn(),
+  roster: [] as { _id: string; name: string; manager: boolean; joinedAt: number; userId: string }[],
   candidateResults: [] as { userId: string; name: string; email: string }[],
   projectStatus: "Exhausted" as "Exhausted" | "CanLoadMore" | "LoadingFirstPage",
   providerRows: [
@@ -41,6 +45,8 @@ const fixture = vi.hoisted(() => ({
       members: 10,
       teams: 5,
       devices: 25,
+      projects: 20,
+      budgets: 5,
     },
     capabilities: {
       "finance:read": true,
@@ -59,16 +65,19 @@ const fixture = vi.hoisted(() => ({
         _id: "team_platform",
         name: "Platform",
         description: "Agent infrastructure",
+        canManageRoster: true,
       },
       {
         _id: "team_product",
         name: "Product",
         description: "Customer experiences",
+        canManageRoster: false,
       },
       {
         _id: "team_archived",
         name: "Archived team",
         description: "Historical team",
+        canManageRoster: false,
         archivedAt: 1,
       },
     ],
@@ -102,18 +111,26 @@ function readDashboardFixture() {
     recordedDays: empty ? 0 : 2, costTrackedDays: empty ? 0 : 1, recordedRows: empty ? 0 : 3,
     costTrackedRows: empty ? 0 : 2, uncertainCostRows: 0, truncated: false,
   };
+  const analysis = {
+    input: 80_000_000, output: 20_000_000, cacheRead: 100_000_000, cacheWrite: 0, reasoning: 0,
+    other: 0, errors: 2, pricedCost: 48_250_000, pricedTokens: 200_000_000,
+    reported: 0, estimated: 0, equivalent: 48_250_000, uncertain: 0, gaps: [],
+  };
   return {
     current,
+    analysis, previousAnalysis: analysis,
+    previousTrend: [{ day: "2026-08-30", totalTokens: 200_000_000, costMicros: 40_000_000, requests: 480 }],
+    previousGroups: { models: [], sources: [], modelCount: 0, sourceCount: 0 },
     previous: { ...current, startDay: "2026-08-02", endDay: "2026-08-31", totalTokens: 200_000_000 },
     trend: empty ? [] : [
       { day: "2026-09-29", totalTokens: 200_000_000, costMicros: 48_250_000, requests: 576 },
       { day: "2026-09-30", totalTokens: 48_200_000, costMicros: null, requests: 0 },
     ],
     models: empty ? [] : [
-      { model: "gpt-5.6-sol", provider: "openai", totalTokens: 200_000_000, costMicros: 48_250_000, requests: 576 },
-      { model: "swe-2.1", provider: "cognition", totalTokens: 48_200_000, costMicros: null, requests: 0 },
+      { model: "gpt-5.6-sol", provider: "openai", totalTokens: 200_000_000, costMicros: 48_250_000, requests: 576, activeDays: 1, pricedCost: 48_250_000, partialCost: false },
+      { model: "swe-2.1", provider: "cognition", totalTokens: 48_200_000, costMicros: null, requests: 0, activeDays: 1, pricedCost: 0, partialCost: true },
     ],
-    sources: empty ? [] : [{ source: "devin", totalTokens: 48_200_000, costMicros: null, requests: 0 }],
+    sources: empty ? [] : [{ source: "devin", totalTokens: 48_200_000, costMicros: null, requests: 0, activeDays: 1, pricedCost: 0, partialCost: true }],
     modelCount: empty ? 0 : 2, sourceCount: empty ? 0 : 1, breakdownTruncated: false,
     collection: { deviceCount: 3, firstDay: fixture.dashboardState === "no-history" ? null : "2024-02-11", lastDay: "2026-09-30" },
   };
@@ -124,11 +141,14 @@ function readFixtureQuery(reference: Parameters<typeof getFunctionName>[0]) {
     case "workspaces:overview":
       return {
         ...fixture.overview,
+        deletionPending: fixture.deletionPending,
+        ...(fixture.billingStatus ? { billing: { status: fixture.billingStatus, stripeCustomerId: "cus_fixture", seatQuantity: 1, currentPeriodEnd: Date.UTC(2026, 11, 20) } } : {}),
         ...(fixture.failedRenewal ? { billing: { status: "past_due", stripeCustomerId: "cus_fixture" } } : {}),
         policy: {
           ...fixture.overview.policy,
           enterprise: fixture.enterprise,
-          tier: fixture.failedRenewal ? "team" : fixture.overview.policy.tier,
+          maxRetentionDays: fixture.enterprise ? 365 : fixture.failedRenewal || fixture.billingStatus === "trialing" ? 90 : 30,
+          tier: fixture.failedRenewal || fixture.billingStatus === "trialing" ? "team" : fixture.overview.policy.tier,
         },
       };
     case "workspaces:list":
@@ -157,6 +177,11 @@ function readFixtureQuery(reference: Parameters<typeof getFunctionName>[0]) {
         ...result,
         workspaceId: fixture.overview.workspace.id,
         detailCount: empty ? 0 : history ? 2 : 1,
+        analysis: history && !empty ? result.analysis : {
+          input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, other: empty ? 0 : 48_200_000,
+          errors: 0, pricedCost: 0, pricedTokens: 0, reported: 0, estimated: 0, equivalent: 0, uncertain: 0,
+          gaps: empty ? [] : [{ day: "2026-09-30", source: "devin", provider: "cognition", model: "swe-2.1", missing: true, totalTokens: 48_200_000 }],
+        },
         current: {
           ...result.current,
           startDay: history ? "2026-09-01" : "2026-09-30",
@@ -178,6 +203,13 @@ function readFixtureQuery(reference: Parameters<typeof getFunctionName>[0]) {
     }
     case "personal:dashboard":
       return readDashboardFixture();
+    case "personal:overviewUpdates":
+      return {
+        notices: [{ id: "notice", title: "Sync needs attention", createdAt: 1789426800000, kind: "coverage" }],
+        devices: [{ id: "my-device", name: "Work laptop", failed: true }],
+        budgets: [{ id: "track", name: "Monthly engineering", source: "Tracked", thresholdPercent: 80,
+          limitMicros: 12_000_000, observedMicros: 11_000_000, month: new Date().toISOString().slice(0, 7), currency: "USD" }],
+      };
     case "personal:summary":
       return {
         stats: {
@@ -206,6 +238,7 @@ function readFixtureQuery(reference: Parameters<typeof getFunctionName>[0]) {
             currency: "USD",
             amountMicros: 948_450_000,
           },
+          { _id: "euro", basis: "billed", currency: "EUR", amountMicros: 15_000_000 },
         ],
       };
     case "finance:reconciliation":
@@ -229,6 +262,7 @@ function readFixtureQuery(reference: Parameters<typeof getFunctionName>[0]) {
           thresholdPercent: 80,
           enabled: true,
           evaluatedAt: 1789426800000,
+          lastEvaluatedMonth: new Date().toISOString().slice(0, 7),
         },
       ];
     default:
@@ -245,8 +279,10 @@ vi.mock("convex/react", () => ({
   useQuery: readFixtureQuery,
   useQueries: (queries: Record<string, { query: Parameters<typeof getFunctionName>[0] }>) =>
     Object.fromEntries(Object.entries(queries).map(([key, { query }]) => [key, readFixtureQuery(query)])),
-  usePaginatedQuery: (reference: Parameters<typeof getFunctionName>[0]) => {
+  usePaginatedQuery: (reference: Parameters<typeof getFunctionName>[0], args: unknown) => {
     const name = getFunctionName(reference);
+    if (name === "workspaces:teamCandidates") fixture.candidateQuery(args);
+    if (name === "workspaces:teamMembers") return { results: fixture.roster, status: "Exhausted", loadMore: vi.fn() };
     const results =
       name === "personal:usage"
         ? [{
@@ -307,6 +343,14 @@ vi.mock("convex/react", () => ({
                 source: "workos",
               },
             ]
+          : name === "savings:list"
+            ? [
+                { _id: "s1", title: "Cache", state: "measuring", potentialMicros: 15_000_000, currency: "USD", evidence: "Invoice 1" },
+                { _id: "s2", title: "Retries", state: "approved", potentialMicros: 20_000_000, currency: "USD", evidence: "Invoice 2" },
+                { _id: "s3", title: "Unused plan", state: "dismissed", potentialMicros: 9_000_000, currency: "USD", evidence: "Invoice 3" },
+                { _id: "s4", title: "Routing", state: "verified", potentialMicros: 30_000_000, currency: "USD", evidence: "Invoice 4", baseline: "September bill", resultEvidence: "October bill", observedMicros: 25_000_000 },
+                { _id: "s5", title: "Batch", state: "proposed", potentialMicros: 7_000_000, currency: "EUR", evidence: "Invoice 5" },
+              ]
           : name === "finance:entries"
             ? [
                 {
@@ -321,6 +365,11 @@ vi.mock("convex/react", () => ({
                   source: "provider",
                   projectId: "project_201",
                   projectName: "Assigned outside first page",
+                },
+                {
+                  _id: "entry_2", day: "2026-09-14", provider: "openai", account: "Research",
+                  basis: "billed", amountMicros: 15_000_000, currency: "EUR", kind: "usage",
+                  source: "manual", externalKey: "manual:bill-2", note: "Research allocation",
                 },
               ]
             : [];
@@ -353,6 +402,18 @@ describe("workspace product surfaces", () => {
     expect(html).toContain("+24.1%");
     expect(html).toContain("2 / 3 usage rows");
     expect(html).toContain("Daily usage and spend");
+    expect(html).toContain("Token mix");
+    expect(html).toContain("Cost / 1M tokens");
+    expect(html).toContain("$0.241");
+    expect(html).toContain("Change on 1 matched day");
+    expect(html).toContain("Reported errors");
+    expect(html).toContain("Monthly engineering");
+    expect(html).toContain("Threshold reached");
+    expect(html).toContain("Rank models by");
+    expect(html).toContain("Rank sources by");
+    expect(html).toContain("Previous period");
+    expect(html).toContain("Next period");
+    expect(html).toContain("Custom");
     expect(html).toContain("Usage by source");
     expect(html).toContain("Provider charges");
     expect(html).toContain('aria-current="page"');
@@ -366,13 +427,22 @@ describe("workspace product surfaces", () => {
     expect(overview).toContain("from=2026-09-01&amp;through=2026-09-30&amp;source=devin#usage-history");
     expect(overview).toContain("from=2026-09-01&amp;through=2026-09-30&amp;section=provider-usage#provider-usage");
     expect(overview).toContain("Export NDJSON");
+    expect(overview).toContain("Export CSV");
+    expect(overview).toContain("from=2026-09-30&amp;through=2026-09-30&amp;model=swe-2.1&amp;source=devin#usage-history");
     const history = renderToStaticMarkup(<Workspace tab="Usage" usageFilters={{
       from: "2026-09-01", through: "2026-09-30", model: "swe-2.1", source: "devin",
     }} />);
     expect(history).toContain("dataset=daily&amp;from=2026-09-01&amp;through=2026-09-30&amp;model=swe-2.1&amp;source=devin");
     expect(history).toMatch(/<option value="devin" selected="">/);
+    expect(history).toContain("model=swe-2.1&amp;source=devin&amp;format=csv");
     expect(workspaceRoute({ tab: "usage", from: "2026-09-01", through: "2026-09-30", section: "provider-usage" }).href)
       .toBe("/workspace?tab=usage&from=2026-09-01&through=2026-09-30&section=provider-usage#provider-usage");
+  });
+  test("offers spreadsheets only for supported export types", () => {
+    const html = renderToStaticMarkup(<Workspace tab="Settings" />);
+    expect(html).toContain("dataset=models&amp;format=csv");
+    expect(html).not.toContain("dataset=telemetry&amp;format=csv");
+    expect(html).toContain("Download Telemetry as NDJSON");
   });
   test("groups workspace navigation while hiding sections the current role cannot use", () => {
     const access = fixture.overview.capabilities["finance:read"];
@@ -384,6 +454,10 @@ describe("workspace product surfaces", () => {
       expect(html).toContain('aria-label="Analytics"');
       expect(html).toContain('href="/workspace?tab=teams"');
       expect(html).not.toContain('href="/workspace?tab=usage"');
+      expect(html).toContain("Latest unread notifications");
+      expect(html).toContain("Sync needs attention");
+      expect(html).not.toContain("Monthly engineering");
+      expect(html).not.toContain("Export CSV");
       expect(renderToStaticMarkup(<Workspace tab="Usage" />)).not.toContain("Model pricing");
       expect(html).not.toContain('href="/workspace/gateway"');
     } finally {
@@ -441,13 +515,62 @@ describe("workspace product surfaces", () => {
     fixture.enterprise = false;
     fixture.failedRenewal = true;
     try {
-      const page = renderToStaticMarkup(<Workspace tab="Billing" />);
+      const page = renderToStaticMarkup(<Workspace tab="Billing" billingStatus="success" />);
       expect(page).toContain("<strong>Team</strong>");
       expect(page).toContain("<strong>Past due</strong>");
       expect(page).toContain("Payment failed. Use Manage billing");
+      expect(page).not.toContain("Your Team plan is active.");
+      expect(page).toContain("Up to 90 days");
       expect(page).not.toContain("Start Team plan");
     } finally {
       fixture.failedRenewal = false;
+      fixture.enterprise = enterprise;
+    }
+  });
+
+  test("shows flat plan limits, trial dates and restart actions for the current billing state", () => {
+    const enterprise = fixture.enterprise;
+    fixture.enterprise = false;
+    try {
+      fixture.billingStatus = "trialing";
+      const trial = renderToStaticMarkup(<Workspace tab="Billing" />);
+      expect(trial).toContain("Trial ends");
+      expect(trial).toContain("Dec 20, 2026");
+      expect(trial).toContain("Member limit");
+      expect(trial).not.toContain("Billed seats");
+      expect(renderToStaticMarkup(<Workspace tab="Settings" />)).toContain('min="1" max="90"');
+      fixture.billingStatus = "incomplete";
+      const incomplete = renderToStaticMarkup(<Workspace tab="Billing" billingStatus="success" />);
+      expect(incomplete).toContain("Checkout needs another payment step.");
+      expect(incomplete).not.toContain("Awaiting confirmation");
+      expect(incomplete).not.toContain("Start Team plan");
+      fixture.billingStatus = "canceled";
+      const canceled = renderToStaticMarkup(<Workspace tab="Billing" billingStatus="success" />);
+      expect(canceled).toContain("Start Team plan");
+      expect(canceled).not.toContain("Dec 20, 2026");
+      fixture.deletionPending = true;
+      const pending = renderToStaticMarkup(<Workspace tab="Billing" />);
+      expect(pending).toContain("Review account deletion");
+      expect(pending).toContain("Manage billing");
+      expect(pending).not.toContain("Start Team plan");
+    } finally {
+      fixture.billingStatus = "";
+      fixture.deletionPending = false;
+      fixture.enterprise = enterprise;
+    }
+  });
+
+  test("keeps a longer retention setting available on a downgraded workspace", () => {
+    const enterprise = fixture.enterprise;
+    fixture.enterprise = false;
+    fixture.overview.workspace.retentionDays = 90;
+    try {
+      const settings = renderToStaticMarkup(<Workspace tab="Settings" />);
+      expect(settings).toContain("Keep 90 days");
+      expect(settings).toContain("Keep the existing period or choose 1–30 days.");
+      expect(settings).not.toContain('<option value="31">31</option>');
+    } finally {
+      fixture.overview.workspace.retentionDays = 30;
       fixture.enterprise = enterprise;
     }
   });
@@ -464,6 +587,42 @@ describe("workspace product surfaces", () => {
     const readOnly = renderToStaticMarkup(<Ledger overview={overview} />);
     expect(readOnly).toContain("Assigned outside first page");
     expect(readOnly).not.toContain("Change project");
+  });
+
+  test("ledger supports CSV export, currency comparison and correction of manual records only", () => {
+    const page = renderToStaticMarkup(<Workspace tab="Ledger" />);
+    expect(page).toContain("dataset=ledger&amp;format=csv");
+    expect(page).toContain("Compare currency");
+    expect(page).toContain("Record ID · bill-2");
+    expect(page).toContain("Research allocation");
+    expect(page).toContain("Edit openai record");
+    expect(page).not.toContain("Edit anthropic record");
+    const overview = {
+      ...fixture.overview,
+      capabilities: { ...fixture.overview.capabilities, "finance:manage": false, "data:export": false },
+    } as unknown as Parameters<typeof Ledger>[0]["overview"];
+    const readOnly = renderToStaticMarkup(<Ledger overview={overview} />);
+    expect(readOnly).not.toContain("Edit openai record");
+    expect(readOnly).not.toContain("dataset=ledger");
+  });
+
+  test("monthly budget exposes current headroom and restricts editing to managers", () => {
+    const page = renderToStaticMarkup(<Budgets editable />);
+    expect(page).toContain("$252.00 remaining");
+    expect(page).toContain("Edit September research");
+    expect(page).toContain("Unpriced usage is excluded");
+    expect(renderToStaticMarkup(<Budgets editable={false} />)).not.toContain("Edit September research");
+  });
+
+  test("savings separates open potential by currency and excludes dismissed and verified actions", () => {
+    const page = renderToStaticMarkup(<Workspace tab="Savings" />);
+    expect(page).toContain("Savings by currency");
+    expect(page).toContain("$35.00");
+    expect(page).toContain("€7.00");
+    expect(page).toContain("$25.00");
+    expect(page).toContain("Baseline · September bill");
+    expect(page).toContain("Result · October bill");
+    expect(page).not.toContain('<option value="verified">');
   });
 
   test("team management opens the active team and explains empty membership states", () => {
@@ -496,6 +655,16 @@ describe("workspace product surfaces", () => {
         "teams:manage": true,
       },
     } as unknown as Parameters<typeof Teams>[0]["overview"];
+    fixture.roster = [
+      { _id: "r1", userId: "user_fixture", name: "Ada", manager: true, joinedAt: 1 },
+      { _id: "r2", userId: "user_member", name: "Lin", manager: false, joinedAt: 2 },
+    ];
+    const readOnly = { ...managerOnly, teams: [managerOnly.teams[1]] };
+    const readOnlyHtml = renderToStaticMarkup(<Teams overview={readOnly} />);
+    expect(fixture.candidateQuery).toHaveBeenLastCalledWith("skip");
+    expect(readOnlyHtml).toContain("Only this team’s managers");
+    expect(readOnlyHtml).not.toContain("Add to team");
+    expect(readOnlyHtml).not.toContain("Remove from team");
     fixture.candidateResults = [
       {
         userId: "user_candidate",
@@ -504,10 +673,14 @@ describe("workspace product surfaces", () => {
       },
     ];
     const managerHtml = renderToStaticMarkup(<Teams overview={managerOnly} />);
+    expect(fixture.candidateQuery).toHaveBeenLastCalledWith({ teamId: "team_platform" });
+    expect(managerHtml).toContain("Remove Lin from Platform");
+    expect(managerHtml).not.toContain("Remove Ada from Platform");
     expect(managerHtml).toContain("Add to team");
     expect(managerHtml).not.toContain("Team manager");
     expect(managerHtml).toContain("Priya Shah · priya@example.com");
     fixture.candidateResults = [];
+    fixture.roster = [];
   });
   test("project pages and sparse team-candidate pages keep pagination available", () => {
     fixture.projectStatus = "CanLoadMore";

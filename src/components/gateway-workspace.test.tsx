@@ -16,6 +16,7 @@ const fixture = vi.hoisted(() => ({
   evals: { runs: [] } as FunctionReturnType<typeof api.gatewayEvals.list>,
   reportCharges: [1] as Array<number | null>,
   omitChargeCoverage: false,
+  alerts: { items: [], evaluatedAt: null, truncated: false } as FunctionReturnType<typeof api.gatewayOperations.workspaceReport>["alerts"],
   credentials: [] as { _id: string; name: string; keyPrefix: string; revokedAt: number | null; scope: "ingest" | "report"; lastSuccessAt: number | null }[],
   receipt: {
     requestId: "request:123",
@@ -59,6 +60,9 @@ vi.mock("convex/react", () => ({
   useMutation: () => vi.fn(),
   usePaginatedQuery: (reference: Parameters<typeof getFunctionName>[0], args: unknown) => {
     fixture.calls.push({ name: getFunctionName(reference), args });
+    if (getFunctionName(reference) === "gatewayReceipts:history") {
+      return { results: [fixture.receipt], status: "CanLoadMore", loadMore: vi.fn() };
+    }
     return { results: fixture.projects, status: "Exhausted", loadMore: vi.fn() };
   },
   useQuery: (reference: Parameters<typeof getFunctionName>[0], args: unknown) => {
@@ -69,7 +73,6 @@ vi.mock("convex/react", () => ({
       case "account:session": return { profile: {} };
       case "workspaces:overview": return { capabilities: fixture.capabilities, policy: { enterprise: false }, workspace: { id: "workspace1", name: "Platform" } };
       case "gatewayCredentials:project": return fixture.linkedProject;
-      case "gatewayReceipts:list": return { receipts: [fixture.receipt], truncated: true };
       case "gatewayReceipts:get": return fixture.receipt;
       case "gatewayOperations:workspaceReport": {
         const report = aggregateGateway(fixture.reportCharges.map((customerChargeNanos) => ({
@@ -79,7 +82,7 @@ vi.mock("convex/react", () => ({
           limit: 2000,
           ...report,
           overall: { ...report.overall, chargeCovered: fixture.omitChargeCoverage ? undefined : report.overall.chargeCovered },
-          alerts: { items: [], evaluatedAt: null, truncated: false },
+          alerts: fixture.alerts,
         };
       }
       case "gatewayEvals:list": return fixture.evals;
@@ -98,6 +101,7 @@ beforeEach(() => {
   fixture.evals = { runs: [] };
   fixture.reportCharges = [1];
   fixture.omitChargeCoverage = false;
+  fixture.alerts = { items: [], evaluatedAt: null, truncated: false };
   fixture.credentials = [];
   fixture.calls.length = 0;
 });
@@ -120,7 +124,11 @@ describe("private gateway workspace", () => {
       name: "gatewayReceipts:get",
       args: { projectId: "project1", requestId: "request:123" },
     });
-    expect(view).toContain("Showing the latest 50 receipts");
+    expect(fixture.calls).toContainEqual({
+      name: "gatewayReceipts:history",
+      args: { projectId: "project1", from: "2026-11-15", through: "2026-11-21" },
+    });
+    expect(view).toContain("Load older receipts");
     expect(view).toContain("Apply dates");
     expect(view).not.toContain("Export these dates");
     expect(view).toContain("Provider breakdown");
@@ -141,6 +149,28 @@ describe("private gateway workspace", () => {
     expect(view).toContain('href="#gateway-evals">Evaluations</a>');
     expect(view).toContain('dataset=gateway-receipts&amp;projectId=project1&amp;from=2026-11-15&amp;through=2026-11-21">Export these dates</a>');
     expect(view.indexOf("Settlements from 2026-11-15 through 2026-11-21 UTC.")).toBeLessThan(view.indexOf("Export these dates"));
+  });
+
+  test("warns above the collapsed alerts when coverage is incomplete and preserves observed findings", () => {
+    const now = fixture.receipt.settledAt;
+    fixture.alerts.evaluatedAt = now;
+    expect(render()).toContain("No alerts have been recorded for this project.");
+    fixture.alerts.truncated = true;
+    const partial = render();
+    expect(partial).not.toContain("No alerts have been recorded");
+    expect(partial).toContain("Limited alert coverage.");
+    expect(partial).toContain("1,000 receipts per hour");
+    expect(partial.indexOf("Limited alert coverage.")).toBeLessThan(partial.indexOf("Operational alerts"));
+    fixture.alerts.items = [
+      { key: "provider_errors|test", rule: "provider_errors", provider: "test", samples: 5, observed: 20, openedAt: now, updatedAt: now },
+      { key: "slow_provider|test", rule: "slow_provider", provider: "test", samples: 10, observed: 5200, openedAt: now, updatedAt: now },
+      { key: "billing_pending|test", rule: "billing_pending", provider: "test", samples: 1, observed: 1, openedAt: now, updatedAt: now },
+    ];
+    const findings = render();
+    expect(findings).toContain("20% errors across 5 attempts");
+    expect(findings).toContain("P95 5,200 ms across 10 samples");
+    expect(findings).toContain("1 pending receipt");
+    expect(findings).toContain("Limited alert coverage.");
   });
 
   test("keeps receipt and active key actions available in the narrow layouts", () => {

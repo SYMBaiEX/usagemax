@@ -15,19 +15,20 @@ export async function POST(request: Request) {
   const { user, accessToken } = await withAuth();
   if (!user || !accessToken)
     return fail("unauthorized", 401);
-  const plan = new URL(request.url).searchParams.get("plan") ?? "team";
+  const params = new URL(request.url).searchParams;
+  const plan = params.get("plan") ?? "team";
   if (plan !== "team")
     return fail("unsupported_plan", 400);
   try {
     const options = { token: accessToken };
-    const overview = await fetchQuery(api.workspaces.overview, { section: "shell" }, options);
-    if (!overview.capabilities["billing:manage"]) return fail("billing_access_required", 403);
-    const existing = await fetchQuery(api.billing.get, {}, options);
-    if (
-      existing?.stripeSubscriptionId
-      && existing.status !== "inactive"
-      && existing.status !== "canceled"
-    )
+    const overview = await fetchQuery(api.workspaces.overview, { section: "billing" }, options);
+    if (!overview.capabilities["billing:manage"] || !overview.capabilities["billing:read"])
+      return fail("billing_access_required", 403);
+    if (params.has("workspace") && params.get("workspace") !== overview.workspace.id)
+      return fail("billing_workspace_changed", 409);
+    if (overview.deletionPending) return fail("account_deletion_pending", 409);
+    const existing = overview.billing;
+    if (overview.policy.tier !== "free" || (existing && existing.status !== "inactive" && existing.status !== "canceled"))
       return fail("billing_already_started", 409);
     const stripe = stripeClient();
     const price = stripePriceId("team");
@@ -88,6 +89,7 @@ export async function POST(request: Request) {
     if (!session.url) return fail("checkout_unavailable", 503);
     return NextResponse.redirect(session.url, 303);
   } catch (error) {
+    if (String(error).includes("ACCOUNT_DELETION_PENDING")) return fail("account_deletion_pending", 409);
     const code = String(error).includes("stripe_price_not_configured")
       ? "billing_plan_not_configured"
       : String(error).includes("stripe_not_configured")

@@ -1,6 +1,6 @@
 import { ConvexError, v } from "convex/values";
 import { internalMutation, mutation, query } from "./_generated/server";
-import { audit, requireWorkspaceAccess } from "./account";
+import { activePersonalDeletion, audit, requireWorkspaceAccess } from "./account";
 
 const billingStatus = v.union(
   v.literal("inactive"),
@@ -120,6 +120,8 @@ export const setCustomer = mutation({
       ))
     )
       throw new ConvexError("INVALID_BILLING_PROOF");
+    if (await activePersonalDeletion(ctx, workspace))
+      throw new ConvexError("ACCOUNT_DELETION_PENDING");
     const existing = await ctx.db
       .query("workspaceBilling")
       .withIndex("by_workspaceId", (q) => q.eq("workspaceId", workspace._id))

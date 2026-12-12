@@ -29,6 +29,7 @@ export function productPolicy(plan: string) {
   return {
     tier: enterprise ? ("enterprise" as const) : paidTeam ? ("team" as const) : ("free" as const),
     enterprise,
+    maxRetentionDays: enterprise ? 365 : paidTeam ? 90 : 30,
     members: enterprise ? 10_000 : paidTeam ? 100 : 10,
     teams: enterprise ? 500 : paidTeam ? 50 : 5,
     projects: enterprise ? 2_000 : paidTeam ? 200 : 20,

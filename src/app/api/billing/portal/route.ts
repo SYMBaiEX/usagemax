@@ -16,12 +16,15 @@ export async function POST(request: Request) {
     return fail("unauthorized", 401);
   try {
     const options = { token: accessToken };
-    const overview = await fetchQuery(api.workspaces.overview, { section: "shell" }, options);
-    if (!overview.capabilities["billing:manage"]) return fail("billing_access_required", 403);
-    const billing = await fetchQuery(api.billing.get, {}, options);
+    const params = new URL(request.url).searchParams;
+    const { workspace, capabilities, billing } = await fetchQuery(api.workspaces.overview, { section: "billing" }, options);
+    if (!capabilities["billing:manage"] || !capabilities["billing:read"])
+      return fail("billing_access_required", 403);
+    if (params.has("workspace") && params.get("workspace") !== workspace.id)
+      return fail("billing_workspace_changed", 409);
     if (!billing?.stripeCustomerId)
       return fail("billing_not_started", 409);
-    const destination = new URL(request.url).searchParams.get("flow") === "account" ? billingAccountHref : billingWorkspaceHref;
+    const destination = params.get("flow") === "account" ? billingAccountHref : billingWorkspaceHref;
     const session = await stripeClient().billingPortal.sessions.create({
       customer: billing.stripeCustomerId,
       return_url: `${origin}${destination}`,

@@ -31,6 +31,7 @@ describe("WorkOS lifecycle events", () => {
       tokenIdentifier: "https://api.workos.com/|user_01WEBHOOKMEMBER",
       org_id: "org_01WEBHOOK",
       role: "member",
+      permissions: ["finance:read"],
     });
     await member.mutation(api.account.ensureProfile, { handle: "ignored" });
     expect((await member.query(api.account.current, {}))?.profile?.handle).toBe("webhook-org");
@@ -97,7 +98,7 @@ describe("WorkOS lifecycle events", () => {
       const receipts = await ctx.db.query("workosEventReceipts").collect();
       return { membership, receipts };
     });
-    expect(stored.membership).toMatchObject({ status: "active", role: "viewer", source: "directory" });
+    expect(stored.membership).toMatchObject({ status: "active", role: "viewer", source: "directory", permissions: [] });
     expect(stored.receipts).toHaveLength(3);
   });
 
@@ -153,6 +154,7 @@ describe("WorkOS lifecycle events", () => {
       org_id: "org_01DIRECTORY",
       role: "member",
       email: "member@example.com",
+      permissions: ["finance:read"],
     });
     await member.mutation(api.account.ensureProfile, { handle: "ignored" });
 
@@ -193,7 +195,17 @@ describe("WorkOS lifecycle events", () => {
         : null;
       return { membership, directoryUser };
     });
-    expect(active.membership).toMatchObject({ source: "directory", directoryId: "directory_01DIRECTORY", status: "active" });
+    expect(active.membership).toMatchObject({ source: "directory", directoryId: "directory_01DIRECTORY", status: "active", permissions: [] });
+    await t.withIdentity({
+      subject: "user_01DIRECTORYMEMBER",
+      issuer: "https://api.workos.com/",
+      tokenIdentifier: "https://api.workos.com/|user_01DIRECTORYMEMBER",
+      org_id: "org_01DIRECTORY",
+      role: "member", email: "member@example.com", permissions: ["collectors:self"], iat: 1_800_000_000_002,
+    }).mutation(api.workspaces.bootstrap, {});
+    expect(await t.run((ctx) => ctx.db.get(active.membership!._id))).toMatchObject({
+      source: "directory", permissions: ["collectors:self"],
+    });
     expect(active.directoryUser).toMatchObject({ email: "member@example.com", state: "active" });
 
     await expect(t.mutation(internal.workos.applyDirectoryEvent, {

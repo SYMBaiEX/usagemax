@@ -10,12 +10,12 @@ export const check = internalMutation({
       .paginate({ numItems: 100, cursor: args.cursor ?? null });
     const now = Date.now();
     for (const collector of page.page) {
-      if (
-        collector.revokedAt ||
-        !collector.lastSuccessAt ||
-        now - collector.lastSuccessAt < 48 * 3_600_000
-      )
-        continue;
+      if (collector.revokedAt !== undefined) continue;
+      const initial = collector.lastSuccessAt === undefined;
+      // A newly minted, unused credential is not a stalled sync. Repeated
+      // failures must not keep moving the first-upload deadline forward.
+      if (initial && !collector.lastSeenAt && !collector.lastFailureAt && !collector.lastSyncPhase) continue;
+      if (now - (collector.lastSuccessAt ?? collector.createdAt) < 48 * 3_600_000) continue;
       const workspace = await ctx.db.get(collector.workspaceId);
       const userId = collector.ownerUserId ?? workspace?.ownerId;
       if (!workspace || workspace.accessDisabledAt || !userId) continue;
@@ -32,7 +32,7 @@ export const check = internalMutation({
         .unique();
       if (preferences?.notificationCoverage === false) continue;
       // Once per unchanged successful sync, not an endless daily warning.
-      const dedupeKey = `coverage:${collector._id}:${collector.lastSuccessAt}`;
+      const dedupeKey = `coverage:${collector._id}:${collector.lastSuccessAt ?? "initial"}`;
       if (
         await ctx.db
           .query("notifications")
@@ -47,9 +47,10 @@ export const check = internalMutation({
         userId,
         dedupeKey,
         kind: "coverage",
-        title: `${collector.name} has not synced recently`,
-        detail:
-          "No successful upload in at least 48 hours. This can simply mean the computer is offline or unused; it is not proof of missing usage. Run UsageMax there when you want a refresh.",
+        title: initial ? `${collector.name} has not completed its first sync` : `${collector.name} has not synced recently`,
+        detail: initial
+          ? "The collector was created at least 48 hours ago and has contacted UsageMax, but no upload has completed. Check its sync status and run UsageMax again on that computer."
+          : "No successful upload in at least 48 hours. The computer may be offline or unused. Run UsageMax there when you want a refresh.",
         createdAt: now,
       });
     }

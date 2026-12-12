@@ -392,6 +392,7 @@ describe("workspace lifecycle and import safety", () => {
     const t = convexTest(schema, modules);
     const session = t.withIdentity(identity);
     await session.mutation(api.account.ensureProfile, { handle: "billing-delete" });
+    const profile = (await session.query(api.account.current, {}))?.profile;
     const overview = await session.query(api.workspaces.overview, {});
     const billingId = await t.run((ctx) => ctx.db.insert("workspaceBilling", {
       workspaceId: overview.workspace.id,
@@ -414,6 +415,9 @@ describe("workspace lifecycle and import safety", () => {
       confirmation: "delete my account",
     });
     const request = (await t.run((ctx) => ctx.db.query("accountDeletionRequests").first()))!;
+    expect((await session.query(api.account.current, {}))?.deletionRequest).toMatchObject({
+      subscriptionStillOpen: true, waitingForBillingCancellation: false, canCancel: true,
+    });
     await t.run((ctx) => ctx.db.patch(request._id, { scheduledFor: Date.now() - 1 }));
 
     await t.mutation(internal.account.processAccountDeletion, {
@@ -431,13 +435,15 @@ describe("workspace lifecycle and import safety", () => {
       status: "active",
       stripeSubscriptionId: "sub_fixture",
     });
-    expect(await t.run((ctx) => ctx.db.get(overview.workspace.id))).not.toBeNull();
+    expect(await t.run((ctx) => ctx.db.get(overview.workspace.id))).toMatchObject({ name: overview.workspace.name });
+    expect((await session.query(api.account.current, {}))?.profile?.displayName).toBe(profile?.displayName);
     expect((await t.run((ctx) => ctx.db.get(request._id)))?.stage).toBe("workspaceBilling");
     expect(await t.run((ctx) => ctx.db.get(webhookEventId))).toMatchObject({
       workspaceId: overview.workspace.id,
     });
     expect((await session.query(api.account.current, {}))?.deletionRequest).toMatchObject({
       waitingForBillingCancellation: true,
+      canCancel: true,
       billingPortalAvailable: true,
     });
 
@@ -446,6 +452,9 @@ describe("workspace lifecycle and import safety", () => {
       waitingForBillingCancellation: false,
       billingCancellationConfirmed: true,
     });
+    await t.mutation(internal.account.processAccountDeletion, { requestId: request._id });
+    expect((await session.query(api.account.current, {}))?.deletionRequest?.canCancel).toBe(false);
+    await expect(session.mutation(api.account.cancelAccountDeletion, {})).rejects.toThrow("ACCOUNT_ERASURE_STARTED");
     for (let i = 0; i < 80; i++) {
       await t.mutation(internal.account.processAccountDeletion, { requestId: request._id });
       if ((await t.run((ctx) => ctx.db.get(request._id)))?.completedAt) break;
@@ -458,6 +467,56 @@ describe("workspace lifecycle and import safety", () => {
       type: "customer.subscription.updated",
     });
     expect(retainedEvent?.workspaceId).toBeUndefined();
+  });
+
+  test("counts pending invitations against Free and Team capacity with the correct plan error", async () => {
+    const t = convexTest(schema, modules);
+    const organizationId = "org_plan_invitations";
+    const session = t.withIdentity({ ...identity, org_id: organizationId, role: "owner" });
+    await session.mutation(api.account.ensureProfile, { handle: "invitation-owner" });
+    const { userId, workspace } = await session.query(api.workspaces.overview, {});
+    const reserve = () => t.mutation(internal.workspaces.reserveInvitation, {
+      access: {
+        identityKey: identity.tokenIdentifier, subject: identity.subject, organizationId,
+        roles: ["owner"], permissions: [], permissionsAuthoritative: false,
+      },
+      email: "one-more@example.com", role: "member", externalId: "one-more",
+    });
+    const reserveFixtures = (from: number, to: number) => t.run(async (ctx) => {
+      for (let i = from; i < to; i++) {
+        await ctx.db.insert("workspaceInvitations", {
+          workspaceId: workspace.id, externalId: `inv_${i}`, email: `invite-${i}@example.com`,
+          role: "member", state: "pending", expiresAt: Date.now() + 86_400_000,
+          invitedBy: userId, createdAt: Date.now(), updatedAt: Date.now(),
+        });
+      }
+    });
+    await reserveFixtures(1, 10);
+    await expect(reserve()).rejects.toThrow("FREE_WORKSPACE_MEMBER_LIMIT");
+    await t.run(ctx => ctx.db.patch(workspace.id, { plan: "pro" }));
+    await reserveFixtures(10, 100);
+    await expect(reserve()).rejects.toThrow("TEAM_WORKSPACE_MEMBER_LIMIT");
+    // Expired rows sort before current reservations in the old email index.
+    // Even after downgrade the signed-in owner and nine live invites fill Free.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(workspace.id, { plan: "team" });
+      const invites = await ctx.db.query("workspaceInvitations").take(100);
+      for (const invite of invites.slice(0, 90)) {
+        await ctx.db.patch(invite._id, { email: `expired-${invite.email}`, expiresAt: Date.now() - 1 });
+      }
+    });
+    await expect(reserve()).rejects.toThrow("FREE_WORKSPACE_MEMBER_LIMIT");
+    const invitationPage = await session.query(api.workspaces.invitations, { paginationOpts: { cursor: null, numItems: 10 } });
+    expect(invitationPage.page.every((row) => row.state === "expired")).toBe(true);
+    await t.run(async (ctx) => {
+      const reservation = await ctx.db.query("workspaceInvitations")
+        .withIndex("by_workspaceId_and_state_and_expiresAt", (q) =>
+          q.eq("workspaceId", workspace.id).eq("state", "pending").gt("expiresAt", Date.now()),
+        ).first();
+      await ctx.db.patch(reservation!._id, { state: "revoked" });
+    });
+    await reserve();
+    await expect(reserve()).rejects.toThrow("INVITATION_ALREADY_PENDING");
   });
 
   test("archived teams cannot be selected for new invitations or project assignments", async () => {

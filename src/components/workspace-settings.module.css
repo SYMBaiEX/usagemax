@@ -72,7 +72,7 @@
   list-style: none;
 }
 
-.exportList a,
+.exportList li,
 .notification {
   display: flex;
   min-width: 0;
@@ -86,8 +86,10 @@
 }
 
 .exportList a {
-  margin-inline: -4px;
-  padding-inline: 4px;
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  padding-inline: 6px;
 }
 
 .exportList a:hover {
@@ -99,7 +101,7 @@
   display: block;
 }
 
-.exportList a > span:first-child,
+.exportList li > span:first-child,
 .notification > div {
   flex: 1 1 155px;
   min-width: 0;
@@ -115,7 +117,7 @@
   line-height: 1.5;
 }
 
-.exportAction {
+.exportList a {
   color: var(--orange-dark);
   font-size: 12px;
   font-weight: 650;

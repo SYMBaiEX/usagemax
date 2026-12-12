@@ -1,6 +1,6 @@
 import { fetchQuery } from "convex/nextjs";
 import { api } from "../../../../../../convex/_generated/api";
-import { apiResponse } from "@/lib/api-response";
+import { apiError, apiResponse } from "@/lib/api-response";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +20,7 @@ export async function GET(request: Request, context: { params: Promise<{ handle:
       response.headers.set("cache-control", "no-store");
       return response;
     }
-    throw error;
+    return apiError("service_unavailable", 503);
   }
 }
 

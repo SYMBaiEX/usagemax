@@ -200,7 +200,9 @@ export const evaluateAlerts = internalMutation({
     for (const row of providers) {
       const add = (rule: typeof gatewayFinding.type.rule, samples: number, observed: number) =>
         findings.push({ key: rule + "|" + row.key, rule, provider: row.key, samples, observed });
-      if (truncated) continue;
+      // Evaluate the newest bounded sample even on busy projects. The
+      // report marks limited coverage and an incomplete window cannot
+      // establish recovery for providers absent from the sample.
       if (row.providerAttempts >= 5 && row.providerErrors / row.providerAttempts >= 0.2)
         add("provider_errors", row.providerAttempts, Math.round(row.providerErrors / row.providerAttempts * 100));
       if (row.providerLatency && row.providerLatency.samples >= 5 && row.providerLatency.p95 >= 5000)

@@ -76,6 +76,8 @@ Each breakdown includes `chargeCovered`, the number of receipts that report a cu
 
 Gateway alerts evaluate every five minutes. A provider triggers an error alert at a 20% attempt error rate, or a latency alert at 5 seconds p95, over at least five measured attempts in the previous hour. Pending billing alerts remain open while pending receipts exist within retention. The response includes open and resolved incidents and the last evaluation time.
 
+High-volume projects use the latest 1,000 receipts within the hour and up to 100 provider groups. The pending-billing check separately reads up to 1,000 pending receipts. A limited sample can open an alert. A partial check keeps existing alerts open until a complete check can confirm recovery. `alerts.truncated` signals limited evaluation or alert history.
+
 Workspace members with finance and data export access can use **Export receipts** in the Gateway dashboard. The NDJSON download contains the latest retained revision of each request for the selected project and applied UTC dates. A completion marker at the end confirms that the live export finished.
 
 The [OpenAPI document](https://usagemax.com/openapi.json) describes the private gateway operations. The repository includes a [TypeScript server client](https://github.com/SYMBaiEX/usagemax/tree/main/packages/gateway-client) with generated contract types.

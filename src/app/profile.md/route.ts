@@ -1,6 +1,7 @@
 import { fetchQuery } from "convex/nextjs";
 
 import { api } from "../../../convex/_generated/api";
+import { trackedCost } from "../../../convex/lib";
 
 export const dynamic = "force-dynamic";
 
@@ -55,7 +56,7 @@ function notFound(handle: string) {
   return new Response(body, {
     status: 404,
     headers: {
-      "cache-control": "public, max-age=60, stale-while-revalidate=300",
+      "cache-control": "no-store",
       "content-type": "text/markdown; charset=utf-8",
       vary: "Accept, User-Agent",
     },
@@ -64,7 +65,7 @@ function notFound(handle: string) {
 
 function responseHeaders(handle: string) {
   return {
-    "cache-control": "public, max-age=60, stale-while-revalidate=300",
+    "cache-control": "public, max-age=0, s-maxage=5, must-revalidate",
     "content-type": "text/markdown; charset=utf-8",
     link: `<${origin}/${encodeURIComponent(handle)}>; rel="canonical", <${origin}/${encodeURIComponent(handle)}.md>; rel="alternate"; type="text/markdown"`,
     vary: "Accept, User-Agent",
@@ -85,7 +86,11 @@ export async function GET(request: Request) {
   }
   if (!/^[a-z0-9_-]{1,80}$/.test(handle)) return notFound(handle || "unknown");
 
-  const profile = await fetchQuery(api.public.profile, { handle });
+  const profile = await fetchQuery(api.public.profile, { handle }).catch(() => undefined);
+  if (profile === undefined) return new Response("# Profile temporarily unavailable\n", {
+    status: 503,
+    headers: { "cache-control": "no-store", "retry-after": "60", "content-type": "text/markdown; charset=utf-8" },
+  });
   if (!profile?.stats) return notFound(handle);
 
   const { profile: identity, stats, models } = profile;
@@ -93,7 +98,7 @@ export async function GET(request: Request) {
   const displayName = identity.displayName || identityHandle;
   const description = `Public UsageMax AI usage profile for @${identityHandle}.`;
   const modelRows = models.length
-    ? models.map((model, index) => `| ${index + 1} | ${markdownText(model.provider)} | ${markdownText(model.model)} | ${formatInteger(model.totalTokens)} | ${formatCost(model.costMicros)} |`).join("\n")
+    ? models.map((model, index) => `| ${index + 1} | ${markdownText(model.provider)} | ${markdownText(model.model)} | ${formatInteger(model.totalTokens)} | ${formatCost(trackedCost(model))} |`).join("\n")
     : "| — | — | No model totals reported | — | — |";
   const markdown = `---
 title: "@${markdownText(identityHandle)} · UsageMax profile"
@@ -113,7 +118,7 @@ Public, opt-in aggregate usage from UsageMax. Prompts, completions, source code,
 | Measure | Value |
 | --- | --- |
 | Total tokens | ${formatInteger(stats.totalTokens)} |
-| Tracked spend | ${formatCost(stats.totalCostMicros)} |
+| Tracked spend | ${formatCost(trackedCost({ costMicros: stats.totalCostMicros, costBasis: stats.costBasis }))} |
 | Active days | ${formatInteger(stats.activeDays)} |
 | Sessions | ${formatInteger(stats.sessions)} |
 | Devices | ${formatInteger(stats.deviceCount)} |
@@ -142,17 +147,8 @@ This markdown representation is a read-only convenience for agents and documenta
   return new Response(markdown, { headers: responseHeaders(identityHandle) });
 }
 
+// Match GET visibility, errors and headers without claiming private handles exist.
 export async function HEAD(request: Request) {
-  const handle = normalizeHandle(new URL(request.url).searchParams.get("handle") ?? "");
-  if (!handle) {
-    return new Response(null, {
-      headers: {
-        "cache-control": "public, max-age=3600, stale-while-revalidate=86400",
-        "content-type": "text/markdown; charset=utf-8",
-        link: `<${origin}/profile.md>; rel="canonical"`,
-        vary: "Accept, User-Agent",
-      },
-    });
-  }
-  return new Response(null, { headers: responseHeaders(handle || "profile") });
+  const response = await GET(request);
+  return new Response(null, { status: response.status, headers: response.headers });
 }

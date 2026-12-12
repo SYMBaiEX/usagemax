@@ -206,3 +206,88 @@ test.each([7, 30, 90] as const)("the %i-day live slice can refresh without readi
   expect(combineDashboard(history, live)).toEqual(await session.query(api.personal.dashboard, window));
   expect(live.current).toMatchObject({ costMicros: 375, recordedRows: 10 });
 });
+
+test("custom ranges preserve daily boundaries and split query parity", async () => {
+  const { t, profile } = fixture();
+  const { session, keys } = await profile("dashboard-custom");
+  await t.run(async ctx => {
+    await ctx.db.insert("dailyUsage", dailyUsage(keys, { costBasis: "reported", inputTokens: 70, outputTokens: 30 }));
+    await ctx.db.insert("dailyUsage", dailyUsage(keys, { day: "2026-11-28", costBasis: "estimated", costMicros: 100 }));
+  });
+  for (const days of [1, 2, 27, 90]) {
+    const range = { ...args, days };
+    const full = await session.query(api.personal.dashboard, range);
+    const history = await session.query(api.personal.dashboardHistory, range);
+    const latest = await session.query(api.personal.dashboardLatest, { endDay: args.endDay });
+    expect(combineDashboard(history, latest)).toEqual(full);
+    expect(full.trend).toHaveLength(days);
+    expect(full.previousTrend).toHaveLength(days);
+    expect(full.models[0].activeDays).toBe(days === 1 ? 1 : 2);
+    if (days === 1) {
+      expect(full.current.startDay).toBe(args.endDay);
+      expect(full.previous.endDay).toBe("2026-11-28");
+      expect(full.previousAnalysis.estimated).toBe(100);
+      expect(full.previousGroups.models[0].totalTokens).toBe(100);
+    }
+  }
+  for (const days of [-3, 0, 0.5, 91, 1e9]) {
+    await expect(session.query(api.personal.dashboardHistory, { ...args, days })).rejects.toThrow("INVALID_RANGE");
+    await expect(session.query(api.personal.dashboard, { ...args, days })).rejects.toThrow("INVALID_RANGE");
+  }
+});
+
+test("attributes disjoint tokens and priced spend without losing free usage or inventing prices", async () => {
+  const { t, profile } = fixture();
+  const { session, keys } = await profile("dashboard-mix");
+  await t.run(async ctx => {
+    for (const row of [
+      { inputTokens: 20, outputTokens: 10, cacheReadTokens: 40, cacheWriteTokens: 8, reasoningTokens: 20,
+        costBasis: "api-equivalent", costMicros: 81, errors: 1 },
+      { model: "unattributed", costBasis: "estimated", totalTokens: 3 },
+      { model: "unknown", costBasis: "reported", totalTokens: 2 },
+      { model: "overlap", inputTokens: 100, cacheReadTokens: 40, costBasis: "mixed", costMicros: 100 },
+      { model: "cost-only", totalTokens: 0, costBasis: "reported", costMicros: 50 },
+      { day: "2026-11-28", model: "a", totalTokens: 8 },
+      { day: "2026-11-28", model: "b", totalTokens: 11 },
+      { day: "2026-11-28", model: "c", totalTokens: 80 },
+    ] as const) await ctx.db.insert("dailyUsage", dailyUsage(keys, row));
+  });
+  const result = await session.query(api.personal.dashboard, args);
+  expect(result.current).toMatchObject({ costTrackedRows: 4, uncertainCostRows: 1, costMicros: 231 });
+  expect(result.analysis).toMatchObject({
+    input: 20, output: 10, reasoning: 20, cacheRead: 40, cacheWrite: 8, other: 206, errors: 1,
+    pricedTokens: 102, pricedCost: 81, equivalent: 81, reported: 50, estimated: 0, uncertain: 100,
+  });
+  expect(result.analysis.gaps.map(gap => gap.model)).toEqual(["overlap", "c", "b", "a"]);
+  expect(result.trend.at(-1)?.partialCost).toBe(true);
+  expect(result.models.find(m => m.model === "unattributed")?.costMicros).toBeNull();
+  expect(result.models.find(m => m.model === "unknown")?.costMicros).toBe(0);
+  expect(combineDashboard(await session.query(api.personal.dashboardHistory, args),
+    await session.query(api.personal.dashboardLatest, { endDay: args.endDay }))).toEqual(result);
+});
+
+test("a low-volume cost leader survives bounded ranking and cost-only rows do not inflate token rates", async () => {
+  const { t, profile } = fixture();
+  const { session, keys } = await profile("dashboard-leaders");
+  await t.run(async ctx => {
+    for (let index = 0; index < 128; index++) {
+      await ctx.db.insert("dailyUsage", dailyUsage(keys, {
+        day: "2026-11-28", model: "common-" + index, totalTokens: 2_000_000, costBasis: "reported", costMicros: 100,
+      }));
+    }
+    await ctx.db.insert("dailyUsage", dailyUsage(keys, {
+      model: "rare", totalTokens: 1_000_000, costBasis: "reported", costMicros: 1_000_000,
+    }));
+    await ctx.db.insert("dailyUsage", dailyUsage(keys, {
+      model: "rare", source: "telemetry", totalTokens: 0, costBasis: "reported", costMicros: 2_000_000,
+    }));
+  });
+  const result = await session.query(api.personal.dashboard, args);
+  expect(result.modelCount).toBe(129);
+  expect(result.models.length).toBeLessThanOrEqual(16);
+  expect(result.models.find(row => row.model === "rare")).toMatchObject({
+    costMicros: 3_000_000, pricedCost: 1_000_000, totalTokens: 1_000_000,
+  });
+  expect(combineDashboard(await session.query(api.personal.dashboardHistory, args),
+    await session.query(api.personal.dashboardLatest, { endDay: args.endDay }))).toEqual(result);
+});

@@ -113,5 +113,9 @@ describe("WorkOS orchestration without external calls", () => {
       externalId: "invitation_fixture",
       state: "pending",
     });
+    await t.run((ctx) => ctx.db.patch(row._id, { expiresAt: Date.now() - 1 }));
+    await expect(session.action(api.organizationActions.manageInvitation, {
+      id: row._id, operation: "resend",
+    })).rejects.toThrow("INVITATION_NOT_PENDING");
   });
 });

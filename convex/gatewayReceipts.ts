@@ -1,4 +1,4 @@
-import type { PaginationOptions } from "convex/server";
+import { paginationOptsValidator, paginationResultValidator, type PaginationOptions } from "convex/server";
 import { ConvexError, v } from "convex/values";
 
 import type { Id } from "./_generated/dataModel";
@@ -31,6 +31,7 @@ export async function gatewayReceiptExportPage(
   const start = Date.parse(from);
   const end = Date.parse(through) + DAY_MS;
   const cutoff = retentionCutoff(workspace.retentionDays, Date.now());
+  if (end <= cutoff) return { page: [], isDone: true, continueCursor: "" };
   const result = await ctx.db.query("gatewayReceipts")
     .withIndex("by_projectId_and_historyAt", (q) => q.eq("projectId", projectId).gte("historyAt", start).lt("historyAt", end))
     .order("desc")
@@ -42,6 +43,9 @@ export async function gatewayReceiptExportPage(
     });
   return {
     ...result,
+    // The range stays stable for cursors while the cutoff moves. In descending
+    // order no retained receipts can follow the first expired one.
+    isDone: result.isDone || result.page.some(row => row.historyAt < cutoff),
     page: result.page.filter((row) => row.workspaceId === workspace._id && row.historyAt >= cutoff).map(({ receipt }) => receipt),
   };
 }
@@ -121,6 +125,22 @@ export const receive = internalMutation({
       await ctx.db.patch("gatewayCredentials", credential._id, { lastSuccessAt: now });
     }
     return { results };
+  },
+});
+
+// Keep the fixed-size API response compatible. The signed-in table can page
+// through the same retained data without subscribing to full traces for every row.
+export const history = query({
+  args: { projectId: v.id("projects"), from: v.string(), through: v.string(), paginationOpts: paginationOptsValidator },
+  returns: paginationResultValidator(gatewayReceipt.pick("requestId", "model", "resolvedModel", "provider", "settledAt", "status")),
+  handler: async (ctx, { paginationOpts, ...filters }) => {
+    const { workspace } = await requireWorkspaceAccess(ctx, "finance:read");
+    const result = await gatewayReceiptExportPage(ctx, workspace, filters, paginationOpts);
+    return {
+      ...result,
+      page: result.page.map(({ requestId, model, resolvedModel, provider, settledAt, status }) =>
+        ({ requestId, model, resolvedModel, provider, settledAt, status })),
+    };
   },
 });
 

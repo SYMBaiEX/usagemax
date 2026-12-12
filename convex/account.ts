@@ -257,6 +257,20 @@ export async function upsertUser(ctx: MutationCtx) {
   return { identity, userId, preferPersonalWorkspace: undefined };
 }
 
+// Deletion belongs only to a personal workspace. Never pause the same
+// person's organization or inspect personal requests for organization reads.
+export async function activePersonalDeletion(ctx: QueryCtx | MutationCtx, workspace: Doc<"workspaces">) {
+  const ownerId = workspace.ownerId;
+  if (!ownerId || workspace.workosOrganizationId) return null;
+  const request = await ctx.db.query("accountDeletionRequests")
+    .withIndex("by_userId_and_requestedAt", q => q.eq("userId", ownerId)).order("desc").first();
+  return request?.workspaceId === workspace._id && !request.cancelledAt && !request.completedAt ? request : null;
+}
+
+function canRestoreAccount(request: Doc<"accountDeletionRequests">) {
+  return request.stage === "privacy" || (request.stage === "workspaceBilling" && !request.processedRows);
+}
+
 function normalizeHandle(value: string) {
   return value.trim().toLowerCase().replace(/^@/, "");
 }
@@ -319,15 +333,18 @@ export async function syncOrganizationMembership(
     workosOrganizationId: reference.organizationId,
     role: roles[0],
     roles,
-    permissions: reference.permissions,
-    source: "workos" as const,
+    // A missing permission claim uses role defaults. An explicit empty
+    // claim grants nothing, including in background notification jobs.
+    permissions: reference.permissionsAuthoritative ? reference.permissions : undefined,
+    source: existing?.source === "directory" ? "directory" as const : "workos" as const,
     status: "active" as const,
     lastSyncedAt: now,
     updatedAt: now,
   };
   if (existing) {
-    const sameClaims = (stored: string[] | undefined, next: string[]) =>
-      stored?.length === next.length && stored.every((value, index) => value === next[index]);
+    const sameClaims = (stored: string[] | undefined, next: string[] | undefined) =>
+      next === undefined ? stored === undefined :
+        stored?.length === next.length && stored.every((value, index) => value === next[index]);
     if (existing.workosOrganizationId !== values.workosOrganizationId ||
         existing.source !== values.source || existing.status !== values.status ||
         existing.role !== values.role || !sameClaims(existing.roles, values.roles) ||
@@ -537,12 +554,7 @@ export const current = query({
     const stats = profile
       ? await ctx.db.query("profileStats").withIndex("by_profileId", (q) => q.eq("profileId", profile._id)).unique()
       : null;
-    const latestDeletion = user
-      ? await ctx.db.query("accountDeletionRequests").withIndex("by_userId_and_requestedAt", (q) => q.eq("userId", user._id)).order("desc").first()
-      : null;
-    const activeDeletion = latestDeletion && latestDeletion.workspaceId === access?.workspace._id && !latestDeletion.cancelledAt && !latestDeletion.completedAt
-      ? latestDeletion
-      : null;
+    const activeDeletion = access ? await activePersonalDeletion(ctx, access.workspace) : null;
     const deletionBilling = activeDeletion
       ? (await ctx.db.query("workspaceBilling").withIndex("by_workspaceId", (q) => q.eq("workspaceId", activeDeletion.workspaceId)).take(1))[0] ?? null
       : null;
@@ -559,6 +571,7 @@ export const current = query({
         avatarUrl: identity.pictureUrl,
       },
       workspace: access ? {
+        id: access.workspace._id,
         name: access.workspace.name,
         slug: access.workspace.slug,
         plan: access.workspace.plan,
@@ -606,6 +619,8 @@ export const current = query({
         ? {
             requestedAt: activeDeletion.requestedAt,
             scheduledFor: activeDeletion.scheduledFor,
+            canCancel: canRestoreAccount(activeDeletion),
+            subscriptionStillOpen: Boolean(deletionBilling && needsBillingCancellation(deletionBilling)),
             waitingForBillingCancellation: activeDeletion.stage === "workspaceBilling" && Boolean(
               deletionBilling && needsBillingCancellation(deletionBilling),
             ),
@@ -640,7 +655,8 @@ export const writeDeviceLink = internalMutation({
     expiresAt: v.number(),
   },
   handler: async (ctx, args) => {
-    const { user, profile } = await requireWorkspaceAccessForReference(ctx, args.access, "collectors:self");
+    const { user, profile, workspace } = await requireWorkspaceAccessForReference(ctx, args.access, "collectors:self");
+    if (await activePersonalDeletion(ctx, workspace)) throw new ConvexError("ACCOUNT_DELETION_PENDING");
     // Each member can pair their own devices during a shared onboarding burst.
     const links = await ctx.db.query("deviceLinkCodes")
       .withIndex("by_workspaceId_and_userId_and_usedAt_and_expiresAt", q =>
@@ -705,6 +721,7 @@ export const redeemDeviceLink = internalMutation({
     const workspace = await ctx.db.get(link.workspaceId);
     const member = await ctx.db.query("workspaceMemberships").withIndex("by_userId_and_workspaceId", (q) => q.eq("userId", link.userId).eq("workspaceId", link.workspaceId)).unique();
     if (!profile || !workspace || workspace.accessDisabledAt || member?.status !== "active" || profile.workspaceId !== workspace._id) throw new ConvexError("INVALID_LINK_CODE");
+    if (await activePersonalDeletion(ctx, workspace)) throw new ConvexError("INVALID_LINK_CODE");
     let existing = args.installationIdHash
       ? await ctx.db
           .query("collectors")
@@ -769,6 +786,7 @@ export const writeCollector = internalMutation({
   handler: async (ctx, args) => {
     const access = await requireWorkspaceAccessForReference(ctx, args.access, "collectors:self");
     const { user, profile, workspace } = access;
+    if (await activePersonalDeletion(ctx, workspace)) throw new ConvexError("ACCOUNT_DELETION_PENDING");
 
     if (args.collectorId) {
       const collector = await ctx.db.get(args.collectorId);
@@ -923,7 +941,7 @@ export const ensureProfile = mutation({
           name: `${identity.name?.trim() || handle}'s organization`,
           plan: "team",
           isPublic: false,
-          retentionDays: 365,
+          retentionDays: productPolicy("team").maxRetentionDays,
           createdAt: now,
         });
         workspace = await ctx.db.get(workspaceId);
@@ -975,6 +993,7 @@ export const setProfileVisibility = mutation({
   handler: async (ctx, args) => {
     const { user, profile, workspace } = await requireWorkspaceAccess(ctx, "profile:manage");
     if (args.isPublic && workspace.workosOrganizationId) throw new ConvexError("COMPANY_DATA_IS_PRIVATE");
+    if (args.isPublic && await activePersonalDeletion(ctx, workspace)) throw new ConvexError("ACCOUNT_DELETION_PENDING");
     await ctx.db.patch(profile._id, { isPublic: args.isPublic, updatedAt: Date.now() });
     await ctx.db.patch(profile.workspaceId, { isPublic: args.isPublic });
     const entries = await ctx.db
@@ -1014,7 +1033,8 @@ export const deviceLinkStatus = query({
 export const updateProfile = mutation({
   args: { displayName: v.string(), bio: v.string() },
   handler: async (ctx, args) => {
-    const { user, profile } = await requireWorkspaceAccess(ctx, "profile:manage");
+    const { user, profile, workspace } = await requireWorkspaceAccess(ctx, "profile:manage");
+    if (await activePersonalDeletion(ctx, workspace)) throw new ConvexError("ACCOUNT_DELETION_PENDING");
     const displayName = cleanText(args.displayName, "", 80);
     const bio = cleanText(args.bio, "", 280);
     if (!displayName) throw new ConvexError("DISPLAY_NAME_REQUIRED");
@@ -1217,8 +1237,9 @@ export const cancelAccountDeletion = mutation({
   handler: async (ctx) => {
     const { user, workspace } = await requireWorkspaceAccess(ctx, "workspace:delete");
     if (workspace.workosOrganizationId) throw new ConvexError("PERSONAL_WORKSPACE_ONLY");
-    const request = await ctx.db.query("accountDeletionRequests").withIndex("by_userId_and_requestedAt", (q) => q.eq("userId", user._id)).order("desc").first();
-    if (!request || request.cancelledAt || request.completedAt) return { cancelled: false };
+    const request = await activePersonalDeletion(ctx, workspace);
+    if (!request) return { cancelled: false };
+    if (!canRestoreAccount(request)) throw new ConvexError("ACCOUNT_ERASURE_STARTED");
     const now = Date.now();
     await ctx.db.patch(request._id, { cancelledAt: now });
     const collectors = await ctx.db.query("collectors").withIndex("by_workspaceId", (q) => q.eq("workspaceId", request.workspaceId)).take(5001);
@@ -1307,6 +1328,14 @@ export const processAccountDeletion = internalMutation({
         // here would spawn another independent retry chain on every sweep.
         return { processed: false, stage, rows: 0, waitingForSubscriptionCancellation: true };
       }
+      // A billing hold can still be canceled. Only scrub user-entered fields
+      // once this transaction crosses the irreversible erasure boundary.
+      if (!request.processedRows) {
+        const profile = profileId ? await ctx.db.get(profileId) : null;
+        const workspace = await ctx.db.get(request.workspaceId);
+        if (profile) await ctx.db.patch(profile._id, { isPublic: false, displayName: "Deleted account", bio: "", avatarUrl: undefined, updatedAt: Date.now() });
+        if (workspace) await ctx.db.patch(workspace._id, { isPublic: false, name: "Deleted account" });
+      }
       return finishRows(rows);
     }
     if (stage === "billingEvents") {
@@ -1326,8 +1355,8 @@ export const processAccountDeletion = internalMutation({
     if (stage === "privacy") {
       const profile = profileId ? await ctx.db.get(profileId) : null;
       const workspace = await ctx.db.get(request.workspaceId);
-      if (profile) await ctx.db.patch(profile._id, { isPublic: false, displayName: "Deleted account", bio: "", avatarUrl: undefined, updatedAt: Date.now() });
-      if (workspace) await ctx.db.patch(workspace._id, { isPublic: false, name: "Deleted account" });
+      if (profile) await ctx.db.patch(profile._id, { isPublic: false, updatedAt: Date.now() });
+      if (workspace) await ctx.db.patch(workspace._id, { isPublic: false });
       await advanceDeletion(ctx, requestId, stage, request.processedRows ?? 0);
       return { processed: true, stage, rows: 0 };
     }

@@ -111,6 +111,9 @@ export const applyLifecycleEvent = internalMutation({
             workosOrganizationId: args.organizationId,
             role: roles[0],
             roles,
+            // A webhook carries no fresh explicit grants. Wait for the next
+            // signed session before trusting old claims for background jobs.
+            permissions: existing?.permissions === undefined ? undefined : [],
             source: args.directoryManaged ? "directory" as const : "workos" as const,
             status,
             lastSyncedAt: args.now,
@@ -282,6 +285,7 @@ export const applyDirectoryEvent = internalMutation({
             source: "directory",
             role: roles[0],
             roles,
+            permissions: membership.permissions === undefined ? undefined : [],
             status: nextStatus,
             lastSyncedAt: args.now,
             authorizationChangedAt: args.occurredAt,

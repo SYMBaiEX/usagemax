@@ -10,11 +10,18 @@ counts are never used as a hidden billable meter.
   guardrails.
 - **Team** — **$49/month** flat workspace subscription for customers who need
   paid workspace operations. An active subscription unlocks 100 members, 50
-  teams, 200 projects, 250 devices, 50 budgets, and 90 days of detailed
+  teams, 200 projects, 250 devices, 50 budgets, and up to 90 days of detailed
   retention. There is no token-count or per-seat usage meter. The recurring
   Price is configured with `STRIPE_TEAM_PRICE_ID`.
 - **Enterprise** — a written agreement with contract-specific capacity,
   identity, retention, export, residency, and support commitments.
+
+Owners and administrators can set detailed telemetry retention in Workspace
+settings. New free workspaces start with 30 days. Changing plans preserves the
+current retention period, including older settings above the new limit. Once
+you choose a shorter period, you can only increase it within the current plan
+limit. Reducing retention can permanently remove older detail. Daily usage
+totals are kept separately.
 
 ## Required configuration
 
@@ -88,12 +95,13 @@ workspace access check. Customer linking also requires a short-lived server
 signature, so a caller cannot attach an arbitrary Stripe customer to its
 workspace.
 
-Account deletion is paused while a Stripe subscription remains active or its
-state is unresolved. UsageMax does not cancel the subscription remotely during
-account deletion; the account page directs the owner to the billing portal (or
-support) and retries local erasure after cancellation is confirmed. The local
-billing identifiers are retained during this hold so billing management and
-reconciliation remain possible.
+Scheduling personal account deletion pauses collector uploads, device linking,
+and new checkout attempts. The seven-day recovery window gives the owner time
+to cancel deletion or resolve billing. Scheduling deletion does not cancel a
+subscription. The account page directs the owner to the billing portal or
+support. After seven days, an active or unresolved subscription keeps local
+erasure on hold until cancellation is confirmed. The owner can still cancel
+deletion during this hold. Once data erasure starts, cancellation is disabled.
 
 Configure the portal to allow payment-method updates, invoice history, and
 subscription cancellation or plan changes only after the corresponding

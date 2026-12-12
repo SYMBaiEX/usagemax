@@ -102,6 +102,11 @@ export const productTables = {
       "workspaceId",
       "state",
       "email",
+    ])
+    .index("by_workspaceId_and_state_and_expiresAt", [
+      "workspaceId",
+      "state",
+      "expiresAt",
     ]),
   organizationOperations: defineTable({
     userId: v.id("users"),
@@ -236,6 +241,7 @@ export const productTables = {
     createdAt: v.number(),
   })
     .index("by_workspaceId", ["workspaceId"])
+    .index("by_workspaceId_and_enabled", ["workspaceId", "enabled"])
     .index("by_enabled", ["enabled"]),
   notifications: defineTable({
     workspaceId: v.id("workspaces"),
@@ -256,6 +262,7 @@ export const productTables = {
       "userId",
       "createdAt",
     ])
+    .index("by_workspace_user_read_kind_time", ["workspaceId", "userId", "readAt", "kind", "createdAt"])
     .index("by_workspaceId_and_dedupeKey", ["workspaceId", "dedupeKey"]),
   savingsActions: defineTable({
     workspaceId: v.id("workspaces"),

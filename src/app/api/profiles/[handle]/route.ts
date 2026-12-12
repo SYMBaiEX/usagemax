@@ -6,7 +6,8 @@ export const dynamic = "force-dynamic";
 
 export async function GET(_request: Request, context: { params: Promise<{ handle: string }> }) {
   const { handle } = await context.params;
-  const result = await fetchQuery(api.public.profile, { handle });
+  const result = await fetchQuery(api.public.profile, { handle }).catch(() => undefined);
+  if (result === undefined) return apiError("service_unavailable", 503);
   if (!result?.stats) return apiError("profile_not_found", 404);
   const stats = result.stats;
   return apiResponse({
