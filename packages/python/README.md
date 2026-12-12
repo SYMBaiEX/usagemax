@@ -16,7 +16,16 @@ print(usage.health()["ok"])
 print(usage.stats()["stats"])
 ```
 
-Use `profile(handle)` or `daily_usage(handle, days=30, group_by="model")` for opt-in public profiles. For a large result, use `daily_detail()` with an inclusive UTC date range and pass `continueCursor` back as `cursor` until `isDone` is true. Sum additive rows across all pages for full-range totals.
+Use `profile(handle)` or `daily_usage(handle, days=30, group_by="model")` for opt-in public profiles. For larger results, stream additive rows across an inclusive UTC date range. The iterator fetches one page at a time, including any empty intermediate pages.
+
+```python
+rows = usage.iter_daily_detail(
+    "example", start="2026-11-01", through="2026-11-30", group_by="model", limit=500,
+)
+total_tokens = sum(row["totalTokens"] for row in rows)
+```
+
+The page size can range from 1 to 500. A profile can change during pagination. The iterator raises `TransportError` if a page is malformed or its cursor stops advancing. For resumable processing, call `daily_detail()` and save `continueCursor` after processing each page until `isDone` is true.
 
 ## Read private gateway reports
 
@@ -34,7 +43,7 @@ report = gateway.operations(start=today - timedelta(days=6), through=today)
 print(report["overall"]["requests"], report["truncated"])
 ```
 
-Use `receipts()` for a bounded list and `receipt(request_id)` for one receipt. Use a separate ingest key for `write_receipts()`. Check the status of every receipt returned by the batch write and reuse the original request ID, revision, and fields on a retry.
+Gateway reports span at most 31 inclusive days. Use `receipts()` for up to 100 receipts and `receipt(request_id)` for one receipt. Use a separate ingest key for `write_receipts()`. Check the status of every receipt returned by the batch write and reuse the original request ID, revision, and fields on a retry.
 
 Use `evals()` with a report key to read the latest retained hosted evaluation runs. Use `publish_eval(run_id, report, baseline_run_id=...)` with an ingest key to upload content-free metrics. Reuse the run ID and report when retrying.
 

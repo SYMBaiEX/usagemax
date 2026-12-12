@@ -6,7 +6,9 @@ import json
 import math
 import re
 from datetime import date
-from typing import Any, Literal, Mapping, Sequence
+from hashlib import sha256
+from http.client import HTTPException
+from typing import Any, Iterator, Literal, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -64,6 +66,23 @@ def _range(start: date | str, through: date | str) -> dict[str, str]:
     return {"from": first, "through": last}
 
 
+def _limit(value: int, maximum: int, label: str = "limit") -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+        raise ValueError(f"{label} must be an integer from 1 to {maximum}")
+    return value
+
+
+def _gateway_range(start: date | str, through: date | str) -> dict[str, str]:
+    bounds = _range(start, through)
+    if (date.fromisoformat(bounds["through"]) - date.fromisoformat(bounds["from"])).days >= 31:
+        raise ValueError("Gateway reports cover at most 31 inclusive days")
+    return bounds
+
+
+def _valid_cursor(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= 8192
+
+
 class _HTTP:
     def __init__(self, base_url: str, timeout: float, token: str | None = None) -> None:
         url = urlsplit(base_url)
@@ -108,7 +127,7 @@ class _HTTP:
             with error:
                 try:
                     payload = json.loads(error.read(16_384))
-                except (ValueError, OSError):
+                except (ValueError, OSError, HTTPException):
                     payload = None
             code = payload.get("error") if isinstance(payload, dict) else None
             if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code):
@@ -116,7 +135,7 @@ class _HTTP:
             if code and self._token and self._token in code:
                 code = None
             raise APIError(error.code, code, error.headers.get("Retry-After")) from None
-        except (URLError, OSError) as error:
+        except (URLError, OSError, HTTPException) as error:
             raise TransportError("Could not complete the UsageMax request") from error
         except ValueError as error:
             raise TransportError("UsageMax did not return valid JSON") from error
@@ -145,8 +164,10 @@ class UsageMax:
         self, handle: str, *, days: int = 365, group_by: GroupBy | None = None,
     ) -> JsonObject:
         profile = _segment(handle.removeprefix("@"), _PROFILE_HANDLE, "profile handle")
-        query: dict[str, str | int] = {"days": days}
+        query: dict[str, str | int] = {"days": _limit(days, 365, "days")}
         if group_by is not None:
+            if group_by not in ("model", "source", "device"):
+                raise ValueError("group_by must be model, source or device")
             query["groupBy"] = group_by
         return self._http.request(f"/api/profiles/{profile}/daily", query=query)
 
@@ -156,10 +177,43 @@ class UsageMax:
     ) -> JsonObject:
         """Return one page. Pass the returned continueCursor to fetch the next page."""
         profile = _segment(handle.removeprefix("@"), _PROFILE_HANDLE, "profile handle")
-        query: dict[str, str | int] = {**_range(start, through), "groupBy": group_by, "limit": limit}
+        if group_by not in ("model", "source", "device"):
+            raise ValueError("group_by must be model, source or device")
+        query: dict[str, str | int] = {
+            **_range(start, through), "groupBy": group_by, "limit": _limit(limit, 500),
+        }
         if cursor is not None:
+            if not _valid_cursor(cursor):
+                raise ValueError("cursor must be a nonempty string of at most 8192 characters")
             query["cursor"] = cursor
         return self._http.request(f"/api/profiles/{profile}/daily/detail", query=query)
+
+    def iter_daily_detail(
+        self, handle: str, *, start: date | str, through: date | str,
+        group_by: GroupBy = "model", limit: int = 100, cursor: str | None = None,
+    ) -> Iterator[JsonObject]:
+        """Stream additive rows across pages. A changing profile is not a frozen snapshot."""
+        # Keep fixed-size fingerprints instead of retaining every opaque cursor.
+        seen: set[bytes] = set()
+        while True:
+            result = self.daily_detail(
+                handle, start=start, through=through, group_by=group_by, limit=limit, cursor=cursor,
+            )
+            if cursor is not None:
+                seen.add(sha256(cursor.encode()).digest())
+            rows = result.get("page")
+            done = result.get("isDone")
+            if (not isinstance(rows, list) or not isinstance(done, bool)
+                    or any(not isinstance(row, dict) for row in rows)):
+                raise TransportError("UsageMax returned an invalid daily detail page")
+            if not done:
+                cursor = result.get("continueCursor")
+                if (not isinstance(cursor, str) or not _valid_cursor(cursor)
+                        or sha256(cursor.encode()).digest() in seen):
+                    raise TransportError("UsageMax did not advance the daily detail cursor")
+            yield from rows
+            if done:
+                return
 
 
 class GatewayClient:
@@ -186,7 +240,7 @@ class GatewayClient:
 
     def receipts(self, *, start: date | str, through: date | str, limit: int = 50) -> JsonObject:
         return self._http.request(
-            "/api/v1/gateway/receipts", query={**_range(start, through), "limit": limit},
+            "/api/v1/gateway/receipts", query={**_gateway_range(start, through), "limit": _limit(limit, 100)},
         )
 
     def receipt(self, request_id: str) -> JsonObject:
@@ -194,7 +248,7 @@ class GatewayClient:
         return self._http.request(f"/api/v1/gateway/receipts/{request_id}")
 
     def operations(self, *, start: date | str, through: date | str) -> JsonObject:
-        return self._http.request("/api/v1/gateway/operations", query=_range(start, through))
+        return self._http.request("/api/v1/gateway/operations", query=_gateway_range(start, through))
 
     def publish_eval(
         self, run_id: str, report: Mapping[str, Any], *, baseline_run_id: str | None = None,

@@ -3,6 +3,7 @@ import json
 import unittest
 from datetime import date
 from email.message import Message
+from http.client import IncompleteRead
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
@@ -41,6 +42,54 @@ class ClientTests(unittest.TestCase):
             "from": ["2026-11-01"], "through": ["2026-11-22"],
             "groupBy": ["source"], "limit": ["100"], "cursor": ["page+2&x"],
         })
+
+    def test_detail_iterator_is_lazy_and_follows_empty_pages(self):
+        self.open.side_effect = [
+            io.BytesIO(json.dumps(page).encode()) for page in [
+                {"page": [{"totalTokens": 4}], "isDone": False, "continueCursor": "two+&"},
+                {"page": [], "isDone": False, "continueCursor": "three"},
+                {"page": [{"totalTokens": 6}], "isDone": True, "continueCursor": ""},
+            ]
+        ]
+        rows = UsageMax().iter_daily_detail(
+            "@example", start="2026-11-01", through="2026-11-22", group_by="source", limit=1,
+        )
+        self.open.assert_not_called()
+        self.assertEqual(next(rows), {"totalTokens": 4})
+        self.assertEqual(self.open.call_count, 1)
+        self.assertEqual(list(rows), [{"totalTokens": 6}])
+        queries = [parse_qs(urlsplit(call.args[0].full_url).query) for call in self.open.call_args_list]
+        self.assertEqual([q.get("cursor") for q in queries], [None, ["two+&"], ["three"]])
+        self.assertTrue(all(q["groupBy"] == ["source"] and q["limit"] == ["1"] for q in queries))
+
+    def test_detail_iterator_rejects_cursor_cycles_and_invalid_pages(self):
+        for page in [
+            {"page": [None], "isDone": True},
+            {"page": [], "isDone": "true"},
+            {"page": [], "isDone": False},
+            {"page": [], "isDone": False, "continueCursor": "private-cursor"},
+        ]:
+            with self.subTest(page=page):
+                self.open.side_effect = [io.BytesIO(json.dumps(page).encode())]
+                with self.assertRaises(TransportError) as raised:
+                    list(UsageMax().iter_daily_detail(
+                        "example", start="2026-11-01", through="2026-11-22", cursor="private-cursor",
+                    ))
+                self.assertNotIn("private-cursor", str(raised.exception))
+
+    def test_limits_and_gateway_date_windows_are_checked_before_sending(self):
+        gateway = GatewayClient("key")
+        for limit in (0, 101, 1.5, True):
+            with self.assertRaises(ValueError):
+                gateway.receipts(start="2026-11-01", through="2026-11-30", limit=limit)
+        with self.assertRaises(ValueError):
+            gateway.operations(start="2026-11-01", through="2026-12-02")
+        for kwargs in ({"limit": 501}, {"group_by": "invalid"}, {"cursor": " "}, {"cursor": "x"*8193}):
+            with self.assertRaises(ValueError):
+                UsageMax().daily_detail("example", start="2026-11-01", through="2026-11-30", **kwargs)
+        self.open.assert_not_called()
+        gateway.receipts(start="2026-11-01", through="2026-12-01", limit=100)
+        self.assertEqual(self.open.call_count, 1)
 
     def test_gateway_read_and_write(self):
         gateway = GatewayClient("example-key")
@@ -183,6 +232,7 @@ class ClientTests(unittest.TestCase):
                 self.open.side_effect = lambda *_args, **_kwargs: io.BytesIO(response)
                 with self.assertRaises(TransportError):
                     UsageMax().health()
-        self.open.side_effect = URLError("timed out")
-        with self.assertRaises(TransportError):
-            UsageMax().health()
+        for cause in (URLError("timed out"), IncompleteRead(b"partial")):
+            self.open.side_effect = cause
+            with self.assertRaises(TransportError):
+                UsageMax().health()
