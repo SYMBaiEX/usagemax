@@ -24,6 +24,7 @@ import { dayFromTimestamp, isValidHistoricalDay, MIN_EVENT_TIME, trailingDayCuto
 import { AuthNavigation } from "./auth-navigation";
 import { useUtcDay } from "./use-utc-day";
 import { WorkspaceDashboard } from "./workspace-dashboard";
+import { ModelCoverage } from "./workspace-model-coverage";
 import { getWorkspaceNavigation, WorkspaceNavigation } from "./workspace-navigation";
 import { WorkspacePageHeader } from "./workspace-page-header";
 import financeStyles from "./workspace-finance.module.css";
@@ -912,6 +913,13 @@ function UsageHistory({
           </button>
         </div>
         {summary?.moreModels && <p className={styles.hint}>Search the 100 most-used models or enter any exact model ID.</p>}
+        {validRange && !updating && rows.status !== "LoadingFirstPage" && (
+          <ModelCoverage rows={entries} more={rows.status !== "Exhausted"} onFilter={(name, selectedSource) => {
+            setModel(name);
+            setSource(selectedSource);
+            document.getElementById("usage-history-heading")?.focus();
+          }} />
+        )}
         {!validRange ? (
           <p className={styles.notice} id="usage-range-error" role="alert">Choose dates from {firstSupportedDay} through {today}, with the start on or before the end.</p>
         ) : updating || rows.status === "LoadingFirstPage" || (!entries.length && summary === undefined) ? (
