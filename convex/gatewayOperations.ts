@@ -98,6 +98,48 @@ export const workspaceReport = query({
   },
 });
 
+// Run once per deployment upgrading from the credential-based scheduler.
+// Start with cursor: null, then pass continueCursor until isDone.
+export const backfillAlertChecks = internalMutation({
+  args: { cursor: v.union(v.string(), v.null()) },
+  returns: v.object({
+    continueCursor: v.string(), isDone: v.boolean(),
+    projectsScanned: v.number(), checksCreated: v.number(), checksIdled: v.number(),
+  }),
+  handler: async (ctx, { cursor }) => {
+    const page = await ctx.db.query("projects").paginate({ numItems: 25, cursor });
+    let checksCreated = 0;
+    let checksIdled = 0;
+    for (const { _id: projectId, workspaceId, archivedAt } of page.page) {
+      const check = await ctx.db.query("gatewayAlertChecks")
+        .withIndex("by_projectId", q => q.eq("projectId", projectId)).unique();
+      if (check) {
+        if (check.workspaceId === workspaceId && archivedAt !== undefined && !check.idle) {
+          await ctx.db.patch(check._id, { idle: true });
+          checksIdled++;
+        }
+        continue;
+      }
+      // Older pending bills and open alerts can outlive the hourly sample.
+      const receipt = await ctx.db.query("gatewayReceipts")
+        .withIndex("by_projectId_and_historyAt", q => q.eq("projectId", projectId)).first();
+      if (receipt?.workspaceId !== workspaceId) {
+        const open = await ctx.db.query("gatewayAlertEvents")
+          .withIndex("by_projectId_and_active", q => q.eq("projectId", projectId).eq("active", true)).first();
+        if (open?.workspaceId !== workspaceId) continue;
+      }
+      await ctx.db.insert("gatewayAlertChecks", {
+        projectId, workspaceId, evaluatedAt: 0, truncated: false, idle: archivedAt !== undefined ? true : undefined,
+      });
+      checksCreated++;
+    }
+    return {
+      continueCursor: page.continueCursor, isDone: page.isDone,
+      projectsScanned: page.page.length, checksCreated, checksIdled,
+    };
+  },
+});
+
 export const scheduleAlerts = internalMutation({
   args: { cursor: v.union(v.string(), v.null()) },
   returns: v.null(),
@@ -118,12 +160,15 @@ export const evaluateAlerts = internalMutation({
   returns: v.null(),
   handler: async (ctx, { projectId, workspaceId }) => {
     const target = await activeGatewayProject(ctx, projectId, workspaceId);
-    // Temporary access suspension (including a cancellable deletion) must
-    // not permanently silence an existing alert when access resumes.
-    if (!target) return null;
-    const credential = await ctx.db.query("gatewayCredentials")
+    if (!target) {
+      // Only archiving has a matching wake-up on restore. Leave checks
+      // queued during temporary access suspension or a cancellable deletion.
+      const project = await ctx.db.get("projects", projectId);
+      if (project?.workspaceId !== workspaceId || project.archivedAt === undefined) return null;
+    }
+    const credential = target && await ctx.db.query("gatewayCredentials")
       .withIndex("by_projectId_and_revokedAt", q => q.eq("projectId", projectId).eq("revokedAt", undefined)).first();
-    if (!credential) {
+    if (!target || !credential) {
       const check = await ctx.db.query("gatewayAlertChecks")
         .withIndex("by_projectId", q => q.eq("projectId", projectId)).unique();
       if (check?.workspaceId === workspaceId && !check.idle) await ctx.db.patch(check._id, { idle: true });
