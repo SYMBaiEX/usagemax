@@ -1,5 +1,5 @@
 import { ConvexError, v } from "convex/values";
-import { internalMutation, mutation, query } from "./_generated/server";
+import { internalMutation, internalQuery, mutation, query } from "./_generated/server";
 import { activePersonalDeletion, audit, requireWorkspaceAccess } from "./account";
 
 const billingStatus = v.union(
@@ -148,6 +148,24 @@ export const setCustomer = mutation({
       "Linked a Stripe customer without storing payment details",
     );
     return id;
+  },
+});
+
+// Read-only ownership guard for potentially unrelated, account-wide Stripe events.
+export const stripeScopeLinked = internalQuery({
+  args: { customerId: v.string(), subscriptionId: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    if (!validCustomer(args.customerId) || !args.subscriptionId || !validSubscription(args.subscriptionId))
+      throw new ConvexError("INVALID_STRIPE_SCOPE");
+    const subscription = await ctx.db.query("workspaceBilling")
+      .withIndex("by_stripeSubscriptionId", (q) => q.eq("stripeSubscriptionId", args.subscriptionId))
+      .first();
+    if (subscription) return true;
+    const customer = await ctx.db.query("workspaceBilling")
+      .withIndex("by_stripeCustomerId", (q) => q.eq("stripeCustomerId", args.customerId))
+      .first();
+    return customer !== null;
   },
 });
 

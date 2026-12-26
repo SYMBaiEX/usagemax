@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type Stripe from "stripe";
-import { deliverStripeBillingSnapshot, isSupportedStripeBillingEvent, stripeBillingSnapshot, stripeSubscriptionIdForEvent, verifyStripeTeamPrice } from "@/lib/stripe-webhook";
+import { deliverStripeBillingSnapshot, foreignStripeBillingCandidate, isSupportedStripeBillingEvent, stripeBillingScopeIsLinked, stripeBillingSnapshot, stripeSubscriptionIdForEvent, verifyStripeTeamPrice } from "@/lib/stripe-webhook";
 import { stripeClient } from "@/lib/stripe";
 
 const convexSiteUrl = process.env.NEXT_PUBLIC_CONVEX_SITE_URL;
@@ -42,13 +42,36 @@ export async function POST(request: Request) {
   if (!subscriptionId)
     return Response.json({ ok: true, ignored: true });
 
+  const foreign = foreignStripeBillingCandidate(event, process.env.STRIPE_TEAM_PRICE_ID,
+    process.env.STRIPE_ENTERPRISE_PRICE_ID, process.env.NEXT_PUBLIC_APP_URL ?? new URL(request.url).origin);
+  if (foreign) {
+    try {
+      if (!(await stripeBillingScopeIsLinked({ convexSiteUrl, reference: foreign, handoffSecret })))
+        return Response.json({ ok: true, ignored: true });
+    } catch {
+      // An unavailable ownership check is not evidence of non-ownership.
+      return Response.json({ error: "billing_scope_unavailable" }, { status: 503 });
+    }
+  }
+
   let snapshot: ReturnType<typeof stripeBillingSnapshot>;
+  let subscription: Stripe.Subscription;
   try {
-    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  } catch (error) {
+    // Keep diagnostics bounded. Never log Stripe payloads, request IDs, customer
+    // references, API keys, raw error messages or invoice details.
+    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+    const type = error && typeof error === "object" && "type" in error ? error.type : undefined;
+    const safe = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9_]{1,60}$/.test(value) ? value : "unknown";
+    console.error("stripe_subscription_retrieval_failed", { type: safe(type), code: safe(code) });
+    return Response.json({ error: "billing_state_unavailable" }, { status: 503 });
+  }
+  try {
     snapshot = stripeBillingSnapshot(event, subscription);
   } catch {
-    // A failed current-state read must not project stale event data. Let Stripe
-    // retry instead of returning success with a potentially wrong plan state.
+    // A malformed current-state response must not project stale event data.
+    console.error("stripe_subscription_snapshot_invalid");
     return Response.json({ error: "billing_state_unavailable" }, { status: 503 });
   }
 

@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type Stripe from "stripe";
 
 export type StripeBillingSnapshot = {
@@ -67,6 +68,122 @@ export function stripeSubscriptionIdForEvent(event: Stripe.Event): string | unde
   const parent = record(object.parent);
   const details = record(parent?.subscription_details);
   return objectId(details?.subscription);
+}
+
+type BillingScopeReference = { customerId: string; subscriptionId: string };
+
+function priceIds(list: unknown): { complete: boolean; ids: string[] } {
+  const value = record(list);
+  if (!Array.isArray(value?.data)) return { complete: false, ids: [] };
+  const ids = value.data.map((raw) => {
+    const item = record(raw);
+    return objectId(item?.price) ?? objectId(item?.plan)
+      ?? objectId(record(record(item?.pricing)?.price_details)?.price);
+  });
+  const qualified = ids.filter((id): id is string => typeof id === "string" && /^price_[A-Za-z0-9_]+$/.test(id));
+  return { complete: value.has_more === false && ids.length > 0 && ids.length === qualified.length, ids: qualified };
+}
+
+function isUsageMaxMetadata(metadata: RecordValue | undefined) {
+  // Keep every pre-marker checkout and potentially linked legacy workspace in
+  // scope. A missing marker is not proof that a subscription is unrelated.
+  return metadata?.product === "usagemax"
+    || (typeof metadata?.workspaceId === "string" && metadata.workspaceId.length > 0);
+}
+
+function foreignCheckoutOrigin(object: RecordValue, configuredOrigin: string | undefined) {
+  if (!configuredOrigin || typeof object.success_url !== "string" || typeof object.cancel_url !== "string")
+    return false;
+  try {
+    const own = new URL(configuredOrigin);
+    const success = new URL(object.success_url);
+    const cancel = new URL(object.cancel_url);
+    return success.protocol === "https:" && success.origin === cancel.origin
+      && success.origin !== own.origin
+      && success.hostname !== "usagemax.com" && !success.hostname.endsWith(".usagemax.com");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A signed event is only a *candidate* for ignoring if there is affirmative
+ * foreign-product evidence, not merely absent metadata. A separate, authenticated
+ * database lookup must also establish that neither Stripe reference is linked
+ * to UsageMax. This preserves older subscriptions whose price or metadata changed.
+ */
+export function foreignStripeBillingCandidate(
+  event: Stripe.Event,
+  teamPrice: string | undefined,
+  enterprisePrice: string | undefined,
+  appOrigin: string | undefined,
+): BillingScopeReference | undefined {
+  if (!isSupportedStripeBillingEvent(event)) return undefined;
+  const object = record(record(event.data)?.object);
+  if (!object) return undefined;
+  const subscriptionId = stripeSubscriptionIdForEvent(event);
+  const customerId = objectId(object.customer);
+  if (!subscriptionId || !/^sub_[A-Za-z0-9_]{1,95}$/.test(subscriptionId)
+    || !customerId || !/^cus_[A-Za-z0-9_]{1,95}$/.test(customerId)) return undefined;
+
+  const details = record(record(object.parent)?.subscription_details);
+  const legacyDetails = record(object.subscription_details);
+  const subscription = record(object.subscription);
+  const lineList = event.type.startsWith("invoice.") ? object.lines
+    : event.type.startsWith("customer.subscription.") ? object.items : object.line_items;
+  const lines = record(lineList);
+  const lineMetadata = Array.isArray(lines?.data)
+    ? lines.data.map((line) => record(record(line)?.metadata)) : [];
+  const metadata = [record(object.metadata), record(details?.metadata),
+    record(legacyDetails?.metadata), record(subscription?.metadata), ...lineMetadata];
+  const prices = priceIds(lineList);
+  const configured = [teamPrice, enterprisePrice].filter(
+    (id): id is string => typeof id === "string" && /^price_[A-Za-z0-9_]+$/.test(id));
+  if (metadata.some(isUsageMaxMetadata) || prices.ids.some((id) => configured.includes(id))
+    || object.integration_identifier === "usagemax-team-checkout-fqrcgvmp") return undefined;
+
+  const explicitOtherProduct = metadata.some((value) => typeof value?.product === "string"
+    && value.product.length > 0 && value.product !== "usagemax");
+  const nonMatchingPrices = typeof teamPrice === "string" && configured.includes(teamPrice)
+    && prices.complete && prices.ids.every((id) => !configured.includes(id));
+  const otherCheckout = event.type === "checkout.session.completed" && foreignCheckoutOrigin(object, appOrigin);
+  if (!explicitOtherProduct && !nonMatchingPrices && !otherCheckout) return undefined;
+  return { subscriptionId, customerId };
+}
+
+/**
+ * Only an explicit, authenticated non-link response authorizes ignoring an
+ * otherwise foreign event. During staggered deployments a missing scope route
+ * keeps the former Stripe retrieval path; outages and malformed replies retry.
+ */
+export async function stripeBillingScopeIsLinked({
+  convexSiteUrl, reference, handoffSecret, fetcher = fetch, now = Date.now(),
+}: {
+  convexSiteUrl: string;
+  reference: BillingScopeReference;
+  handoffSecret: string;
+  fetcher?: typeof fetch;
+  now?: number;
+}): Promise<boolean> {
+  const body = JSON.stringify(reference);
+  const issuedAt = String(now);
+  const signature = createHmac("sha256", handoffSecret)
+    .update(`${issuedAt}.stripe-scope-v1:${body}`)
+    .digest("hex");
+  const response = await fetcher(`${convexSiteUrl}/v1/billing/stripe-scope`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-usagemax-issued-at": issuedAt,
+      "x-usagemax-signature": signature },
+    body,
+    cache: "no-store",
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (response.status === 404) return true;
+  if (response.status !== 200) throw new Error("stripe_scope_unavailable");
+  const result: unknown = await response.json();
+  const value = record(result);
+  if (value?.ok !== true || typeof value.linked !== "boolean") throw new Error("stripe_scope_unavailable");
+  return value.linked;
 }
 
 /**
