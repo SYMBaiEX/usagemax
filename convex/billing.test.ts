@@ -235,6 +235,42 @@ describe("signed billing snapshot handoff", () => {
     expect((await owner.query(api.workspaces.overview, {})).policy.tier).toBe("free");
   });
 
+  it("provides only signed, domain-separated read-only Stripe ownership evidence", async () => {
+    const secret = "billing_scope_test";
+    vi.stubEnv("BILLING_INTERNAL_SECRET", secret);
+    try {
+      const t = convexTest(schema, modules);
+      const owner = t.withIdentity({ subject: "user_scope_owner", issuer: "https://api.workos.com/",
+        tokenIdentifier: "https://api.workos.com/|user_scope_owner" });
+      await owner.mutation(api.account.ensureProfile, { handle: "scope-owner" });
+      const workspaceId = (await owner.query(api.workspaces.overview, {})).workspace.id;
+      await t.mutation(internal.billing.applyStripeEvent, {
+        eventId: "evt_scope_existing", eventType: "customer.subscription.created",
+        eventCreatedAt: Date.now(), snapshotRetrievedAt: Date.now(),
+        workspaceId: String(workspaceId), customerId: "cus_owned", subscriptionId: "sub_owned",
+        priceId: "price_team", teamPriceVerified: true, status: "active",
+      });
+      const before = await owner.query(api.billing.get, {});
+      const timestamp = String(Date.now());
+      const probe = async (body: string, purpose = "stripe-scope-v1:", issuedAt = timestamp) => {
+        const signature = createHmac("sha256", secret).update(`${issuedAt}.${purpose}${body}`).digest("hex");
+        return t.fetch("/v1/billing/stripe-scope", { method: "POST", body,
+          headers: { "x-usagemax-issued-at": issuedAt, "x-usagemax-signature": signature } });
+      };
+      const foreign = JSON.stringify({ customerId: "cus_elsewhere", subscriptionId: "sub_elsewhere" });
+      expect((await probe(foreign, "")).status).toBe(401);
+      expect((await probe(foreign, "stripe-scope-v1:", String(Date.now() - 600_000))).status).toBe(401);
+      expect((await probe(JSON.stringify({ customerId: "cus_elsewhere", subscriptionId: "sub_elsewhere", unexpected: true }))).status).toBe(400);
+      expect(await (await probe(foreign)).json()).toEqual({ ok: true, linked: false });
+      expect(await (await probe(JSON.stringify({ customerId: "cus_owned", subscriptionId: "sub_elsewhere" }))).json()).toEqual({ ok: true, linked: true });
+      expect(await (await probe(JSON.stringify({ customerId: "cus_elsewhere", subscriptionId: "sub_owned" }))).json()).toEqual({ ok: true, linked: true });
+      expect(await owner.query(api.billing.get, {})).toEqual(before);
+      expect(await t.run(async (ctx) => ctx.db.query("billingEvents").take(5))).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("authenticates and forwards an explicit false Price assertion to the billing projection", async () => {
     vi.useFakeTimers();
     const secret = "billing_handoff_test";

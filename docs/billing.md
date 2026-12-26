@@ -80,6 +80,27 @@ previous signed raw-event route only when the new snapshot route returns 404;
 other failures remain retryable. The canonical current-state path takes over
 automatically as soon as the Convex snapshot route is deployed.
 
+Stripe destinations on a shared account receive other products' events too.
+New checkout sessions and subscriptions carry the explicit `product: usagemax`
+metadata marker. For an authenticated event with affirmative foreign-product
+evidence (a complete nonmatching Price list, a different explicit product
+marker or checkout origin), the facade asks the HMAC-authenticated
+`/v1/billing/stripe-scope` endpoint if either Stripe reference is already
+linked to a workspace. Only an explicit unlinked result is acknowledged without
+a Stripe retrieval or billing write. Existing workspace metadata, known Prices,
+linked customers/subscriptions, incomplete evidence and older deployments retain
+the current-state path. The scope endpoint is read-only; its signature has a
+separate purpose prefix. A failed lookup remains retryable. Deploy Convex before
+Vercel; a legacy 404 does not silently drop an event. Logs for retrieval errors
+contain only bounded error categories, not customer or invoice details.
+
+In a shared-account billing sandbox, verify an unrelated signed invoice and
+checkout acknowledge with no entitlement change and that existing linked
+cancellations and UsageMax checkouts still reconcile. Verify the live API key's
+account and read permissions separately; the scope exclusion does not validate
+that key. Do not blindly replay production Stripe events or change prices,
+subscriptions or payment methods during incident recovery.
+
 Register these event types for the endpoint: `checkout.session.completed`,
 `customer.subscription.created`, `customer.subscription.updated`,
 `customer.subscription.deleted`, `invoice.paid`, and

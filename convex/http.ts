@@ -911,6 +911,33 @@ const workosLifecycle = httpAction(async (ctx, request) => {
   }
 });
 
+const stripeScopeWebhook = httpAction(async (ctx, request) => {
+  const secret = process.env.BILLING_INTERNAL_SECRET;
+  if (!secret) return jsonResponse({ error: "webhook_not_configured" }, 503);
+  const bytes = await boundedBody(request, 512);
+  if (!bytes) return jsonResponse({ error: "payload_too_large" }, 413);
+  const payload = new TextDecoder().decode(bytes);
+  const issuedAt = request.headers.get("x-usagemax-issued-at") ?? "";
+  const signature = request.headers.get("x-usagemax-signature") ?? "";
+  if (!(await verifyStripeSnapshotSignature(`stripe-scope-v1:${payload}`, issuedAt, signature, secret)))
+    return jsonResponse({ error: "invalid_signature" }, 401);
+  let value: JsonObject | null;
+  try {
+    value = object(JSON.parse(payload));
+  } catch {
+    return jsonResponse({ error: "invalid_scope" }, 400);
+  }
+  if (!value || Object.keys(value).length !== 2
+    || typeof value.customerId !== "string" || !/^cus_[A-Za-z0-9_]{1,96}$/.test(value.customerId)
+    || typeof value.subscriptionId !== "string" || !/^sub_[A-Za-z0-9_]{1,96}$/.test(value.subscriptionId))
+    return jsonResponse({ error: "invalid_scope" }, 400);
+
+  const linked = await ctx.runQuery(internal.billing.stripeScopeLinked, {
+    customerId: value.customerId, subscriptionId: value.subscriptionId,
+  });
+  return jsonResponse({ ok: true, linked });
+});
+
 const stripeSnapshotWebhook = httpAction(async (ctx, request) => {
   const secret = process.env.BILLING_INTERNAL_SECRET;
   if (!secret) return jsonResponse({ error: "webhook_not_configured" }, 503);
@@ -1011,6 +1038,7 @@ http.route({ path: "/v1/devices/link", method: "POST", handler: linkDevice });
 http.route({ path: "/v1/devices/status", method: "GET", handler: collectorStatus });
 http.route({ path: "/v1/devices/revoke", method: "POST", handler: revokeDevice });
 http.route({ path: "/v1/cli-analytics", method: "POST", handler: ingestCliAnalytics });
+http.route({ path: "/v1/billing/stripe-scope", method: "POST", handler: stripeScopeWebhook });
 http.route({ path: "/v1/billing/stripe-sync", method: "POST", handler: stripeSnapshotWebhook });
 http.route({ pathPrefix: "/v2/usage/snapshots/", method: "GET", handler: snapshotStatus });
 http.route({ pathPrefix: "/v2/usage/snapshots/", method: "OPTIONS", handler: cors });

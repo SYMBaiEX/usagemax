@@ -83,8 +83,8 @@ export async function POST(request: Request) {
       billing_address_collection: "auto",
       success_url: `${origin}${billingWorkspaceHref}&billing=success`,
       cancel_url: `${origin}${billingWorkspaceHref}&billing=cancelled`,
-      metadata: { workspaceId, tier: "team" },
-      subscription_data: { metadata: { workspaceId, tier: "team" } },
+      metadata: { workspaceId, tier: "team", product: "usagemax" },
+      subscription_data: { metadata: { workspaceId, tier: "team", product: "usagemax" } },
     }, { idempotencyKey: `usagemax-checkout-${workspaceId}-${price}-${previous?.id ?? "first"}` });
     if (!session.url) return fail("checkout_unavailable", 503);
     return NextResponse.redirect(session.url, 303);
